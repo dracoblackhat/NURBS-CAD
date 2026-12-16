@@ -1,0 +1,20 @@
+# cem_shape_opt.cad_io
+
+Exact NURBS CAD I/O for NURBS-CAD (OpenCascade via OCP / cadquery). No tessellation anywhere.
+
+```python
+from cem_shape_opt.cad_io import *
+m = load_cad("part.step")      # .step/.stp/.iges/.igs; load_cad(None) -> default smooth shell
+p = m.patches[0]               # NurbsPatch: ctrlpts (nu,nv,3), weights, knots/mults, degrees, periodic flags, UV trims
+x, layout = pack_control_points(m)            # (N,3) array for the JAX optimiser
+m2 = unpack_control_points(m, x_new, layout)  # re-syncs control points shared across patch boundaries
+export_step(m2, "part_opt.step")              # sewn closed solid, raises if not watertight
+check_continuity(read_shape("part_opt.step")) # G0/G1/G2 metrics across edges and at poles
+```
+
+* Import: STEP/IGES -> B-Rep -> `BRepBuilderAPI_NurbsConvert` (analytic faces become exact rational B-splines) -> per-face `NurbsPatch`. Trimmed faces keep exact 2D B-spline trim loops (outer + holes).
+* Default shell: single bicubic patch, periodic around the body (C2, no seam), clamped nose-to-tail with G2 poles. Superelliptic mid-body (`squareness`), elliptic near the poles.
+* Export: patches -> faces (trimmed via pcurves where needed) -> sewing -> solid -> STEP AP214 (or `schema="AP242DIS"`).
+* Continuity: G2 inside each patch comes from the B-spline itself (degree 3, simple knots). Across separate patches, only G0 is kept automatically (shared boundary control points); `check_continuity` measures G1/G2 so the optimiser can penalise it.
+
+Run tests: `pip install -r requirements.txt && pytest -q tests`

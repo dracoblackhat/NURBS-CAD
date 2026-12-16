@@ -1,0 +1,4 @@
+cadquery>=2.4        # provides OCP (OpenCascade bindings)
+numpy
+geomdl               # optional: NurbsPatch.to_geomdl()
+pytest
