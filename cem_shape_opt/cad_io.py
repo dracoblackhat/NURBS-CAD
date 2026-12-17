@@ -72,6 +72,7 @@ __all__ = [
     "make_default_shell",
     "build_shape",
     "export_step",
+    "write_step_shape",
     "pack_control_points",
     "unpack_control_points",
     "shared_control_point_groups",
@@ -424,11 +425,18 @@ def extract_patches(shape: TopoDS_Shape, convert_analytic: bool = True) -> List[
 
 
 def load_cad(path: Optional[str] = None, **default_kw) -> CadModel:
-    """Load a STEP/IGES file, or build the default smooth shell when ``path``
-    is None. Extra keyword arguments go to :func:`make_default_shell`."""
+    """Load a STEP/IGES file (or a GLB/glTF mesh, which is fitted with smooth
+    NURBS using the :mod:`mesh_import` defaults), or build the default smooth
+    shell when ``path`` is None. Extra keyword arguments go to :func:`make_default_shell`."""
     if path is None:
         patches = make_default_shell(**default_kw)
         return CadModel(patches=patches, shape=build_shape(patches), source="default_shell")
+    if os.path.splitext(str(path))[1].lower() in (".glb", ".gltf"):
+        # triangle mesh: re-surface with fitted smooth NURBS (see mesh_import)
+        from .mesh_import import build_solids, fit_mesh, read_gltf
+
+        patches, _ = fit_mesh(*read_gltf(path))
+        return CadModel(patches=patches, shape=build_solids(patches)[0], source=path)
     shape = read_shape(path)
     return CadModel(patches=extract_patches(shape), shape=shape, source=path)
 
@@ -580,6 +588,22 @@ def build_shape(patches: Sequence[NurbsPatch], tol: float = 1e-6, make_solid: bo
     shape = fix.Shape()
     if _volume(shape) < 0:  # inside-out
         shape.Reverse()
+    if len(shells) > 1 and not is_watertight(shape):
+        # the shells are separate (possibly overlapping) bodies, not an outer
+        # shell with voids: one solid per shell, gathered in a compound
+        from OCP.TopoDS import TopoDS_Compound
+
+        bb, comp = BRep_Builder(), TopoDS_Compound()
+        bb.MakeCompound(comp)
+        for sh in shells:
+            fix = ShapeFix_Solid(BRepBuilderAPI_MakeSolid(sh).Solid())
+            fix.Perform()
+            sd = fix.Shape()
+            if _volume(sd) < 0:
+                sd.Reverse()
+            bb.Add(comp, sd)
+        if is_watertight(comp):
+            return comp
     return shape
 
 
@@ -600,13 +624,18 @@ def export_step(
     shape = build_shape(patches, tol=tol)
     if require_watertight and not is_watertight(shape):
         raise RuntimeError("Rebuilt shape is not watertight; check shared boundary control points")
+    write_step_shape(shape, path, schema=schema)
+    return shape
+
+
+def write_step_shape(shape: TopoDS_Shape, path: str, schema: str = "AP214IS") -> None:
+    """Write an already built B-Rep to a STEP file (mm)."""
     Interface_Static.SetCVal_s("write.step.schema", schema)
     Interface_Static.SetCVal_s("write.step.unit", "MM")
     w = STEPControl_Writer()
     w.Transfer(shape, STEPControl_AsIs)
     if w.Write(path) != IFSelect_RetDone:
         raise IOError(f"Failed to write {path}")
-    return shape
 
 
 # --------------------------------------------------------------------------

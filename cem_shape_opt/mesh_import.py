@@ -1,0 +1,1013 @@
+"""GLB / glTF triangle mesh -> smooth NURBS -> STEP.
+
+A mesh carries no surface definition, so it is *re-surfaced*: each body is
+shrink-wrapped by one smooth B-spline patch with the same topology as the
+default shell of :mod:`cad_io` (periodic around the body, clamped nose to
+tail, both ends closing in a tangent-continuous pole). The result is a
+watertight solid that the PO solver and the optimiser accept directly.
+
+Method (per body):
+
+1. body axis = longest principal axis of the mesh surface (or user choice);
+2. the mesh is cut by planes normal to that axis at cosine-clustered stations
+   (dense near the nose and tail, where the radius changes fastest);
+3. in every cut, rays from the section centroid find the outermost mesh
+   crossing, giving a regular (around x along) grid of points on the outer
+   mould line;
+4. a periodic x clamped B-spline surface is least-squares fitted to the grid,
+   refining the control net until the requested tolerance is met.
+
+Because only the outermost crossing along each ray is kept, the patch is the
+outer envelope: internal parts, re-entrant pockets and sharp edges are not
+reproduced. :class:`FitReport` quantifies this (surface deviation from the
+mesh, and the share of mesh area that lies on the fitted skin).
+
+No third-party mesh library is used and nothing touches the network.
+
+    patches, report = glb_to_step("part.glb", "part.step")
+    python -m cem_shape_opt.mesh_import part.glb part.step
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import struct
+import sys
+from dataclasses import asdict, dataclass, field
+from typing import List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+from scipy.interpolate import BSpline
+from scipy.spatial import cKDTree
+
+__all__ = [
+    "MeshImportError",
+    "FitOptions",
+    "FitReport",
+    "read_gltf",
+    "fit_mesh",
+    "build_solids",
+    "glb_to_step",
+]
+
+MESH_EXT = {".glb", ".gltf"}
+MAX_TRIANGLES = 8_000_000
+
+
+class MeshImportError(ValueError):
+    """The mesh file cannot be read or cannot be fitted."""
+
+
+# --------------------------------------------------------------------------
+# glTF 2.0 reader (GLB container, or .gltf JSON with embedded / sidecar buffers)
+# --------------------------------------------------------------------------
+
+_GLB_MAGIC = 0x46546C67
+_CHUNK_JSON = 0x4E4F534A
+_CHUNK_BIN = 0x004E4942
+_COMP = {5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}
+_NCOMP = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
+_UNSUPPORTED = {
+    "KHR_draco_mesh_compression": "Draco-compressed",
+    "EXT_meshopt_compression": "meshopt-compressed",
+}
+
+
+def _split_glb(data: bytes) -> Tuple[dict, Optional[bytes]]:
+    if len(data) < 20:
+        raise MeshImportError("file too short to be a GLB")
+    magic, version, _length = struct.unpack_from("<III", data, 0)
+    if magic != _GLB_MAGIC:
+        raise MeshImportError("not a GLB file (bad magic)")
+    if version != 2:
+        raise MeshImportError(f"unsupported GLB version {version}; only glTF 2.0 is supported")
+    off, doc, blob = 12, None, None
+    while off + 8 <= len(data):
+        clen, ctype = struct.unpack_from("<II", data, off)
+        off += 8
+        chunk = data[off : off + clen]
+        if len(chunk) < clen:
+            raise MeshImportError("truncated GLB chunk")
+        if ctype == _CHUNK_JSON and doc is None:
+            doc = json.loads(chunk.decode("utf-8"))
+        elif ctype == _CHUNK_BIN and blob is None:
+            blob = chunk
+        off += clen + (-clen % 4)
+    if doc is None:
+        raise MeshImportError("GLB has no JSON chunk")
+    return doc, blob
+
+
+def _load_buffers(doc: dict, blob: Optional[bytes], base_dir: Optional[str]) -> List[bytes]:
+    out = []
+    for i, b in enumerate(doc.get("buffers", [])):
+        uri = b.get("uri")
+        if uri is None:
+            if blob is None or i != 0:
+                raise MeshImportError(f"buffer {i} has no data")
+            out.append(blob)
+        elif uri.startswith("data:"):
+            try:
+                out.append(base64.b64decode(uri.split(",", 1)[1]))
+            except Exception as ex:
+                raise MeshImportError(f"buffer {i}: bad data URI") from ex
+        else:
+            if base_dir is None:
+                raise MeshImportError(
+                    f"buffer {i} is an external file ({os.path.basename(uri)!r}); "
+                    "export as a single .glb (or .gltf with embedded buffers)"
+                )
+            from urllib.parse import unquote
+
+            p = os.path.realpath(os.path.join(base_dir, unquote(uri)))
+            if os.path.commonpath([p, os.path.realpath(base_dir)]) != os.path.realpath(base_dir):
+                raise MeshImportError(f"buffer {i}: path escapes the model folder")
+            with open(p, "rb") as fh:
+                out.append(fh.read())
+    return out
+
+
+def _accessor(doc: dict, buffers: List[bytes], idx: int) -> np.ndarray:
+    try:
+        acc = doc["accessors"][idx]
+        if "sparse" in acc:
+            raise MeshImportError("sparse accessors are not supported")
+        dtype = np.dtype(_COMP[acc["componentType"]]).newbyteorder("<")
+        ncomp = _NCOMP[acc["type"]]
+        count = int(acc["count"])
+        if "bufferView" not in acc:
+            return np.zeros((count, ncomp))
+        bv = doc["bufferViews"][acc["bufferView"]]
+        buf = buffers[bv["buffer"]]
+        off = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+        stride = int(bv.get("byteStride") or dtype.itemsize * ncomp)
+        if count == 0:
+            return np.zeros((0, ncomp))
+        arr = np.ndarray((count, ncomp), dtype=dtype, buffer=buf, offset=off, strides=(stride, dtype.itemsize))
+    except MeshImportError:
+        raise
+    except (KeyError, IndexError, TypeError, ValueError) as ex:
+        raise MeshImportError(f"malformed glTF accessor {idx}: {ex}") from ex
+    out = arr.astype(np.float64 if dtype.kind == "f" else np.int64)
+    if acc.get("normalized") and dtype.kind != "f":
+        info = np.iinfo(dtype)
+        out = np.maximum(out / float(info.max), -1.0) if dtype.kind == "i" else out / float(info.max)
+    return out
+
+
+def _node_matrix(node: dict) -> np.ndarray:
+    if "matrix" in node:
+        return np.asarray(node["matrix"], dtype=float).reshape(4, 4).T  # column-major
+    M = np.eye(4)
+    if "scale" in node:
+        M = np.diag(list(node["scale"]) + [1.0]) @ M
+    if "rotation" in node:
+        x, y, z, w = node["rotation"]
+        n = (x * x + y * y + z * z + w * w) ** 0.5 or 1.0
+        x, y, z, w = x / n, y / n, z / n, w / n
+        R = np.eye(4)
+        R[:3, :3] = [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+        M = R @ M
+    if "translation" in node:
+        T = np.eye(4)
+        T[:3, 3] = node["translation"]
+        M = T @ M
+    return M
+
+
+def _primitive_triangles(doc, buffers, prim) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    mode = prim.get("mode", 4)
+    if mode not in (4, 5, 6) or "POSITION" not in prim.get("attributes", {}):
+        return None  # points / lines carry no surface
+    V = _accessor(doc, buffers, prim["attributes"]["POSITION"])[:, :3]
+    if "indices" in prim:
+        I = _accessor(doc, buffers, prim["indices"]).astype(np.int64).ravel()
+    else:
+        I = np.arange(len(V), dtype=np.int64)
+    if mode == 4:
+        F = I[: len(I) // 3 * 3].reshape(-1, 3)
+    elif mode == 5:  # strip
+        if len(I) < 3:
+            return None
+        F = np.stack([I[:-2], I[1:-1], I[2:]], axis=1)
+        F[1::2] = F[1::2][:, [1, 0, 2]]
+    else:  # fan
+        if len(I) < 3:
+            return None
+        F = np.stack([np.full(len(I) - 2, I[0]), I[1:-1], I[2:]], axis=1)
+    if len(F) and (F.min() < 0 or F.max() >= len(V)):
+        raise MeshImportError("triangle index out of range")
+    return V, F
+
+
+def read_gltf(
+    source: Union[str, bytes, os.PathLike],
+    scale: float = 1000.0,
+    up: str = "y",
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Read every triangle of the default scene of a GLB / glTF file.
+
+    Node transforms are applied. ``scale`` converts file units to model units
+    (glTF is metres, the CAD side is mm -> 1000). ``up="y"`` (the glTF
+    convention) is rotated to the Z-up frame used by the solver
+    ((x, y, z) -> (x, -z, y)); ``up="z"`` keeps the axes as they are.
+
+    Returns ``(vertices (n, 3) float, triangles (m, 3) int)``.
+    """
+    base_dir = None
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        data = bytes(source)
+    else:
+        base_dir = os.path.dirname(os.path.abspath(os.fspath(source)))
+        with open(source, "rb") as fh:
+            data = fh.read()
+    if data[:4] == b"glTF":
+        doc, blob = _split_glb(data)
+    else:
+        try:
+            doc, blob = json.loads(data.decode("utf-8")), None
+        except Exception as ex:
+            raise MeshImportError("not a GLB or glTF file") from ex
+    if not isinstance(doc, dict) or str(doc.get("asset", {}).get("version", "2.0"))[:1] != "2":
+        raise MeshImportError("only glTF 2.0 is supported")
+    for ext in doc.get("extensionsRequired", []):
+        if ext in _UNSUPPORTED:
+            raise MeshImportError(
+                f"{_UNSUPPORTED[ext]} meshes are not supported; re-export the GLB without mesh compression"
+            )
+    buffers = _load_buffers(doc, blob, base_dir)
+    nodes = doc.get("nodes", [])
+    meshes = doc.get("meshes", [])
+    scenes = doc.get("scenes", [])
+    if scenes:
+        roots = scenes[min(int(doc.get("scene", 0)), len(scenes) - 1)].get("nodes", [])
+    else:
+        children = {c for n in nodes for c in n.get("children", [])}
+        roots = [i for i in range(len(nodes)) if i not in children]
+
+    Vs, Fs, off, ntri = [], [], 0, 0
+    cache = {}
+    stack = [(r, np.eye(4), 0) for r in roots]
+    visited = 0
+    while stack:
+        ni, M, depth = stack.pop()
+        visited += 1
+        if depth > 64 or visited > 200_000 or not (0 <= ni < len(nodes)):
+            raise MeshImportError("malformed glTF node hierarchy")
+        node = nodes[ni]
+        M = M @ _node_matrix(node)
+        if "mesh" in node and 0 <= node["mesh"] < len(meshes):
+            for pi, prim in enumerate(meshes[node["mesh"]].get("primitives", [])):
+                key = (node["mesh"], pi)
+                if key not in cache:
+                    cache[key] = _primitive_triangles(doc, buffers, prim)
+                if cache[key] is None:
+                    continue
+                V, F = cache[key]
+                ntri += len(F)
+                if ntri > MAX_TRIANGLES:
+                    raise MeshImportError(f"mesh has more than {MAX_TRIANGLES:,} triangles; decimate it first")
+                Vs.append(V @ M[:3, :3].T + M[:3, 3])
+                Fs.append(F + off)
+                off += len(V)
+        stack.extend((c, M, depth + 1) for c in node.get("children", []))
+    if not Fs or ntri == 0:
+        raise MeshImportError("the file contains no triangles")
+    V = np.concatenate(Vs) * float(scale)
+    F = np.concatenate(Fs)
+    if not np.isfinite(V).all():
+        raise MeshImportError("mesh has non-finite vertex positions")
+    if up.lower() == "y":
+        V = np.stack([V[:, 0], -V[:, 2], V[:, 1]], axis=1)
+    elif up.lower() != "z":
+        raise MeshImportError("up must be 'y' or 'z'")
+    return V, F
+
+
+# --------------------------------------------------------------------------
+# Mesh utilities
+# --------------------------------------------------------------------------
+
+
+def _clean_mesh(V: np.ndarray, F: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Weld coincident vertices, drop degenerate triangles. Returns V, F, bbox diagonal."""
+    diag = float(np.linalg.norm(V.max(0) - V.min(0)))
+    if not diag > 0:
+        raise MeshImportError("mesh has zero size")
+    q = np.round((V - V.min(0)) / (diag * 1e-7)).astype(np.int64)
+    _, first, inv = np.unique(q, axis=0, return_index=True, return_inverse=True)
+    V, F = V[first], inv.reshape(-1)[F]
+    a, b, c = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+    area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    keep = area > (diag * 1e-9) ** 2
+    if not keep.any():
+        raise MeshImportError("mesh has no triangles with non-zero area")
+    return V, F[keep], diag
+
+
+def _tri_areas(V, F):
+    a, b, c = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+    return 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
+
+
+def _components(n_vert: int, F: np.ndarray) -> np.ndarray:
+    """Connected-component label per triangle (triangles sharing a vertex)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    i = np.concatenate([F[:, 0], F[:, 1]])
+    j = np.concatenate([F[:, 1], F[:, 2]])
+    g = coo_matrix((np.ones(len(i), dtype=np.int8), (i, j)), shape=(n_vert, n_vert))
+    _, lab = connected_components(g, directed=False)
+    return lab[F[:, 0]]
+
+
+def _sample_mesh(V, F, n: int, rng, return_tri: bool = False):
+    """Area-weighted random points on the mesh (optionally with their triangle index)."""
+    area = _tri_areas(V, F)
+    t = rng.choice(len(F), size=n, p=area / area.sum())
+    r1, r2 = np.sqrt(rng.random(n)), rng.random(n)
+    a, b, c = V[F[t, 0]], V[F[t, 1]], V[F[t, 2]]
+    pts = (1 - r1)[:, None] * a + (r1 * (1 - r2))[:, None] * b + (r1 * r2)[:, None] * c
+    return (pts, t) if return_tri else pts
+
+
+def _point_tri_dist2(P, A, B, C):
+    """Squared distance from points P to triangles (A, B, C), broadcast (Ericson)."""
+    ab, ac, ap = B - A, C - A, P - A
+    d1, d2 = (ab * ap).sum(-1), (ac * ap).sum(-1)
+    bp = P - B
+    d3, d4 = (ab * bp).sum(-1), (ac * bp).sum(-1)
+    cp = P - C
+    d5, d6 = (ab * cp).sum(-1), (ac * cp).sum(-1)
+    va, vb, vc = d3 * d6 - d5 * d4, d5 * d2 - d1 * d6, d1 * d4 - d3 * d2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        den = va + vb + vc
+        v = np.where(den != 0, vb / den, 0.0)
+        w = np.where(den != 0, vc / den, 0.0)
+        Q = A + ab * v[..., None] + ac * w[..., None]  # interior
+        t = np.clip(np.nan_to_num(d1 / (d1 - d3)), 0, 1)
+        Qab = A + ab * t[..., None]
+        t = np.clip(np.nan_to_num(d2 / (d2 - d6)), 0, 1)
+        Qac = A + ac * t[..., None]
+        t = np.clip(np.nan_to_num((d4 - d3) / ((d4 - d3) + (d5 - d6))), 0, 1)
+        Qbc = B + (C - B) * t[..., None]
+    inside = (va >= 0) & (vb >= 0) & (vc >= 0) & (den > 0)
+    dd = lambda X: ((P - X) ** 2).sum(-1)  # noqa: E731
+    edge = np.minimum(np.minimum(dd(Qab), dd(Qac)), dd(Qbc))
+    return np.where(inside, np.minimum(dd(Q), edge), edge)
+
+
+class _MeshDistance:
+    """Distance from points to a mesh: exact point-triangle distance over the
+    triangles owning the k nearest surface samples."""
+
+    def __init__(self, V, F, rng, n_samples: int = 200_000, k: int = 8):
+        S, t = _sample_mesh(V, F, n_samples, rng, return_tri=True)
+        S = np.concatenate([S, V[F].mean(1), V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]])
+        self.tri = np.concatenate([t, np.tile(np.arange(len(F)), 4)])
+        self.T = V[F]
+        self.k = min(k, len(S))
+        self.tree = cKDTree(S)
+
+    def __call__(self, P: np.ndarray) -> np.ndarray:
+        cand = self.tri[self.tree.query(P, k=self.k)[1]].reshape(len(P), self.k)
+        T = self.T[cand]  # (n, k, 3, 3)
+        d2 = _point_tri_dist2(P[:, None, :], T[:, :, 0], T[:, :, 1], T[:, :, 2])
+        return np.sqrt(d2.min(1))
+
+
+def _dist_to_grid(Q, G) -> np.ndarray:
+    """Distance from points Q to a surface given as a dense (nu, nv, 3) grid
+    (periodic in u): nearest sample, then projection on its tangent plane."""
+    du = np.roll(G, -1, 0) - np.roll(G, 1, 0)
+    dv = np.gradient(G, axis=1)
+    n = np.cross(du, dv)
+    ln = np.linalg.norm(n, axis=-1, keepdims=True)
+    n = np.where(ln > 0, n / np.where(ln > 0, ln, 1), 0.0).reshape(-1, 3)
+    h = np.maximum(np.linalg.norm(du, axis=-1), np.linalg.norm(dv, axis=-1)).reshape(-1)
+    d, i = cKDTree(G.reshape(-1, 3)).query(Q)
+    dn = np.abs(((Q - G.reshape(-1, 3)[i]) * n[i]).sum(-1))
+    lateral = np.sqrt(np.maximum(d**2 - dn**2, 0.0))
+    return np.where((lateral <= h[i]) & (ln.reshape(-1)[i] > 0), dn, d)
+
+
+def _frame(V, F, axis) -> np.ndarray:
+    """Right-handed frame rows (e0 body axis, e1, e2) with e1 x e2 = e0."""
+    if axis is None or (isinstance(axis, str) and axis.lower() == "auto"):
+        # exact second moments of the surface: int x x^T dA over every triangle
+        area = _tri_areas(V, F)
+        T = V[F]
+        mu = (T.mean(1) * area[:, None]).sum(0) / area.sum()
+        T = T - mu
+        sv = T.sum(1)
+        M = np.einsum("t,tvi,tvj->ij", area, T, T) + np.einsum("t,ti,tj->ij", area, sv, sv)
+        w, U = np.linalg.eigh(M / 12.0)
+        e0 = U[:, -1]
+        # snap to a world axis when nearly aligned, keeps symmetric models tidy
+        k = int(np.argmax(np.abs(e0)))
+        if abs(e0[k]) > 0.985:
+            e0 = np.eye(3)[k]
+        elif e0[k] < 0:
+            e0 = -e0
+    elif isinstance(axis, str):
+        try:
+            e0 = np.eye(3)["xyz".index(axis.lower())]
+        except ValueError:
+            raise MeshImportError("axis must be 'auto', 'x', 'y', 'z' or a 3-vector") from None
+    else:
+        e0 = np.asarray(axis, dtype=float).reshape(3)
+        if not np.linalg.norm(e0) > 0:
+            raise MeshImportError("axis vector has zero length")
+        e0 = e0 / np.linalg.norm(e0)
+    # e1: world axis least aligned with e0, made orthogonal (deterministic)
+    k = int(np.argmin(np.abs(e0)))
+    if np.allclose(np.abs(e0), [1, 0, 0]):
+        k = 1  # x-axis body -> (x, y, z), same as the default shell
+    e1 = np.eye(3)[k] - e0[k] * e0
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(e0, e1)
+    return np.stack([e0, e1, e2])
+
+
+# --------------------------------------------------------------------------
+# Outer-envelope sampling
+# --------------------------------------------------------------------------
+
+
+def _section_segments(h, Y, F, hj):
+    """2-D segments (m, 2, 2) where the plane h = hj cuts the triangles."""
+    hf = h[F] - hj
+    hf[hf == 0.0] = 1e-300
+    straddle = (hf.min(1) < 0) & (hf.max(1) > 0)
+    if not straddle.any():
+        return np.zeros((0, 2, 2))
+    f, d = F[straddle], hf[straddle]
+    pts = np.empty((len(f), 3, 2))
+    valid = np.empty((len(f), 3), dtype=bool)
+    for e, (p, q) in enumerate(((0, 1), (1, 2), (2, 0))):
+        dp, dq = d[:, p], d[:, q]
+        valid[:, e] = dp * dq < 0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t = np.where(valid[:, e], dp / (dp - dq), 0.0)
+        pts[:, e] = Y[f[:, p]] + t[:, None] * (Y[f[:, q]] - Y[f[:, p]])
+    order = np.argsort(~valid, axis=1, kind="stable")[:, :2]
+    return np.take_along_axis(pts, order[:, :, None], axis=1)
+
+
+def _outer_radius(seg, c, dirs, chunk=4000):
+    """Largest ray parameter r >= 0 with c + r*dir on a segment, per direction (NaN = miss)."""
+    r = np.full(len(dirs), -np.inf)
+    for s in range(0, len(seg), chunk):
+        P = seg[s : s + chunk, 0] - c
+        E = seg[s : s + chunk, 1] - seg[s : s + chunk, 0]
+        den = dirs[None, :, 0] * E[:, None, 1] - dirs[None, :, 1] * E[:, None, 0]
+        wxe = (P[:, 0] * E[:, 1] - P[:, 1] * E[:, 0])[:, None]
+        wxd = P[:, None, 0] * dirs[None, :, 1] - P[:, None, 1] * dirs[None, :, 0]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rr = wxe / den
+            ss = wxd / den
+        ok = (np.abs(den) > 1e-300) & (ss >= -1e-9) & (ss <= 1 + 1e-9) & (rr >= 0)
+        r = np.maximum(r, np.where(ok, rr, -np.inf).max(0))
+    r[~np.isfinite(r)] = np.nan
+    return r
+
+
+def _fill_periodic(r):
+    """Fill NaNs of a periodic 1-D array by linear interpolation; False if all NaN."""
+    ok = np.isfinite(r)
+    if ok.all():
+        return True
+    if not ok.any():
+        return False
+    n = len(r)
+    k = np.arange(n)
+    xp = np.concatenate([k[ok] - n, k[ok], k[ok] + n])
+    r[~ok] = np.interp(k[~ok], xp, np.tile(r[ok], 3))
+    return True
+
+
+def _sample_envelope(V, F, frame, n_theta: int, n_stations: int):
+    """Outer-mould-line grid in the body frame.
+
+    Returns ``D`` (n_theta, n_rows, 3) in body coordinates (h, y, z) with the
+    two poles as first / last column, the row parameters ``s`` in [0, 1]
+    (normalised mean arc length nose to tail) and the fraction of rays that
+    hit nothing.
+    """
+    X = V @ frame.T  # (n, 3): h, y, z
+    h, Y = X[:, 0].copy(), X[:, 1:].copy()
+    used = np.unique(F)
+    h0, h1 = float(h[used].min()), float(h[used].max())
+    L = h1 - h0
+    if not L > 0:
+        raise MeshImportError("body has zero length along its axis")
+    half = 0.5 * (Y[used].max(0) - Y[used].min(0))
+    half = np.maximum(half, 1e-6 * L)
+
+    s = (np.arange(n_stations) + 0.5) / n_stations
+    hs = h0 + L * 0.5 * (1 - np.cos(np.pi * s))
+    # elliptical ray fan: uniform in the ellipse parameter of the body's cross
+    # extents, so that flat sections (wings, fins) get rays towards their tips
+    th = 2 * np.pi * np.arange(n_theta) / n_theta
+    dirs = np.stack([half[0] * np.cos(th), half[1] * np.sin(th)], axis=1)
+    dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+
+    segs, cen = [], np.full((n_stations, 2), np.nan)
+    for j, hj in enumerate(hs):
+        sg = _section_segments(h, Y, F, hj)
+        segs.append(sg)
+        if len(sg):
+            ln = np.linalg.norm(sg[:, 1] - sg[:, 0], axis=1)
+            if ln.sum() > 0:
+                cen[j] = ((sg[:, 0] + sg[:, 1]) * 0.5 * ln[:, None]).sum(0) / ln.sum()
+    # poles: centre of the extreme vertices
+    eps = 1e-6 * L
+    pole0 = Y[used][h[used] <= h0 + eps].mean(0)
+    pole1 = Y[used][h[used] >= h1 - eps].mean(0)
+    okc = np.isfinite(cen[:, 0])
+    if not okc.any():
+        raise MeshImportError("could not section the mesh along its axis")
+    sx = np.concatenate([[0.0], s[okc], [1.0]])
+    for k in range(2):
+        cx = np.concatenate([[pole0[k]], cen[okc, k], [pole1[k]]])
+        c = np.interp(s, sx, cx)
+        # light smoothing of the centre line keeps the ray fans coherent
+        w = max(1, n_stations // 40)
+        pad = np.concatenate([np.full(w, pole0[k]), c, np.full(w, pole1[k])])
+        cen[:, k] = np.convolve(pad, np.ones(2 * w + 1) / (2 * w + 1), mode="valid")
+
+    R = np.full((n_theta, n_stations), np.nan)
+    for j in range(n_stations):
+        if len(segs[j]):
+            R[:, j] = _outer_radius(segs[j], cen[j], dirs)
+    miss = float(np.mean(~np.isfinite(R)))
+    empty = []
+    for j in range(n_stations):
+        if not _fill_periodic(R[:, j]):
+            empty.append(j)
+    if len(empty) == n_stations:
+        raise MeshImportError("no mesh surface found around the body axis")
+    if empty:  # stations in a gap along the axis: interpolate neighbours
+        good = np.setdiff1d(np.arange(n_stations), empty)
+        for i in range(n_theta):
+            R[i, empty] = np.interp(s[empty], np.concatenate([[0], s[good], [1]]),
+                                    np.concatenate([[0], R[i, good], [0]]))
+
+    D = np.empty((n_theta, n_stations + 2, 3))
+    D[:, 1:-1, 0] = hs[None, :]
+    D[:, 1:-1, 1:] = cen[None, :, :] + R[:, :, None] * dirs[:, None, :]
+    D[:, 0] = [h0, pole0[0], pole0[1]]
+    D[:, -1] = [h1, pole1[0], pole1[1]]
+
+    # End caps. The first / last station sits a hair from the end plane, so a
+    # blunt end shows up as a jump from the pole to a full-size ring. Rows are
+    # added across that gap (they lie on the end face of a flat-ended body and
+    # within a negligible sagitta of a rounded one).
+    # The nose-to-tail parameter is the mean arc length measured on the body
+    # scaled to unit length / width / height: for an ellipsoidal end this is
+    # the eccentric angle (the smoothest choice), and a flat cap gets a share
+    # of the parameter range in proportion to its size.
+    metric = np.array([1.0 / L, 0.5 / half[0], 0.5 / half[1]])
+
+    def mean_step(A, B):
+        return np.linalg.norm((B - A) * metric, axis=-1).mean(0)
+
+    step = max(float(np.median(mean_step(D[:, 1:-2], D[:, 2:-1]))), 1e-9)
+    rows = [D[:, :1]]
+    for a, b in ((0, 1), (n_stations, n_stations + 1)):
+        n_cap = int(min(64, np.ceil(float(mean_step(D[:, a], D[:, b])) / step))) - 1
+        if a == n_stations:
+            rows.append(D[:, 1:-1])
+        if n_cap > 0:
+            t = (np.arange(1, n_cap + 1) / (n_cap + 1))[None, :, None]
+            rows.append(D[:, a : a + 1] * (1 - t) + D[:, b : b + 1] * t)
+    rows.append(D[:, -1:])
+    D = np.concatenate(rows, axis=1)
+    arc = np.concatenate([[0.0], np.cumsum(mean_step(D[:, :-1], D[:, 1:]))])
+    return D, arc / arc[-1], miss
+
+
+# --------------------------------------------------------------------------
+# B-spline least squares (periodic u, clamped v with tangent-continuous poles)
+# --------------------------------------------------------------------------
+
+
+def _periodic_basis(u: np.ndarray, n: int, p: int) -> np.ndarray:
+    """(len(u), n) uniform periodic B-spline basis on [0, 1)."""
+    t = np.arange(-p, n + p + 1) / n
+    B = BSpline.design_matrix(np.mod(u, 1.0), t, p).toarray()  # (m, n + p)
+    out = B[:, :n].copy()
+    out[:, :p] += B[:, n:]
+    return out
+
+
+def _clamped_knots(n: int, p: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    k = np.linspace(0, 1, n - p + 1)
+    m = np.ones(len(k), dtype=int)
+    m[0] = m[-1] = p + 1
+    return k, m, np.repeat(k, m)
+
+
+def _clamped_basis(v: np.ndarray, n: int, p: int) -> np.ndarray:
+    return BSpline.design_matrix(np.clip(v, 0.0, 1.0), _clamped_knots(n, p)[2], p).toarray()
+
+
+def _second_diff(n: int, periodic: bool) -> np.ndarray:
+    if periodic:
+        return np.roll(np.eye(n), -1, 1) - 2 * np.eye(n) + np.roll(np.eye(n), 1, 1)
+    return np.diff(np.eye(n), 2, axis=0)
+
+
+def _fit_grid(D, s, nu: int, nv: int, p: int, smooth: float) -> np.ndarray:
+    """Least-squares control net (nu, nv, 3) in body coordinates."""
+    K = D.shape[0]
+    u = np.arange(K) / K
+    Bu = _periodic_basis(u, nu, p)
+    Bv = _clamped_basis(s, nv, p)
+    lam = float(smooth)
+    # around the body: unconstrained periodic fit of every station
+    Au = Bu.T @ Bu + lam * (K / nu) * _second_diff(nu, True).T @ _second_diff(nu, True)
+    X = np.linalg.solve(Au + 1e-12 * np.eye(nu), Bu.T @ D.reshape(K, -1)).reshape(nu, len(s), 3)
+    # along the body: rows 0 / -1 are the poles; rows 1 / -2 share the pole's
+    # axial coordinate so the surface is tangent-plane continuous there
+    Lv = _second_diff(nv, False)
+    Av = Bv.T @ Bv + lam * (len(s) / nv) * Lv.T @ Lv
+    C = np.empty((nu, nv, 3))
+    for k in range(3):
+        fixed = {0: X[:, 0, k], nv - 1: X[:, -1, k]}
+        if k == 0:
+            fixed[1] = X[:, 0, 0]
+            fixed[nv - 2] = X[:, -1, 0]
+        fi = sorted(fixed)
+        fr = [i for i in range(nv) if i not in fixed]
+        Cf = np.stack([fixed[i] for i in fi], axis=1)  # (nu, n_fixed)
+        rhs = X[:, :, k] @ Bv - Cf @ Av[fi, :]
+        C[:, fr, k] = np.linalg.solve(Av[np.ix_(fr, fr)] + 1e-12 * np.eye(len(fr)), rhs[:, fr].T).T
+        C[:, fi, k] = Cf
+    # exact poles (a single point each)
+    C[:, 0] = D[0, 0]
+    C[:, -1] = D[0, -1]
+    return C
+
+
+def _eval_grid(C, p: int, n_u: int, n_v: int) -> np.ndarray:
+    nu, nv = C.shape[:2]
+    Bu = _periodic_basis(np.arange(n_u) / n_u, nu, p)
+    Bv = _clamped_basis(np.linspace(0, 1, n_v), nv, p)
+    return np.einsum("ai,ijk,bj->abk", Bu, C, Bv)
+
+
+def _to_patch(C_world, p: int, face_index: int):
+    from .cad_io import NurbsPatch
+
+    nu, nv = C_world.shape[:2]
+    kv, mv, _ = _clamped_knots(nv, p)
+    return NurbsPatch(
+        degree_u=p,
+        degree_v=p,
+        ctrlpts=C_world,
+        weights=np.ones((nu, nv)),
+        knots_u=np.arange(nu + 1, dtype=float) / nu,
+        knots_v=kv,
+        mults_u=np.ones(nu + 1, dtype=int),
+        mults_v=mv,
+        periodic_u=True,
+        periodic_v=False,
+        natural=True,
+        face_index=face_index,
+    )
+
+
+# --------------------------------------------------------------------------
+# Public fitting API
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class FitOptions:
+    """Controls for :func:`fit_mesh`.
+
+    ``mode``: "envelope" wraps the whole mesh in one patch; "components" fits
+    one patch per connected mesh body (largest first, at most
+    ``max_components``; bodies smaller than ``min_component_frac`` of the
+    total area are dropped).
+    ``tol_rel``: target RMS deviation as a fraction of the bounding-box
+    diagonal; the control net is refined until it is met or ``max_ctrl`` is
+    reached. Set ``n_around`` / ``n_along`` to force a fixed net instead.
+    ``smooth``: fairing weight (0 = pure least squares).
+    """
+
+    mode: str = "envelope"
+    axis: Union[str, Sequence[float]] = "auto"
+    tol_rel: float = 1e-3
+    n_around: Optional[int] = None
+    n_along: Optional[int] = None
+    max_ctrl: Tuple[int, int] = (64, 48)
+    degree: int = 3
+    smooth: float = 1e-4
+    max_components: int = 8
+    min_component_frac: float = 0.02
+    seed: int = 0
+
+
+@dataclass
+class FitReport:
+    """Fit quality. Lengths are model units (mm); ``*_rel`` are fractions of
+    the mesh bounding-box diagonal.
+
+    ``surface_*``: distance from the fitted NURBS skin to the mesh (how far
+    the new surface strays from the original).
+    ``mesh_*``: distance from the mesh to the skin; large values mean mesh
+    geometry the skin does not follow (interior parts, pockets, sharp edges).
+    ``coverage``: share of mesh area within ``coverage_tol`` of the skin.
+    """
+
+    n_vertices: int = 0
+    n_triangles: int = 0
+    bbox: List[float] = field(default_factory=list)
+    diagonal: float = 0.0
+    mode: str = "envelope"
+    n_components: int = 0
+    n_fitted: int = 0
+    n_dropped: int = 0
+    patches: List[dict] = field(default_factory=list)
+    surface_rms: float = 0.0
+    surface_p95: float = 0.0
+    surface_max: float = 0.0
+    surface_rms_rel: float = 0.0
+    mesh_rms: float = 0.0
+    mesh_p95: float = 0.0
+    mesh_max: float = 0.0
+    coverage: float = 0.0
+    coverage_tol: float = 0.0
+    ray_miss: float = 0.0
+    tol: float = 0.0
+    converged: bool = False
+    watertight: Optional[bool] = None
+    warnings: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def format(self) -> str:
+        d = self.diagonal or 1.0
+        pct = lambda x: f"{100 * x / d:.3f}%"  # noqa: E731
+        lines = [
+            f"mesh: {self.n_triangles:,} triangles, {self.n_components} component(s), diagonal {d:.4g} mm",
+            f"fit:  {self.n_fitted} patch(es) "
+            + ", ".join(f"{p['n_around']}x{p['n_along']}" for p in self.patches)
+            + (f", {self.n_dropped} small component(s) dropped" if self.n_dropped else ""),
+            f"surface -> mesh: rms {self.surface_rms:.4g} mm ({pct(self.surface_rms)}), "
+            f"p95 {self.surface_p95:.4g}, max {self.surface_max:.4g} mm",
+            f"mesh -> surface: rms {self.mesh_rms:.4g} mm ({pct(self.mesh_rms)}), "
+            f"p95 {self.mesh_p95:.4g}, max {self.mesh_max:.4g} mm",
+            f"coverage: {100 * self.coverage:.1f}% of mesh area within {self.coverage_tol:.3g} mm of the skin",
+            f"target rms {self.tol:.4g} mm: {'met' if self.converged else 'NOT met'}",
+        ]
+        if self.watertight is not None:
+            lines.append(f"watertight: {self.watertight}")
+        lines += [f"warning: {w}" for w in self.warnings]
+        return "\n".join(lines)
+
+
+_LEVELS = [(12, 10), (16, 12), (24, 16), (32, 24), (48, 32), (64, 48), (96, 64), (128, 96)]
+
+
+def _fit_body(V, F, opt: FitOptions, tol: float, face_index: int, rng):
+    frame = _frame(V, F, opt.axis)
+    p = int(opt.degree)
+    fixed = opt.n_around is not None or opt.n_along is not None
+    if fixed:
+        levels = [(int(opt.n_around or 24), int(opt.n_along or 16))]
+    else:
+        mu, mv = opt.max_ctrl
+        levels = [l for l in _LEVELS if l[0] <= mu and l[1] <= mv] or [(max(mu, p + 1), max(mv, p + 3))]
+    levels = [(max(a, p + 1), max(b, p + 3)) for a, b in levels]
+    n_theta = max(192, 4 * levels[-1][0])
+    n_st = max(160, 4 * levels[-1][1])
+    D, s, miss = _sample_envelope(V, F, frame, n_theta, n_st)
+    dist = _MeshDistance(V, F, rng)
+    C, rms = None, np.inf
+    for nu, nv in levels:
+        C = _fit_grid(D, s, nu, nv, p, opt.smooth)
+        if len(levels) > 1:  # refine until the skin is within tolerance of the mesh
+            rms = float(np.sqrt(np.mean(dist(_eval_grid(C, p, 72, 72).reshape(-1, 3) @ frame) ** 2)))
+            if rms <= tol:
+                break
+    patch = _to_patch(C @ frame, p, face_index)
+    dense = _eval_grid(C, p, 240, 240) @ frame
+    info = dict(n_around=C.shape[0], n_along=C.shape[1], axis=frame[0].tolist(), ray_miss=miss)
+    return patch, dense, info, dist
+
+
+def _occ_points(patch, n_u=120, n_v=120) -> np.ndarray:
+    """Points of the patch evaluated by OpenCascade (i.e. what the STEP holds)."""
+    from OCP.TColgp import TColgp_Array2OfPnt  # noqa: F401  (ensures OCP is importable)
+
+    surf = patch.to_occ()
+    us = (np.arange(n_u) + 0.5) / n_u
+    vs = np.linspace(0, 1, n_v)
+    out = np.empty((n_u, n_v, 3))
+    for i, uu in enumerate(us):
+        for j, vv in enumerate(vs):
+            q = surf.Value(float(uu), float(vv))
+            out[i, j] = (q.X(), q.Y(), q.Z())
+    return out.reshape(-1, 3)
+
+
+def fit_mesh(V: np.ndarray, F: np.ndarray, options: Optional[FitOptions] = None, **kw):
+    """Fit smooth NURBS patches to a triangle mesh.
+
+    Returns ``(patches, report)``; ``patches`` is a list of
+    :class:`cad_io.NurbsPatch` ready for :func:`cad_io.export_step`.
+    Keyword arguments override fields of ``options``.
+    """
+    opt = options or FitOptions()
+    if kw:
+        opt = FitOptions(**{**asdict(opt), **kw})
+    if opt.mode not in ("envelope", "components"):
+        raise MeshImportError("mode must be 'envelope' or 'components'")
+    if not (1 <= int(opt.degree) <= 5):
+        raise MeshImportError("degree must be between 1 and 5")
+    V = np.asarray(V, dtype=float).reshape(-1, 3)
+    F = np.asarray(F, dtype=np.int64).reshape(-1, 3)
+    V, F, diag = _clean_mesh(V, F)
+    rng = np.random.default_rng(opt.seed)
+    tol = float(opt.tol_rel) * diag
+    rep = FitReport(n_vertices=len(V), n_triangles=len(F), diagonal=diag, mode=opt.mode, tol=tol,
+                    bbox=np.concatenate([V.min(0), V.max(0)]).tolist())
+
+    lab = _components(len(V), F)
+    ids, inv = np.unique(lab, return_inverse=True)
+    rep.n_components = len(ids)
+    area = _tri_areas(V, F)
+    bodies = [F]
+    if opt.mode == "components" and len(ids) > 1:
+        a = np.bincount(inv, weights=area)
+        order = np.argsort(-a)
+        keep = [k for k in order if a[k] >= opt.min_component_frac * a.sum()][: int(opt.max_components)]
+        bodies = [F[inv == k] for k in keep]
+        rep.n_dropped = len(ids) - len(keep)
+        if rep.n_dropped:
+            lost = 1 - sum(a[k] for k in keep) / a.sum()
+            rep.warnings.append(f"{rep.n_dropped} small component(s) dropped ({100 * lost:.1f}% of mesh area)")
+    elif len(ids) > 1:
+        rep.warnings.append(
+            f"mesh has {len(ids)} separate components; one envelope is wrapped around all of them "
+            "(mode='components' fits the large ones individually)"
+        )
+
+    patches, dense, misses, dists = [], [], [], []
+    for bi, Fb in enumerate(bodies):
+        try:
+            patch, pts, info, dist = _fit_body(V, Fb, opt, tol, bi, rng)
+        except MeshImportError as ex:
+            if len(bodies) == 1:
+                raise
+            rep.warnings.append(f"component {bi} skipped: {ex}")
+            rep.n_dropped += 1
+            continue
+        patches.append(patch)
+        dense.append(pts)
+        dists.append(dist)
+        misses.append(info["ray_miss"])
+        rep.patches.append(info)
+    if not patches:
+        raise MeshImportError("no component could be fitted")
+    rep.n_fitted = len(patches)
+    if len(patches) > 1:
+        rep.warnings.append(
+            f"{len(patches)} separate solids that may overlap; the PO solver does not model occlusion between parts"
+        )
+    rep.ray_miss = float(np.mean(misses))
+
+    # ---- fit error, measured on what OpenCascade will write ----------------
+    P = np.concatenate([_occ_points(p) for p in patches])
+    d_s = np.min([d(P) for d in dists], axis=0)
+    rep.surface_rms = float(np.sqrt(np.mean(d_s**2)))
+    rep.surface_p95 = float(np.percentile(d_s, 95))
+    rep.surface_max = float(d_s.max())
+    rep.surface_rms_rel = rep.surface_rms / diag
+    Q = _sample_mesh(V, F, 60_000, rng)
+    d_m = np.min([_dist_to_grid(Q, G) for G in dense], axis=0)
+    rep.mesh_rms = float(np.sqrt(np.mean(d_m**2)))
+    rep.mesh_p95 = float(np.percentile(d_m, 95))
+    rep.mesh_max = float(d_m.max())
+    rep.coverage_tol = max(3 * tol, 0.01 * diag)
+    rep.coverage = float(np.mean(d_m <= rep.coverage_tol))
+    rep.converged = rep.surface_rms <= tol * 1.25
+
+    if not rep.converged:
+        rep.warnings.append(
+            f"surface deviation {100 * rep.surface_rms_rel:.2f}% of the model size exceeds the "
+            f"{100 * opt.tol_rel:.2f}% target (sharp edges or fine detail are smoothed)"
+        )
+    if rep.coverage < 0.9:
+        rep.warnings.append(
+            f"only {100 * rep.coverage:.0f}% of the mesh area lies on the fitted skin; the rest is interior, "
+            "re-entrant or detached geometry that an outer envelope cannot follow"
+        )
+    if rep.ray_miss > 0.05:
+        rep.warnings.append(
+            f"{100 * rep.ray_miss:.0f}% of sampling rays missed the mesh (open or strongly non-convex "
+            "sections); gaps were bridged by interpolation"
+        )
+    return patches, rep
+
+
+def build_solids(patches):
+    """B-Rep of fitted patches: every patch is its own closed solid (one solid,
+    or a compound of them). Returns ``(shape, all_watertight)``."""
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Compound
+
+    from .cad_io import build_shape, is_watertight
+
+    solids = [build_shape([p]) for p in patches]
+    ok = all(is_watertight(s) for s in solids)
+    if len(solids) == 1:
+        return solids[0], ok
+    bb, comp = BRep_Builder(), TopoDS_Compound()
+    bb.MakeCompound(comp)
+    for sd in solids:
+        bb.Add(comp, sd)
+    return comp, ok
+
+
+def glb_to_step(
+    source: Union[str, bytes, os.PathLike],
+    out_path: str,
+    options: Optional[FitOptions] = None,
+    scale: float = 1000.0,
+    up: str = "y",
+    **kw,
+):
+    """Convert a GLB / glTF mesh to a STEP file of smooth NURBS solids.
+
+    Returns ``(patches, report)``. ``scale`` and ``up`` as in
+    :func:`read_gltf`; other keyword arguments override :class:`FitOptions`.
+    """
+    from .cad_io import write_step_shape
+
+    V, F = read_gltf(source, scale=scale, up=up)
+    patches, rep = fit_mesh(V, F, options, **kw)
+    shape, rep.watertight = build_solids(patches)
+    write_step_shape(shape, out_path)
+    if not rep.watertight:
+        rep.warnings.append("exported shape is not watertight")
+    return patches, rep
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="python -m cem_shape_opt.mesh_import",
+        description="Convert a GLB / glTF mesh to a STEP file of smooth NURBS surfaces.",
+    )
+    ap.add_argument("input", help=".glb or .gltf file")
+    ap.add_argument("output", nargs="?", help="STEP file to write (default: input name with .step)")
+    ap.add_argument("--mode", choices=["envelope", "components"], default="envelope")
+    ap.add_argument("--axis", default="auto", help="body axis: auto, x, y or z (model frame, after --up)")
+    ap.add_argument("--tol", type=float, default=0.1, help="target RMS deviation in %% of the model size")
+    ap.add_argument("--n-around", type=int, default=None, help="fixed control points around the body")
+    ap.add_argument("--n-along", type=int, default=None, help="fixed control points along the body")
+    ap.add_argument("--scale", type=float, default=1000.0, help="file units to mm (glTF is metres: 1000)")
+    ap.add_argument("--up", choices=["y", "z"], default="y", help="up axis of the file (glTF: y)")
+    ap.add_argument("--smooth", type=float, default=1e-4, help="fairing weight")
+    ap.add_argument("--json", default=None, help="also write the fit report as JSON")
+    a = ap.parse_args(argv)
+    out = a.output or os.path.splitext(a.input)[0] + ".step"
+    try:
+        from main import _quiet_occ
+
+        _quiet_occ()
+    except Exception:  # pragma: no cover
+        pass
+    try:
+        _, rep = glb_to_step(a.input, out, scale=a.scale, up=a.up, mode=a.mode, axis=a.axis,
+                             tol_rel=a.tol / 100.0, n_around=a.n_around, n_along=a.n_along, smooth=a.smooth)
+    except (MeshImportError, OSError) as ex:
+        print(f"error: {ex}", file=sys.stderr)
+        return 2
+    print(rep.format())
+    print(f"wrote {out}")
+    if a.json:
+        with open(a.json, "w") as fh:
+            json.dump(rep.to_dict(), fh, indent=1)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

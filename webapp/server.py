@@ -3,6 +3,7 @@
 Wraps the existing modules; no logic is duplicated:
 
 * ``cem_shape_opt.cad_io``      STEP/IGES import, default shell, STEP export
+* ``cem_shape_opt.mesh_import`` GLB/glTF mesh -> fitted NURBS -> STEP
 * ``cem_shape_opt.curved_cem``  PO monostatic RCS sweeps
 * ``main.run``                  full optimise pipeline (shape_optimizer)
 * ``blueprint_3d``              3-view calibration and spline tracing
@@ -36,6 +37,7 @@ from typing import Dict, List, Literal, Optional, Tuple
 
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -44,6 +46,7 @@ from .jobs import Job, JobManager
 
 STATIC_DIR = Path(__file__).parent / "static"
 CAD_EXT = {".step", ".stp", ".iges", ".igs"}
+MESH_EXT = {".glb", ".gltf"}
 IMG_EXT = {".png", ".jpg", ".jpeg", ".svg"}
 
 
@@ -140,7 +143,7 @@ class ModelEntry:
     id: str
     name: str
     path: str
-    kind: str = "upload"  # upload | default | optimised | keep_in
+    kind: str = "upload"  # upload | default | optimised | keep_in | converted
     parent: Optional[str] = None
     created: float = field(default_factory=time.time)
     n_patches: int = 0
@@ -457,6 +460,39 @@ def create_app(data_dir: Optional[str] = None, token: Optional[str] = None,
         except Exception as ex:
             path.unlink(missing_ok=True)
             raise HTTPException(400, f"could not read CAD file: {ex}")
+        return e.public()
+
+    @app.post("/api/models/convert")
+    async def convert_mesh(
+        file: UploadFile = File(...),
+        mode: Literal["envelope", "components"] = "envelope",
+        axis: Literal["auto", "x", "y", "z"] = "auto",
+        tol_pct: float = 0.1,
+        scale: float = 1000.0,
+        up: Literal["y", "z"] = "y",
+    ):
+        """GLB / glTF mesh -> fitted smooth NURBS patches -> STEP model. The
+        fit report (deviation, coverage, warnings) is stored as the model summary."""
+        from cem_shape_opt.mesh_import import MeshImportError, glb_to_step
+
+        if not (0.001 <= tol_pct <= 20) or not (1e-9 < abs(scale) < 1e9):
+            raise HTTPException(400, "tol_pct must be in [0.001, 20] and scale non-zero")
+        data, name = await read_upload(file, MESH_EXT)
+        mid, path = reg.new_path()
+
+        def work():
+            _, rep = glb_to_step(data, str(path), scale=scale, up=up, mode=mode, axis=axis, tol_rel=tol_pct / 100.0)
+            out = _safe_name(Path(name).stem + "_nurbs.step")
+            return reg.add(mid, path, out, kind="converted", summary=dict(fit=rep.to_dict(), source=name))
+
+        try:
+            e = await run_in_threadpool(work)
+        except MeshImportError as ex:
+            path.unlink(missing_ok=True)
+            raise HTTPException(400, f"could not convert mesh: {ex}")
+        except Exception as ex:
+            path.unlink(missing_ok=True)
+            raise HTTPException(400, f"could not build NURBS model from mesh: {ex}")
         return e.public()
 
     @app.post("/api/models/default")
