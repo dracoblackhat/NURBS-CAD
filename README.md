@@ -74,6 +74,8 @@ r.export_step("hull_opt.step")
 * **Optimisers** (`method=`), both fed by one jitted `jax.value_and_grad` reverse sweep per evaluation (control points -> r, n, |r_u x r_v| -> PO Gauss-Legendre -> scalar loss, all `jax.numpy`):
   * `"L-BFGS-B"` (default): box bounds, augmented Lagrangian for keep-ins. Scales to thousands of variables.
   * `"SLSQP"`: true constraints. Box bounds, one KS-aggregated inequality per keep-in volume, exact-C2 edges, optional `fair_max` cap on bending energy; Jacobians from `jax.jacrev`. Best below ~1000 variables.
+  * `fix_volume=True`: enclosed volume held (SLSQP: equality V/V0 = 1; L-BFGS-B: penalty `w_volume`). `disp_bounds=(lo, hi)`: box bounds on the design displacements in model units (both backends).
+  * SLSQP `strict_seams`: seams that are not parametrically C2 get G1/G2 inequality constraints (`seam_g1_tol_deg`, `seam_g2_tol`); L-BFGS-B folds the same measures into the objective (`w_g1`, `w_g2`).
   * Raw sensitivity: `f, P0 = so.rcs_value_and_grad(m, sectors, length_scale=1e-3); J, dJ_dP = f(P0)`.
 * **Parameterisations** (`param=`): `"ffd"` (default; cubic B-spline FFD lattice `param_kw=dict(lattice=(8,5,5), axes=(1,2), fixed_layers=1, max_disp=...)`), `"direct"` (control-point offsets along the surface normal, `direction="outward"` to only add material), `"direct_xyz"`. All are linear in the design vector; coincident control points (shared edges, poles) always move together.
 * **Sectors**: monostatic or `bistatic=(inc_az, inc_el)`, any pol pairs (`"HH","VV","HV","VH"`), `aggregate="mean"` (10 log10 mean sigma) or `"max"` (soft max in dB). Objective is the weighted dB change from the start.

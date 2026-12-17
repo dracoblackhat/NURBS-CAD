@@ -758,10 +758,10 @@ class ShapeObjective:
 
     def __init__(self, model, sectors: Sequence[Sector], param: _LinearParam,
                  keep_ins=(), clearance=0.0, length_scale=1.0,
-                 w_fair=1.0, w_g1=100.0, w_g2=1.0,
+                 w_fair=1.0, w_g1=1e4, w_g2=10.0,
                  quad_order=6, cell_size=0.5, shadow_width=0.02, max_elements=2**23,
                  constraint_samples_per_span=16, edge_samples=16, fair_samples_per_span=4,
-                 sampling_margin=True):
+                 sampling_margin=True, w_volume=0.0):
         self.patches = list(getattr(model, "patches", model))
         self.model = model
         self.sectors = list(sectors)
@@ -789,6 +789,8 @@ class ShapeObjective:
         self.cgrid = _make_grid(self.patches, offsets, constraint_samples_per_span)
         self.check_grid = _make_grid(self.patches, offsets, 3 * constraint_samples_per_span)
         self.cscale = max(self.clearance, 1e-3 * self.Lref)
+        self.w_volume = float(w_volume)
+        self.vol0 = float(self.volume(jnp.asarray(x0))) or 1.0
         # The optimiser only sees the surface at the sample points. A keep-in
         # corner between two samples can be closer than either sample says, so
         # the optimisation grid uses a clearance padded by the worst case for
@@ -838,11 +840,11 @@ class ShapeObjective:
     def fairness(self, x):
         return self._bending(x, jnp.asarray(self.param.x0)) / self.fair_ref
 
-    def _edge_metrics(self, x):
+    def _edge_metrics(self, x, only=None):
         """Per-sample |nA x nB|^2 and (L * curvature jump)^2 (max over three
         tangent directions) on all shared edges."""
         g1s, g2s = [], []
-        for pa, pb, along in self.edge_sets:
+        for pa, pb, along in (self.edge_sets if only is None else [self.edge_sets[i] for i in only]):
             A = _pts_eval(x, pa)
             B = _pts_eval(x, pb)
             nA = _unit_normal(A[1], A[2], pa.reversed)
@@ -858,6 +860,38 @@ class ShapeObjective:
             jumps = jnp.stack(jumps, -1) * self.Lref
             g2s.append(jnp.max(jumps**2, -1))
         return jnp.concatenate(g1s), jnp.concatenate(g2s)
+
+    def seam_constraints(self, x, g1_tol_deg=0.1, g2_tol=0.05):
+        """Strict seam continuity as inequalities (>= 0 feasible), two per
+        shared edge that is not already held exactly C2:
+        1 - mean(excess sin^2 normal angle) / sin^2(g1_tol_deg) and
+        1 - mean(excess (Lref * curvature jump)^2) / g2_tol^2, where excess
+        is the increase over the initial model at each edge sample."""
+        held = {i for i, _ in self.c2_edges}
+        out, off = [], 0
+        t1, t2 = math.sin(math.radians(g1_tol_deg)) ** 2, g2_tol**2
+        for i, (pa, _, _) in enumerate(self.edge_sets):
+            n = pa.B[0].shape[0]
+            if i not in held:
+                m1, m2 = self._edge_metrics(x, only=[i])
+                e1 = jnp.mean(jnp.maximum(m1 - jnp.asarray(self.g1_0[off : off + n]), 0.0))
+                e2 = jnp.mean(jnp.maximum(m2 - jnp.asarray(self.g2_0[off : off + n]), 0.0))
+                out += [1.0 - e1 / t1, 1.0 - e2 / t2]
+            off += n
+        return jnp.stack(out) if out else jnp.zeros((0,))
+
+    def volume(self, x):
+        """Enclosed volume (model units^3) by the divergence theorem,
+        (1/3) sum r . (r_u x r_v) du dv on the constraint grid."""
+        V = 0.0
+        for g in self.cgrid:
+            S, Su, Sv = _grid_eval(x, g, second=False)
+            f = jnp.sum(S * jnp.cross(Su, Sv), -1) * jnp.asarray(g.area * g.mask)
+            V = V + (-1.0 if g.reversed else 1.0) * jnp.sum(f)
+        return V / 3.0
+
+    def volume_ratio(self, x):
+        return self.volume(x) / self.vol0 - 1.0
 
     def c2_edge_residual(self, x, edges=None):
         """Linear residual [S_A - S_B, dA - a dB, ddA - a^2 ddB] (cross-edge
@@ -933,6 +967,8 @@ class ShapeObjective:
         + fairness + G1/G2 penalties. Pure jax.numpy from z to the scalar."""
         x, t = self.terms(z)
         L = t["rcs"] + self.w_fair * t["fair"] + self.w_g1 * t["g1"] + self.w_g2 * t["g2"]
+        if self.w_volume > 0:
+            L = L + self.w_volume * self.volume_ratio(x) ** 2
         sb = getattr(self.param, "soft_bounds", None)
         if sb is not None:
             zb = self.param.base_z(z)
@@ -1028,6 +1064,7 @@ class ShapeOptResult:
     history: List[dict] = field(default_factory=list)
     scipy_results: List[object] = field(default_factory=list)
     method: str = "L-BFGS-B"
+    volume_change: float = 0.0  # V/V0 - 1
 
     @property
     def reduction_db(self) -> np.ndarray:
@@ -1095,8 +1132,8 @@ def optimize_shape(
     feas_tol: float = 1e-3,
     ensure_feasible: bool = True,
     w_fair: float = 1.0,
-    w_g1: float = 100.0,
-    w_g2: float = 1.0,
+    w_g1: float = 1e4,
+    w_g2: float = 10.0,
     shadow_width: float = 0.02,
     quad_order: int = 6,
     cell_size: float = 0.5,
@@ -1105,6 +1142,12 @@ def optimize_shape(
     exact_c2_edges: bool = True,
     ks_rho: float = 200.0,
     fair_max: Optional[float] = None,
+    fix_volume: bool = False,
+    w_volume: Optional[float] = None,
+    strict_seams: bool = True,
+    seam_g1_tol_deg: float = 0.1,
+    seam_g2_tol: float = 0.05,
+    disp_bounds: Optional[Tuple] = None,
     ftol: float = 1e-7,
     param_kw: Optional[dict] = None,
     callback: Optional[Callable[[dict], None]] = None,
@@ -1128,6 +1171,18 @@ def optimize_shape(
       equalities for exact-C2 edges, and optionally ``fair_max`` (hard cap
       on the bending-energy ratio). Constraint Jacobians come from
       ``jax.jacrev``. Best below ~1000 design variables.
+
+    ``fix_volume``: hold the enclosed volume. SLSQP: nonlinear equality
+    V/V0 - 1 = 0. L-BFGS-B: penalty ``w_volume`` * (V/V0 - 1)^2 (default
+    1e5 when ``fix_volume``). ``strict_seams`` (SLSQP): shared edges that
+    are not parametrically C2 (those are held exactly) get G1/G2 inequality
+    constraints: mean normal-angle growth <= ``seam_g1_tol_deg`` and mean
+    curvature-jump growth x Lref <= ``seam_g2_tol``. L-BFGS-B folds the same
+    quantities into the objective with ``w_g1`` / ``w_g2``.
+    ``disp_bounds`` = (lo, hi): box bounds on the design displacements in
+    model units (scalars or one value per design variable), tightening the
+    parameterisation's own +-max_disp. For ``DirectParam(mode="normal")``
+    lo/hi are inward/outward limits of each control point.
     Returns a :class:`ShapeOptResult`; ``result.export_step(path)`` writes
     the readjusted CAD.
     """
@@ -1142,8 +1197,19 @@ def optimize_shape(
             param = DirectParam(patches, mode="xyz", **kw)
         else:
             raise ValueError(param)
+    if disp_bounds is not None:
+        lo = np.broadcast_to(np.asarray(disp_bounds[0], float) / param.max_disp, (param.n,))
+        hi = np.broadcast_to(np.asarray(disp_bounds[1], float) / param.max_disp, (param.n,))
+        if np.any(lo > hi):
+            raise ValueError("disp_bounds: lower bound above upper bound")
+        param.lower, param.upper = np.maximum(param.lower, lo), np.minimum(param.upper, hi)
+        if np.any(param.lower > 0) or np.any(param.upper < 0):
+            raise ValueError("disp_bounds must contain zero displacement (the starting shape)")
+    is_slsqp = method.lower() == "slsqp"
+    if w_volume is None:
+        w_volume = 1e5 if (fix_volume and not is_slsqp) else 0.0
     obj = ShapeObjective(patches, sectors, param, keep_ins, clearance, length_scale, w_fair, w_g1, w_g2,
-                         quad_order, cell_size, shadow_width, max_elements)
+                         quad_order, cell_size, shadow_width, max_elements, w_volume=w_volume)
     method = {"l-bfgs-b": "L-BFGS-B", "lbfgsb": "L-BFGS-B", "slsqp": "SLSQP"}.get(method.lower())
     if method is None:
         raise ValueError("method must be 'L-BFGS-B' or 'SLSQP'")
@@ -1178,8 +1244,9 @@ def optimize_shape(
     stages = al_iters if obj.keep_ins else 1
     if method == "SLSQP":
         stages = 0
+        extra = dict(fix_volume=fix_volume, seams=(seam_g1_tol_deg, seam_g2_tol) if strict_seams else None)
         z = _run_slsqp(obj, param, k, bounds, lin_bounds, max_iter, ks_rho, fair_max, ftol,
-                       history, results, callback, verbose, t0)
+                       history, results, callback, verbose, t0, extra)
     per_stage = max(1, int(math.ceil(max_iter / max(stages, 1))))
     prev_viol = np.inf
 
@@ -1252,11 +1319,12 @@ def optimize_shape(
         min_clearance_before=clear0, min_clearance_after=obj.min_clearance(jnp.asarray(x)),
         fairness=float(t["fair"]), g1=float(t["g1"]), g2=float(t["g2"]),
         feasibility_scale=scale, history=history, scipy_results=results, method=method,
+        volume_change=float(obj.volume_ratio(jnp.asarray(x))),
     )
 
 
 def _run_slsqp(obj, param, k, bounds, lin_bounds, max_iter, ks_rho, fair_max, ftol,
-               history, results, callback, verbose, t0):
+               history, results, callback, verbose, t0, extra):
     """SLSQP on the scaled design zz = k z with AD gradients/Jacobians."""
     og = obj.make_objective_and_grad()
 
@@ -1287,6 +1355,29 @@ def _run_slsqp(obj, param, k, bounds, lin_bounds, max_iter, ks_rho, fair_max, ft
             return cache
 
         cons.append(dict(type="ineq", fun=lambda zz: both(zz)["v"], jac=lambda zz: both(zz)["J"]))
+    def add_ad_constraint(kind, c):
+        """Vector constraint c(z) with its exact reverse-mode Jacobian."""
+        def both(z):
+            J, v = jax.jacrev(lambda zz: (c(zz),) * 2, has_aux=True)(z)
+            return v, J
+
+        jit, memo = jax.jit(both), {}
+
+        def get(zz):
+            key = zz.tobytes()
+            if memo.get("key") != key:
+                v, J = jit(jnp.asarray(zz) / k)
+                memo.update(key=key, v=np.atleast_1d(np.asarray(v, float)),
+                            J=np.atleast_2d(np.asarray(J, float)) / k)
+            return memo
+
+        cons.append(dict(type=kind, fun=lambda zz: get(zz)["v"], jac=lambda zz: get(zz)["J"]))
+
+    if extra.get("fix_volume"):
+        add_ad_constraint("eq", lambda z: jnp.atleast_1d(obj.volume_ratio(param.x_of(z))))
+    if extra.get("seams") and len(obj.edge_sets) > len(obj.c2_edges):
+        t1, t2 = extra["seams"]
+        add_ad_constraint("ineq", lambda z: obj.seam_constraints(param.x_of(z), t1, t2))
     if fair_max is not None:
         fg = jax.jit(jax.value_and_grad(lambda z: fair_max - obj.fairness(param.x_of(z))))
         cons.append(dict(type="ineq", fun=lambda zz: float(fg(jnp.asarray(zz) / k)[0]),

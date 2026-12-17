@@ -231,3 +231,61 @@ def test_slsqp_multipatch_keeps_edges_g2_and_bounds():
 def test_unknown_method_rejected():
     with pytest.raises(ValueError):
         so.optimize_shape(small_shell(), SECTOR, method="nelder-mead", max_iter=1)
+
+
+# -- dual backends: volume, strict seams, displacement bounds ----------------
+
+
+def test_volume_matches_occ_and_has_exact_gradient():
+    from cem_shape_opt.cad_io import _volume
+
+    patches = small_shell()
+    par = so.FFDParam(patches, lattice=(4, 3, 3))
+    obj = so.ShapeObjective(patches, SECTOR, par)
+    assert abs(obj.vol0 / _volume(build_shape(patches)) - 1) < 1e-3
+    f = lambda z: obj.volume_ratio(par.x_of(z))
+    z = 0.2 * np.random.default_rng(8).normal(size=par.n)
+    d = np.random.default_rng(9).normal(size=par.n)
+    h = 1e-6
+    fd = (f(z + h * d) - f(z - h * d)) / (2 * h)
+    assert abs(float(jax.grad(f)(jnp.asarray(z)) @ d) - float(fd)) < 1e-6 * max(1.0, abs(float(fd)))
+
+
+@pytest.mark.parametrize("method,tol", [("SLSQP", 5e-3), ("L-BFGS-B", 5e-3)])
+def test_fixed_volume(method, tol):
+    patches = small_shell()
+    free = so.optimize_shape(patches, SECTOR, param="direct", method=method, max_iter=25,
+                             param_kw=dict(direction="outward"))
+    assert free.volume_change > 2e-2  # outward-only moves must add volume ...
+    r = so.optimize_shape(patches, SECTOR, method=method, keep_ins=KEEP, clearance=CLEAR, max_iter=40,
+                          fix_volume=True)
+    assert abs(r.volume_change) < tol  # ... unless the volume is held
+    assert r.reduction_db[0] > 3.0
+    assert r.min_clearance_after >= CLEAR - 1e-9
+
+
+def test_slsqp_strict_seam_constraints():
+    """With the exact-C2 null space switched off, the seams are held by
+    nonlinear G1/G2 inequality constraints with jacrev Jacobians."""
+    patches = split_shell()
+    kw = dict(param="ffd", keep_ins=KEEP, clearance=CLEAR, max_iter=40, exact_c2_edges=False)
+    loose = so.optimize_shape(patches, SECTOR, method="SLSQP", strict_seams=False, w_g1=0.0, w_g2=0.0, **kw)
+    strict = so.optimize_shape(patches, SECTOR, method="SLSQP", seam_g1_tol_deg=0.1, seam_g2_tol=0.05, **kw)
+    n_loose, _, _, _ = edge_jumps(loose.model)
+    n_strict, rel_strict, _, _ = edge_jumps(strict.model)
+    assert n_loose > 2.0  # unconstrained seams crease
+    assert n_strict < 0.5 and rel_strict < 0.1  # tolerance is on the edge mean; max stays close
+    assert strict.reduction_db[0] > 3.0
+
+
+@pytest.mark.parametrize("method", ["SLSQP", "L-BFGS-B"])
+def test_displacement_box_bounds(method):
+    patches = small_shell()
+    r = so.optimize_shape(patches, SECTOR, param="direct", method=method, max_iter=25,
+                          disp_bounds=(-0.002, 0.01))
+    par = so.DirectParam(patches)
+    disp = r.z * par.max_disp  # normal offsets in model units
+    assert disp.min() >= -0.002 - 1e-9 and disp.max() <= 0.01 + 1e-9
+    assert np.abs(disp).max() > 1e-3
+    with pytest.raises(ValueError):
+        so.optimize_shape(patches, SECTOR, param="direct", disp_bounds=(0.001, 0.01), max_iter=1)
