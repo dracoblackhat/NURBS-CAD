@@ -56,6 +56,8 @@ units (mm for STEP/IGES); ``length_scale`` converts to metres for the EM.
 
 from __future__ import annotations
 
+import csv
+import logging
 import math
 import time
 import warnings
@@ -71,6 +73,8 @@ from .cad_io import CadModel, NurbsPatch, pack_control_points, unpack_control_po
 
 import jax
 import jax.numpy as jnp
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "Sector",
@@ -960,6 +964,9 @@ class ShapeObjective:
         w = jnp.asarray([s.weight for s in self.sectors])
         out = dict(rcs=jnp.sum(w * rcs) / jnp.sum(w), sector_db=rcs, fair=self.fairness(x))
         out["g1"], out["g2"] = self.continuity(x)
+        # constraint monitors (model units / relative), logged every iteration
+        out["viol"] = (jnp.max(jnp.maximum(self.keep_in_h(x), 0.0)) * self.cscale) if self.keep_ins else 0.0
+        out["dvol"] = self.volume_ratio(x)
         return x, out
 
     def objective(self, z):
@@ -1065,6 +1072,8 @@ class ShapeOptResult:
     scipy_results: List[object] = field(default_factory=list)
     method: str = "L-BFGS-B"
     volume_change: float = 0.0  # V/V0 - 1
+    iterations: List[dict] = field(default_factory=list)  # per quasi-Newton step
+    step_path: Optional[str] = None
 
     @property
     def reduction_db(self) -> np.ndarray:
@@ -1115,7 +1124,62 @@ def rcs_value_and_grad(model, sectors: Sequence[Sector], length_scale: float = 1
                         for s, v in zip(sectors, vecs)])
         return jnp.sum(w * db) / jnp.sum(w)
 
-    return jax.jit(jax.value_and_grad(J)), P0
+    f = jax.jit(jax.value_and_grad(J))
+    f.loss = jax.jit(J)  # the plain scalar loss, e.g. for jax.test_util.check_grads
+    return f, P0
+
+
+class _IterLog:
+    """Per-iteration convergence log shared by both backends.
+
+    ``record`` is called at every function evaluation, ``step`` once per
+    accepted quasi-Newton iterate (SciPy callback). Each step logs the
+    iteration count, objective, ||grad J|| (w.r.t. the normalised design
+    vector), the keep-in constraint violation (model units, against the
+    padded clearance of the optimisation grid) and the relative volume
+    error, to ``logging`` (INFO), stdout if ``verbose``, and ``log_path``
+    (CSV) if given."""
+
+    FIELDS = ("iter", "stage", "evals", "objective", "grad_norm", "constraint_violation",
+              "volume_error", "rcs_db", "fair", "g1", "g2", "t")
+
+    def __init__(self, t0, callback=None, verbose=False, log_path=None):
+        self.t0, self.callback, self.verbose, self.log_path = t0, callback, verbose, log_path
+        self.history: List[dict] = []
+        self.iterations: List[dict] = []
+        self._by_z: Dict[bytes, dict] = {}
+        if log_path:
+            with open(log_path, "w", newline="") as f:
+                csv.writer(f).writerow(self.FIELDS)
+
+    def record(self, zz, stage, L, t, g):
+        rec = dict(stage=stage, loss=float(L), objective=float(L), grad_norm=float(np.linalg.norm(g)),
+                   constraint_violation=float(t["viol"]), volume_error=float(t["dvol"]),
+                   rcs_db=float(t["rcs"]), fair=float(t["fair"]), g1=float(t["g1"]), g2=float(t["g2"]),
+                   t=time.time() - self.t0)
+        self.history.append(rec)
+        if len(self._by_z) > 256:
+            self._by_z.clear()
+        self._by_z[np.asarray(zz).tobytes()] = rec
+        return rec
+
+    def step(self, zz):
+        if not self.history:
+            return
+        rec = self._by_z.get(np.asarray(zz).tobytes(), self.history[-1])
+        it = dict(rec, iter=len(self.iterations) + 1, evals=len(self.history))
+        self.iterations.append(it)
+        msg = (f"it {it['iter']:4d} [stage {it['stage']}]  J {it['objective']:+.5f}  |grad J| {it['grad_norm']:.3e}  "
+               f"viol {it['constraint_violation']:.3e}  dV/V {it['volume_error']:+.2e}  "
+               f"rcs {it['rcs_db']:+.3f} dB  fair {it['fair']:.2e}  {it['t']:.1f}s")
+        logger.info(msg)
+        if self.verbose:
+            print(msg)
+        if self.log_path:
+            with open(self.log_path, "a", newline="") as f:
+                csv.writer(f).writerow([it[k] for k in self.FIELDS])
+        if self.callback is not None:
+            self.callback(it)
 
 
 def optimize_shape(
@@ -1152,6 +1216,8 @@ def optimize_shape(
     param_kw: Optional[dict] = None,
     callback: Optional[Callable[[dict], None]] = None,
     verbose: bool = False,
+    log_path: Optional[str] = None,
+    export_path: Optional[str] = None,
 ) -> ShapeOptResult:
     """Minimise weighted sector backscatter (dB, relative to the start) of a
     NURBS model subject to keep-in clearance and smoothness.
@@ -1183,8 +1249,17 @@ def optimize_shape(
     model units (scalars or one value per design variable), tightening the
     parameterisation's own +-max_disp. For ``DirectParam(mode="normal")``
     lo/hi are inward/outward limits of each control point.
-    Returns a :class:`ShapeOptResult`; ``result.export_step(path)`` writes
-    the readjusted CAD.
+    Convergence log: every quasi-Newton iteration records iteration count,
+    objective, ||grad J||, constraint violation and volume error in
+    ``result.iterations`` (also sent to ``logging`` at INFO, printed with
+    ``verbose``, written as CSV to ``log_path``, and passed to
+    ``callback``). ``result.history`` has the same fields per function
+    evaluation (line-search trials included).
+
+    Returns a :class:`ShapeOptResult`. The optimised control points are
+    written back into the NURBS patches (``result.model``);
+    ``export_path`` (or ``result.export_step(path)``) rebuilds the B-Rep
+    and writes the STEP file.
     """
     patches = list(getattr(model, "patches", model))
     if isinstance(param, str):
@@ -1240,34 +1315,25 @@ def optimize_shape(
     n_h = int(obj.keep_in_h(x0j).shape[0]) if obj.keep_ins else 1
     lam = jnp.zeros(n_h)
     mu = float(mu0)
-    history, results = [], []
+    log = _IterLog(t0, callback, verbose, log_path)
+    history, results = log.history, []
     stages = al_iters if obj.keep_ins else 1
     if method == "SLSQP":
         stages = 0
         extra = dict(fix_volume=fix_volume, seams=(seam_g1_tol_deg, seam_g2_tol) if strict_seams else None)
         z = _run_slsqp(obj, param, k, bounds, lin_bounds, max_iter, ks_rho, fair_max, ftol,
-                       history, results, callback, verbose, t0, extra)
+                       log, results, extra)
     per_stage = max(1, int(math.ceil(max_iter / max(stages, 1))))
     prev_viol = np.inf
 
     for stage in range(stages):
         def fun(zz):
             (L, t), g = vg(jnp.asarray(zz) / k, lam, mu)
-            g = g / k
-            rec = dict(stage=stage, loss=float(L), rcs_db=float(t["rcs"]), fair=float(t["fair"]),
-                       g1=float(t["g1"]), g2=float(t["g2"]), t=time.time() - t0)
-            history.append(rec)
-            return float(L), np.asarray(g, dtype=float)
+            g = np.asarray(g, dtype=float)
+            log.record(zz, stage, L, t, g)
+            return float(L), g / k
 
-        def cb(zz):
-            if callback is not None:
-                callback(history[-1])
-            if verbose:
-                r = history[-1]
-                print(f"[{r['stage']}] it {len(history):4d}  loss {r['loss']:+.4f}  rcs {r['rcs_db']:+.3f} dB  "
-                      f"fair {r['fair']:.2e}  g1 {r['g1']:.1e}  g2 {r['g2']:.1e}  {r['t']:.1f}s")
-
-        res = scipy.optimize.minimize(fun, z, jac=True, method="L-BFGS-B", bounds=bounds, callback=cb,
+        res = scipy.optimize.minimize(fun, z, jac=True, method="L-BFGS-B", bounds=bounds, callback=log.step,
                                       options=dict(maxiter=per_stage, maxcor=20))
         results.append(res)
         z = np.asarray(res.x)
@@ -1313,26 +1379,31 @@ def optimize_shape(
     before = evaluate_sectors(patches, sectors, x=param.x0, quad=obj.quad, max_elements=max_elements)
     after = evaluate_sectors(patches, sectors, x=x, quad=obj.quad, max_elements=max_elements)
     new_model = unpack_control_points(model, x, param.layout)
-    return ShapeOptResult(
+    out = ShapeOptResult(
         model=new_model, x0=param.x0, x=x, z=z,
         sector_db_before=before, sector_db_after=after,
         min_clearance_before=clear0, min_clearance_after=obj.min_clearance(jnp.asarray(x)),
         fairness=float(t["fair"]), g1=float(t["g1"]), g2=float(t["g2"]),
         feasibility_scale=scale, history=history, scipy_results=results, method=method,
-        volume_change=float(obj.volume_ratio(jnp.asarray(x))),
+        volume_change=float(obj.volume_ratio(jnp.asarray(x))), iterations=log.iterations,
     )
+    if export_path:
+        out.export_step(export_path)
+        out.step_path = str(export_path)
+        logger.info("optimised control points written to %s", export_path)
+    return out
 
 
 def _run_slsqp(obj, param, k, bounds, lin_bounds, max_iter, ks_rho, fair_max, ftol,
-               history, results, callback, verbose, t0, extra):
+               log, results, extra):
     """SLSQP on the scaled design zz = k z with AD gradients/Jacobians."""
     og = obj.make_objective_and_grad()
 
     def fun(zz):
         (L, t), g = og(jnp.asarray(zz) / k)
-        history.append(dict(stage=0, loss=float(L), rcs_db=float(t["rcs"]), fair=float(t["fair"]),
-                            g1=float(t["g1"]), g2=float(t["g2"]), t=time.time() - t0))
-        return float(L), np.asarray(g, dtype=float) / k
+        g = np.asarray(g, dtype=float)
+        log.record(zz, 0, L, t, g)
+        return float(L), g / k
 
     cons = []
     if lin_bounds is not None:
@@ -1383,15 +1454,7 @@ def _run_slsqp(obj, param, k, bounds, lin_bounds, max_iter, ks_rho, fair_max, ft
         cons.append(dict(type="ineq", fun=lambda zz: float(fg(jnp.asarray(zz) / k)[0]),
                          jac=lambda zz: np.asarray(fg(jnp.asarray(zz) / k)[1], float) / k))
 
-    def cb(zz):
-        if callback is not None and history:
-            callback(history[-1])
-        if verbose and history:
-            r = history[-1]
-            print(f"[slsqp] eval {len(history):4d}  obj {r['loss']:+.4f}  rcs {r['rcs_db']:+.3f} dB  "
-                  f"fair {r['fair']:.2e}  {r['t']:.1f}s")
-
     res = scipy.optimize.minimize(fun, np.zeros(param.n), jac=True, method="SLSQP", bounds=bounds,
-                                  constraints=cons, callback=cb, options=dict(maxiter=max_iter, ftol=ftol))
+                                  constraints=cons, callback=log.step, options=dict(maxiter=max_iter, ftol=ftol))
     results.append(res)
     return np.asarray(res.x) / k

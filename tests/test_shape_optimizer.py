@@ -289,3 +289,98 @@ def test_displacement_box_bounds(method):
     assert np.abs(disp).max() > 1e-3
     with pytest.raises(ValueError):
         so.optimize_shape(patches, SECTOR, param="direct", disp_bounds=(0.001, 0.01), max_iter=1)
+
+
+# -- gradient and convergence verification -----------------------------------
+
+from jax.test_util import check_grads
+
+GRAD_RTOL = 1e-5
+
+
+def _central_fd_rel_err(f, x, g, n_dirs=4, h=1e-6, seed=0):
+    """Worst relative error of g . d against central differences of f."""
+    rng = np.random.default_rng(seed)
+    worst = 0.0
+    for _ in range(n_dirs):
+        d = rng.normal(size=np.shape(x))
+        d /= np.linalg.norm(d)
+        fd = (float(f(x + h * d)) - float(f(x - h * d))) / (2 * h)
+        worst = max(worst, abs(float(np.sum(np.asarray(g) * d)) - fd) / max(abs(fd), 1e-12))
+    return worst
+
+
+def test_check_grads_rcs_loss_wrt_control_points():
+    """dJ/dP (reverse mode through NURBS evaluation, normals, Jacobians and
+    the PO quadrature) against numerical derivatives, 1e-5 relative."""
+    patches = small_shell()
+    f, P0 = so.rcs_value_and_grad(patches, SECTOR)
+    J = f.loss
+    P = jnp.asarray(P0 + 1e-3 * np.random.default_rng(10).normal(size=P0.shape))
+    check_grads(J, (P,), order=1, modes=["rev"], rtol=GRAD_RTOL, atol=GRAD_RTOL, eps=1e-6)
+    assert _central_fd_rel_err(J, np.asarray(P), f(P)[1], h=1e-7) < GRAD_RTOL
+
+
+@pytest.mark.parametrize("kind", ["ffd", "direct"])
+def test_check_grads_full_objective_wrt_design(kind):
+    """The complete scalar the optimisers minimise: RCS + fairness + seam
+    penalties + volume penalty + augmented-Lagrangian keep-in terms."""
+    patches = split_shell()
+    par = so.FFDParam(patches, lattice=(4, 3, 3)) if kind == "ffd" else so.DirectParam(patches)
+    obj = so.ShapeObjective(patches, SECTOR, par, keep_ins=KEEP, clearance=CLEAR, w_volume=1e3)
+    n_h = obj.keep_in_h(jnp.asarray(par.x0)).shape[0]
+    lam = jnp.asarray(np.random.default_rng(11).uniform(0, 0.1, n_h))
+    loss = jax.jit(lambda z: obj.loss(z, lam, 10.0)[0])
+    z = jnp.asarray(0.3 * np.random.default_rng(12).uniform(-1, 1, par.n))
+    assert float(obj.terms(z)[1]["viol"]) > 0  # keep-in terms are active at this point
+    check_grads(loss, (z,), order=1, modes=["rev"], rtol=GRAD_RTOL, atol=GRAD_RTOL, eps=1e-6)
+    g = obj.make_value_and_grad()(z, lam, 10.0)[1]
+    assert _central_fd_rel_err(loss, np.asarray(z), g) < GRAD_RTOL
+
+
+def test_check_grads_constraints():
+    patches = split_shell()
+    par = so.FFDParam(patches, lattice=(4, 3, 3))
+    obj = so.ShapeObjective(patches, SECTOR, par, keep_ins=KEEP, clearance=CLEAR)
+    z = jnp.asarray(0.3 * np.random.default_rng(13).uniform(-1, 1, par.n))
+    for c in (lambda z: obj.keep_in_ks(par.x_of(z)), lambda z: obj.volume_ratio(par.x_of(z)),
+              lambda z: obj.seam_constraints(par.x_of(z), 5.0, 5.0)):
+        check_grads(jax.jit(c), (z,), order=1, modes=["rev"], rtol=GRAD_RTOL, atol=GRAD_RTOL, eps=1e-6)
+
+
+@pytest.mark.parametrize("method", ["L-BFGS-B", "SLSQP"])
+def test_convergence_log_and_step_writeback(method, tmp_path, caplog):
+    import csv
+    import logging
+
+    from cem_shape_opt.cad_io import load_cad
+
+    patches = small_shell()
+    log_path, step_path = tmp_path / "conv.csv", tmp_path / "opt.step"
+    seen = []
+    with caplog.at_level(logging.INFO, logger="cem_shape_opt.shape_optimizer"):
+        r = so.optimize_shape(patches, SECTOR, method=method, keep_ins=KEEP, clearance=CLEAR, max_iter=20,
+                              fix_volume=True, log_path=str(log_path), export_path=str(step_path),
+                              callback=seen.append)
+    its = r.iterations
+    assert len(its) == sum(res.nit for res in r.scipy_results) > 0
+    assert [it["iter"] for it in its] == list(range(1, len(its) + 1))
+    for it in its:
+        assert np.isfinite(it["objective"]) and np.isfinite(it["grad_norm"]) and it["grad_norm"] > 0
+        assert it["constraint_violation"] >= 0 and np.isfinite(it["volume_error"])
+    assert its[-1]["rcs_db"] < its[0]["rcs_db"] <= 0.5
+    assert seen == its
+    assert sum("|grad J|" in m for m in caplog.messages) == len(its)
+    rows = list(csv.DictReader(open(log_path)))
+    assert len(rows) == len(its)
+    assert {"iter", "objective", "grad_norm", "constraint_violation"} <= set(rows[0])
+    assert abs(float(rows[-1]["grad_norm"]) - its[-1]["grad_norm"]) < 1e-9 * max(1.0, its[-1]["grad_norm"])
+
+    # optimised control points are in the exported B-Rep / STEP
+    assert r.step_path == str(step_path)
+    back = load_cad(str(step_path))
+    assert is_watertight(back.shape)
+    cp = np.concatenate([p.ctrlpts.reshape(-1, 3) for p in back.patches])
+    d = np.linalg.norm(r.x[:, None, :] - cp[None, :, :], axis=-1).min(axis=1)
+    assert d.max() < 1e-6
+    assert np.abs(r.x - r.x0).max() > 1e-3
