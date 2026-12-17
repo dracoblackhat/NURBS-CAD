@@ -2,3 +2,10 @@ cadquery>=2.4        # provides OCP (OpenCascade bindings)
 numpy
 geomdl               # optional: NurbsPatch.to_geomdl()
 pytest
+# blueprint_3d (3-view tracer)
+pydantic>=2
+scipy
+scikit-image
+pillow
+cairosvg                 # SVG blueprints
+opencv-python-headless   # optional: OpenCV silhouette / edge detection
