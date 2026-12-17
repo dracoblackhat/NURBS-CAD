@@ -157,3 +157,77 @@ def test_softmax_and_bistatic_sectors_evaluate():
     mono = cc.monostatic_rcs(patches, [3e9], np.array([80.0, 90.0, 100.0]), 0.0)
     peak = mono.dbsm[..., [0, 1], [0, 1]].max()
     assert peak - 1.0 <= db[0] <= peak + 1e-6  # soft max lies just below the true max
+
+
+# -- reverse-mode AD + quasi-Newton drivers ----------------------------------
+
+
+def test_control_point_sensitivity_single_backward_pass():
+    """P -> r, n, |r_u x r_v| -> PO quadrature -> J is one unbroken JAX graph:
+    jit + value_and_grad trace without leaks and dJ/dP matches finite
+    differences."""
+    patches = small_shell()
+    with jax.checking_leaks():
+        f, P0 = so.rcs_value_and_grad(patches, SECTOR)
+        J, g = f(jnp.asarray(P0))
+    g = np.asarray(g)
+    assert g.shape == P0.shape and np.all(np.isfinite(g)) and np.abs(g).max() > 0
+    d = np.random.default_rng(5).normal(size=P0.shape)
+    h = 1e-7
+    fd = (float(f(jnp.asarray(P0 + h * d))[0]) - float(f(jnp.asarray(P0 - h * d))[0])) / (2 * h)
+    assert abs(float(np.sum(g * d)) - fd) < 1e-4 * max(1.0, abs(fd))
+    # value agrees with the non-jitted solver path at the same shadow width
+    q = cc.build_quadrature(patches, 3e9)
+    az, el = SECTOR[0].angles()
+    sig = cc.make_monostatic_fn(q, SECTOR[0].freqs, az, el, shadow_width=0.02)(jnp.asarray(P0))
+    ref = 10 * np.log10(np.mean(np.asarray(sig)[..., [0, 1], [0, 1]]))
+    assert abs(float(J) - ref) < 1e-6
+
+
+def test_constraint_jacobian_matches_finite_difference():
+    patches = small_shell()
+    par = so.FFDParam(patches, lattice=(4, 3, 3))
+    obj = so.ShapeObjective(patches, SECTOR, par, keep_ins=KEEP + [so.KeepInSphere([0.3, 0, 0], 0.05)],
+                            clearance=CLEAR)
+    cj = obj.make_constraints_and_jac()
+    z = 0.2 * np.random.default_rng(6).normal(size=par.n)
+    d = np.random.default_rng(7).normal(size=par.n)
+    v, J = cj(jnp.asarray(z))
+    assert v.shape == (2,) and J.shape == (2, par.n)
+    h = 1e-6
+    fd = (np.asarray(cj(jnp.asarray(z + h * d))[0]) - np.asarray(cj(jnp.asarray(z - h * d))[0])) / (2 * h)
+    assert np.allclose(np.asarray(J) @ d, fd, rtol=1e-5, atol=1e-7)
+    # KS is a conservative bound of the true worst sample
+    h_all = np.asarray(obj.keep_in_h(par.x_of(jnp.asarray(z))))
+    assert -float(np.min(v)) >= h_all.max() - 1e-9
+
+
+@pytest.mark.parametrize("param", ["ffd", "direct"])
+def test_slsqp_reduces_rcs_with_hard_constraints(param):
+    patches = small_shell()
+    r = so.optimize_shape(patches, SECTOR, param=param, method="SLSQP", keep_ins=KEEP, clearance=CLEAR,
+                          max_iter=30)
+    assert r.method == "SLSQP"
+    assert r.reduction_db[0] > 3.0
+    assert r.min_clearance_after >= CLEAR - 1e-9
+    assert np.abs(r.z).max() <= 1.0 + 1e-6  # box bounds (max displacement) respected
+    _, _, spread, rel = edge_jumps(r.model)
+    _, _, spread0, rel0 = edge_jumps(patches)
+    assert spread < max(2 * spread0, 0.05) and rel < max(2 * rel0, 0.05)
+
+
+def test_slsqp_multipatch_keeps_edges_g2_and_bounds():
+    patches = split_shell()
+    r = so.optimize_shape(patches, SECTOR, param="ffd", method="slsqp", keep_ins=KEEP, clearance=CLEAR,
+                          max_iter=30, fair_max=0.5)
+    assert r.reduction_db[0] > 3.0
+    assert r.min_clearance_after >= CLEAR - 1e-9
+    assert r.fairness <= 0.5 + 1e-3
+    assert np.abs(r.z).max() <= 1.0 + 1e-4
+    ndeg, rel, _, _ = edge_jumps(r.model)
+    assert ndeg < 1e-3 and rel < 1e-6
+
+
+def test_unknown_method_rejected():
+    with pytest.raises(ValueError):
+        so.optimize_shape(small_shell(), SECTOR, method="nelder-mead", max_iter=1)

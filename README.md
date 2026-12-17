@@ -71,9 +71,13 @@ r.reduction_db, r.min_clearance_after, r.fairness
 r.export_step("hull_opt.step")
 ```
 
+* **Optimisers** (`method=`), both fed by one jitted `jax.value_and_grad` reverse sweep per evaluation (control points -> r, n, |r_u x r_v| -> PO Gauss-Legendre -> scalar loss, all `jax.numpy`):
+  * `"L-BFGS-B"` (default): box bounds, augmented Lagrangian for keep-ins. Scales to thousands of variables.
+  * `"SLSQP"`: true constraints. Box bounds, one KS-aggregated inequality per keep-in volume, exact-C2 edges, optional `fair_max` cap on bending energy; Jacobians from `jax.jacrev`. Best below ~1000 variables.
+  * Raw sensitivity: `f, P0 = so.rcs_value_and_grad(m, sectors, length_scale=1e-3); J, dJ_dP = f(P0)`.
 * **Parameterisations** (`param=`): `"ffd"` (default; cubic B-spline FFD lattice `param_kw=dict(lattice=(8,5,5), axes=(1,2), fixed_layers=1, max_disp=...)`), `"direct"` (control-point offsets along the surface normal, `direction="outward"` to only add material), `"direct_xyz"`. All are linear in the design vector; coincident control points (shared edges, poles) always move together.
 * **Sectors**: monostatic or `bistatic=(inc_az, inc_el)`, any pol pairs (`"HH","VV","HV","VH"`), `aggregate="mean"` (10 log10 mean sigma) or `"max"` (soft max in dB). Objective is the weighted dB change from the start.
-* **Keep-in**: `KeepInBox` (oriented), `KeepInSphere`, `KeepInCylinder`, `KeepInPoints` / `keep_in_from_cad`. Surface samples must stay `clearance` outside. After optimising, a 3x denser check grid is tested and the design is pulled back along the straight path from the start if needed (`feasibility_scale` < 1), so the returned shape never intrudes when the start was clear.
+* **Keep-in**: `KeepInBox` (oriented), `KeepInSphere`, `KeepInCylinder`, `KeepInPoints` / `keep_in_from_cad`. Surface samples must stay `clearance` outside. The optimisation grid pads the clearance for the sample spacing. After optimising, a 3x denser check grid is tested and the design is pulled back along the straight path from the start if needed (`feasibility_scale` < 1), so the returned shape never intrudes when the start was clear.
 * **Smoothness / G2**:
   * Inside patches: B-spline (degree 3) is C2; thin-plate bending energy of the displacement (`w_fair`) suppresses ripples.
   * Shared patch edges that start parametrically C2 are kept **exactly** C2 (design restricted to the null space of the edge constraints). Other shared edges: penalties on normal-angle (`w_g1`) and normal-curvature jumps (`w_g2`) beyond their initial values.
