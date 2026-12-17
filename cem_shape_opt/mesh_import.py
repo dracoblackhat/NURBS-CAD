@@ -11,9 +11,10 @@ Method (per body):
 1. body axis = longest principal axis of the mesh surface (or user choice);
 2. the mesh is cut by planes normal to that axis at cosine-clustered stations
    (dense near the nose and tail, where the radius changes fastest);
-3. in every cut, rays from the section centroid find the outermost mesh
-   crossing, giving a regular (around x along) grid of points on the outer
-   mould line;
+3. in every cut, a dense fan of rays from the section centre finds the
+   outermost mesh crossings; that outline is resampled by arc length (so
+   wings and fins, long but narrow in angle, are followed), and rows are
+   added where the section changes abruptly along the axis;
 4. a periodic x clamped B-spline surface is least-squares fitted to the grid,
    refining the control net until the requested tolerance is met.
 
@@ -544,54 +545,104 @@ def _sample_envelope(V, F, frame, n_theta: int, n_stations: int):
         pad = np.concatenate([np.full(w, pole0[k]), c, np.full(w, pole1[k])])
         cen[:, k] = np.convolve(pad, np.ones(2 * w + 1) / (2 * w + 1), mode="valid")
 
-    R = np.full((n_theta, n_stations), np.nan)
-    for j in range(n_stations):
-        if len(segs[j]):
-            R[:, j] = _outer_radius(segs[j], cen[j], dirs)
-    miss = float(np.mean(~np.isfinite(R)))
-    empty = []
-    for j in range(n_stations):
-        if not _fill_periodic(R[:, j]):
-            empty.append(j)
-    if len(empty) == n_stations:
+    # Outer contour of every section: a dense ray fan finds the outermost
+    # crossings, and the resulting closed outline is resampled uniformly by arc
+    # length (top to bottom on either side). Sampling by angle instead would
+    # give a wing or fin, which is long but subtends a few degrees, almost no
+    # points and the fit could not follow it.
+    n_fan = max(8 * n_theta, 1440)
+    ang = np.concatenate([np.arctan2(half[1] * np.sin(t), half[0] * np.cos(t))
+                          for t in [2 * np.pi * np.arange(n_fan) / n_fan]]
+                         + [2 * np.pi * np.arange(n_fan // 2) / (n_fan // 2) - np.pi])
+    ang = np.unique(np.mod(ang - np.pi / 2, 2 * np.pi)) + np.pi / 2  # start at "up" (+e2)
+    fan = np.stack([np.cos(ang), np.sin(ang)], axis=1)
+    i_half = int(np.searchsorted(ang, 1.5 * np.pi))
+    nh = n_theta // 2
+    G = np.full((n_theta, n_stations, 2), np.nan)
+    n_miss = 0
+    for it in range(2):
+        for j in range(n_stations):
+            if not len(segs[j]):
+                continue
+            r = _outer_radius(segs[j], cen[j], fan)
+            ok = np.isfinite(r)
+            if it == 1:
+                n_miss += int((~ok).sum())
+            if ok.sum() < 8:
+                G[:, j] = np.nan
+                continue
+            P = cen[j] + r[:, None] * fan
+            if it == 0:
+                # re-centre on the area centroid of the outline (stays inside a
+                # fuselage with wings, where the perimeter centroid may not)
+                Q = P[ok]
+                x0_, y0_, x1_, y1_ = Q[:, 0], Q[:, 1], np.roll(Q[:, 0], -1), np.roll(Q[:, 1], -1)
+                cr = x0_ * y1_ - x1_ * y0_
+                if abs(cr.sum()) > 1e-12:
+                    cen[j] = [((x0_ + x1_) * cr).sum() / (3 * cr.sum()), ((y0_ + y1_) * cr).sum() / (3 * cr.sum())]
+                continue
+            for lo, hi, dst in ((0, i_half, slice(0, nh)), (i_half, len(ang), slice(nh, n_theta))):
+                idx = np.concatenate([np.arange(lo, hi), [hi % len(ang)]])
+                idx = idx[ok[idx]]
+                if len(idx) < 2 or not (ok[lo] or ok[idx[0]]):
+                    continue
+                Q = P[idx]
+                # close each half on the exact up / down rays so the halves meet
+                arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(Q, axis=0), axis=1))])
+                if arc[-1] <= 0:
+                    G[dst, j] = Q[0]
+                    continue
+                t = np.linspace(0, arc[-1], (dst.stop - dst.start) + 1)[:-1]
+                G[dst, j] = np.stack([np.interp(t, arc, Q[:, 0]), np.interp(t, arc, Q[:, 1])], axis=1)
+        if it == 0:  # smooth the re-centred axis before the final pass
+            for k in range(2):
+                w = max(1, n_stations // 40)
+                pad = np.concatenate([np.full(w, cen[0, k]), cen[:, k], np.full(w, cen[-1, k])])
+                cen[:, k] = np.convolve(pad, np.ones(2 * w + 1) / (2 * w + 1), mode="valid")
+    miss = n_miss / float(n_stations * len(ang))
+    good = np.where(np.isfinite(G).all(axis=(0, 2)))[0]
+    if not len(good):
         raise MeshImportError("no mesh surface found around the body axis")
-    if empty:  # stations in a gap along the axis: interpolate neighbours
-        good = np.setdiff1d(np.arange(n_stations), empty)
-        for i in range(n_theta):
-            R[i, empty] = np.interp(s[empty], np.concatenate([[0], s[good], [1]]),
-                                    np.concatenate([[0], R[i, good], [0]]))
+    if len(good) < n_stations:  # stations in a gap along the axis: bridge between neighbours
+        bad = np.setdiff1d(np.arange(n_stations), good)
+        sg_ = np.concatenate([[0.0], s[good], [1.0]])
+        for k, pole in ((0, (pole0[0], pole1[0])), (1, (pole0[1], pole1[1]))):
+            for i in range(n_theta):
+                G[i, bad, k] = np.interp(s[bad], sg_, np.concatenate([[pole[0]], G[i, good, k], [pole[1]]]))
 
     D = np.empty((n_theta, n_stations + 2, 3))
     D[:, 1:-1, 0] = hs[None, :]
-    D[:, 1:-1, 1:] = cen[None, :, :] + R[:, :, None] * dirs[:, None, :]
+    D[:, 1:-1, 1:] = G
     D[:, 0] = [h0, pole0[0], pole0[1]]
     D[:, -1] = [h1, pole1[0], pole1[1]]
 
-    # End caps. The first / last station sits a hair from the end plane, so a
-    # blunt end shows up as a jump from the pole to a full-size ring. Rows are
-    # added across that gap (they lie on the end face of a flat-ended body and
-    # within a negligible sagitta of a rounded one).
-    # The nose-to-tail parameter is the mean arc length measured on the body
-    # scaled to unit length / width / height: for an ellipsoidal end this is
-    # the eccentric angle (the smoothest choice), and a flat cap gets a share
-    # of the parameter range in proportion to its size.
+    # Steps. Wherever consecutive rows are far apart, rows are added across the
+    # gap by linear interpolation: at a blunt nose or tail (the first station
+    # sits a hair from the end plane, so the pole jumps to a full-size ring)
+    # this lays rows on the end face, and where a wing or fin ends abruptly
+    # along the axis it builds the closing wall instead of leaving a jump that
+    # the spline would overshoot.
+    # The nose-to-tail parameter is arc length measured on the body scaled to
+    # unit length / width / height: for an ellipsoidal end this is the
+    # eccentric angle (the smoothest choice). A 4-norm over the section is
+    # used, so a step that only part of the section takes still gets room.
     metric = np.array([1.0 / L, 0.5 / half[0], 0.5 / half[1]])
 
-    def mean_step(A, B):
-        return np.linalg.norm((B - A) * metric, axis=-1).mean(0)
+    def step_len(A, B):
+        d2 = (((B - A) * metric) ** 2).sum(-1)
+        return (d2**2).mean(0) ** 0.25
 
-    step = max(float(np.median(mean_step(D[:, 1:-2], D[:, 2:-1]))), 1e-9)
+    st = np.atleast_1d(step_len(D[:, :-1], D[:, 1:]))
+    ref = max(float(np.median(st[1:-1])) if len(st) > 2 else float(np.median(st)), 1e-9)
     rows = [D[:, :1]]
-    for a, b in ((0, 1), (n_stations, n_stations + 1)):
-        n_cap = int(min(64, np.ceil(float(mean_step(D[:, a], D[:, b])) / step))) - 1
-        if a == n_stations:
-            rows.append(D[:, 1:-1])
-        if n_cap > 0:
-            t = (np.arange(1, n_cap + 1) / (n_cap + 1))[None, :, None]
-            rows.append(D[:, a : a + 1] * (1 - t) + D[:, b : b + 1] * t)
-    rows.append(D[:, -1:])
+    for j in range(D.shape[1] - 1):
+        n_ins = int(min(64, np.ceil(st[j] / (1.5 * ref)))) - 1
+        if n_ins > 0:
+            t = (np.arange(1, n_ins + 1) / (n_ins + 1))[None, :, None]
+            rows.append(D[:, j : j + 1] * (1 - t) + D[:, j + 1 : j + 2] * t)
+        rows.append(D[:, j + 1 : j + 2])
     D = np.concatenate(rows, axis=1)
-    arc = np.concatenate([[0.0], np.cumsum(mean_step(D[:, :-1], D[:, 1:]))])
+    arc = np.concatenate([[0.0], np.cumsum(step_len(D[:, :-1], D[:, 1:]))])
     return D, arc / arc[-1], miss
 
 
@@ -695,17 +746,17 @@ def _to_patch(C_world, p: int, face_index: int):
 class FitOptions:
     """Controls for :func:`fit_mesh`.
 
-    ``mode``: "envelope" wraps the whole mesh in one patch; "components" fits
-    one patch per connected mesh body (largest first, at most
-    ``max_components``; bodies smaller than ``min_component_frac`` of the
-    total area are dropped).
+    ``mode``: "components" (default) fits one patch per connected mesh body
+    (largest first, at most ``max_components``; bodies smaller than
+    ``min_component_frac`` of the total area are dropped); "envelope" wraps
+    the whole mesh in one patch.
     ``tol_rel``: target RMS deviation as a fraction of the bounding-box
     diagonal; the control net is refined until it is met or ``max_ctrl`` is
     reached. Set ``n_around`` / ``n_along`` to force a fixed net instead.
     ``smooth``: fairing weight (0 = pure least squares).
     """
 
-    mode: str = "envelope"
+    mode: str = "components"
     axis: Union[str, Sequence[float]] = "auto"
     tol_rel: float = 1e-3
     n_around: Optional[int] = None
@@ -713,8 +764,8 @@ class FitOptions:
     max_ctrl: Tuple[int, int] = (64, 48)
     degree: int = 3
     smooth: float = 1e-4
-    max_components: int = 8
-    min_component_frac: float = 0.02
+    max_components: int = 16
+    min_component_frac: float = 0.005
     seed: int = 0
 
 
@@ -865,7 +916,7 @@ def fit_mesh(V: np.ndarray, F: np.ndarray, options: Optional[FitOptions] = None,
             "(mode='components' fits the large ones individually)"
         )
 
-    patches, dense, misses, dists = [], [], [], []
+    patches, dense, misses, dists, fitted = [], [], [], [], []
     for bi, Fb in enumerate(bodies):
         try:
             patch, pts, info, dist = _fit_body(V, Fb, opt, tol, bi, rng)
@@ -878,6 +929,7 @@ def fit_mesh(V: np.ndarray, F: np.ndarray, options: Optional[FitOptions] = None,
         patches.append(patch)
         dense.append(pts)
         dists.append(dist)
+        fitted.append(Fb)
         misses.append(info["ray_miss"])
         rep.patches.append(info)
     if not patches:
@@ -890,8 +942,9 @@ def fit_mesh(V: np.ndarray, F: np.ndarray, options: Optional[FitOptions] = None,
     rep.ray_miss = float(np.mean(misses))
 
     # ---- fit error, measured on what OpenCascade will write ----------------
-    P = np.concatenate([_occ_points(p) for p in patches])
-    d_s = np.min([d(P) for d in dists], axis=0)
+    n_eval = 120 if len(patches) <= 4 else 64
+    P = np.concatenate([_occ_points(p, n_eval, n_eval) for p in patches])
+    d_s = dists[0](P) if len(dists) == 1 else _MeshDistance(V, np.concatenate(fitted), rng)(P)
     rep.surface_rms = float(np.sqrt(np.mean(d_s**2)))
     rep.surface_p95 = float(np.percentile(d_s, 95))
     rep.surface_max = float(d_s.max())
@@ -978,7 +1031,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     ap.add_argument("input", help=".glb or .gltf file")
     ap.add_argument("output", nargs="?", help="STEP file to write (default: input name with .step)")
-    ap.add_argument("--mode", choices=["envelope", "components"], default="envelope")
+    ap.add_argument("--mode", choices=["components", "envelope"], default="components",
+                    help="components: one skin per mesh body; envelope: one skin around everything")
     ap.add_argument("--axis", default="auto", help="body axis: auto, x, y or z (model frame, after --up)")
     ap.add_argument("--tol", type=float, default=0.1, help="target RMS deviation in %% of the model size")
     ap.add_argument("--n-around", type=int, default=None, help="fixed control points around the body")

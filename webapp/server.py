@@ -465,7 +465,7 @@ def create_app(data_dir: Optional[str] = None, token: Optional[str] = None,
     @app.post("/api/models/convert")
     async def convert_mesh(
         file: UploadFile = File(...),
-        mode: Literal["envelope", "components"] = "envelope",
+        mode: Literal["envelope", "components"] = "components",
         axis: Literal["auto", "x", "y", "z"] = "auto",
         tol_pct: float = 0.1,
         scale: float = 1000.0,

@@ -192,7 +192,7 @@ def test_components_mode_and_envelope_warning():
     from cem_shape_opt.cad_io import build_shape, is_watertight
 
     assert is_watertight(build_shape(extract_patches(shape)))
-    one, rep1 = mi.fit_mesh(np.vstack([V1, V2]) * 1000, np.vstack([F1, F2 + len(V1)]))
+    one, rep1 = mi.fit_mesh(np.vstack([V1, V2]) * 1000, np.vstack([F1, F2 + len(V1)]), mode="envelope")
     assert len(one) == 1 and any("separate components" in w for w in rep1.warnings)
     assert rep1.surface_rms_rel < 2e-3  # the skin itself stays on the mesh
 

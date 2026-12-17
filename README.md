@@ -125,18 +125,18 @@ c.curve().to_3d(depth=0.0)      # planar 3D B-spline for the hull / OCC pipeline
 A GLB is a triangle mesh with no surface definition, so it is re-surfaced: each body is wrapped by one smooth bicubic NURBS patch (periodic around the body, clamped nose to tail, tangent-continuous poles; the same topology as the default shell) and written as a watertight STEP solid that the PO solver and the optimiser accept.
 
 ```bash
-python -m cem_shape_opt.mesh_import part.glb part.step            # one skin around everything
-python -m cem_shape_opt.mesh_import part.glb --mode components    # one skin per mesh body
+python -m cem_shape_opt.mesh_import part.glb part.step            # one skin per mesh body
+python -m cem_shape_opt.mesh_import part.glb --mode envelope      # one skin around everything
 python main.py --input part.glb ...                               # fitted on load with the defaults
 ```
 
 ```python
 from cem_shape_opt.mesh_import import glb_to_step
-patches, report = glb_to_step("part.glb", "part.step", mode="envelope", tol_rel=1e-3)
+patches, report = glb_to_step("part.glb", "part.step", mode="components", tol_rel=1e-3)
 print(report.format())
 ```
 
-* **Method**: body axis from the surface's principal moments (or `--axis x|y|z`); the mesh is sliced by planes along that axis and rays from each section centroid keep the outermost crossing; a least-squares B-spline surface is fitted to that grid and the control net is refined (12x10 up to 64x48) until the RMS deviation meets `--tol` (% of the bounding-box diagonal, default 0.1).
+* **Method**: body axis from the surface's principal moments (or `--axis x|y|z`); the mesh is sliced by planes along that axis, a dense ray fan from each section centre traces the outer outline, and the outline is resampled by arc length so wings and fins are followed; rows are added where the section steps abruptly (wing trailing edge, blunt ends); a least-squares B-spline surface is fitted to that grid and the control net is refined (12x10 up to 64x48) until the RMS deviation meets `--tol` (% of the bounding-box diagonal, default 0.1).
 * **Fit report**: surface-to-mesh deviation (rms / 95% / max, exact point-to-triangle distance measured on the OpenCascade surface that is written), mesh-to-surface deviation, coverage (share of mesh area lying on the skin), watertightness and warnings.
 * **Limits**: the skin is the outer envelope. Sharp edges are rounded, and interior parts, pockets and anything hidden from the body axis are not reproduced; the report says how much. Several bodies in `components` mode become separate, possibly overlapping solids (the PO solver has no inter-part occlusion). If the model came from CAD, a STEP export from the source is always better.
 * **Units / axes**: glTF is metres and Y-up; output is mm and Z-up (`--scale`, `--up` to change).
