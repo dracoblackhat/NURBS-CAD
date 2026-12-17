@@ -119,3 +119,19 @@ c.curve().to_3d(depth=0.0)      # planar 3D B-spline for the hull / OCC pipeline
 * `mirror_axis` is the coordinate negated by the symmetry (`"y"` = symmetric about y = `mirror_offset`). Only positive-half points are given; the full curve is one uniform B-spline over a symmetric polygon, so it is C2 (G2) and perpendicular at the centreline.
 * `mode="control"` (points are control points) or `"interpolate"` (curve passes through them).
 * Auto-trace: Otsu threshold + `skimage.measure.find_contours` (or OpenCV `findContours`), then a least-squares symmetric B-spline fit with parameter correction.
+
+# Browser app (`webapp/`)
+
+Self-hosted web UI over the modules above: STEP/IGES import, three.js 3D viewer (models, control nets, keep-in volumes), monostatic PO sweeps with Cartesian/polar plots and CSV export, optimiser runs with live progress and before/after comparison, and the 3-view blueprint tracer (calibrate, auto-trace, drag/insert/delete control points, G2 centreline check, extent mismatch, save/load project).
+
+```bash
+pip install -r requirements.txt
+python -m webapp                      # http://127.0.0.1:8000  (this machine only)
+python -m webapp --host 0.0.0.0 --token <secret>   # serve the LAN; token required on /api
+```
+
+* **Offline by design**: every asset (including a bundled three.js + OrbitControls, MIT, `webapp/static/vendor/`) is served by the same process; the page sends a `Content-Security-Policy` of `default-src 'self'`, so it cannot reach any third-party origin. No telemetry.
+* **Workspace**: models, optimised results and blueprint rasters live in `NURBS_CAD_DATA` (default `./workspace`) and survive restarts.
+* **Jobs**: RCS sweeps and optimisations run one at a time on a worker thread (`GET /api/jobs/{id}` to poll, `POST .../cancel` to stop after the current iteration). Run the server on the GPU box; browsers only draw.
+* **API**: `/api/docs` (OpenAPI). Main endpoints: `POST /api/models` (upload), `POST /api/models/default`, `GET /api/models/{id}/mesh|control_net|file`, `POST /api/rcs`, `POST /api/optimize`, `POST /api/images`, `POST /api/blueprint/calibration|auto_trace|curve|extents`.
+* Tests: `pytest -q tests/test_webapp.py`.

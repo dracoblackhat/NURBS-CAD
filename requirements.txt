@@ -11,3 +11,8 @@ scikit-image
 pillow
 cairosvg                 # SVG blueprints
 opencv-python-headless   # optional: OpenCV silhouette / edge detection
+# webapp (browser app)
+fastapi
+uvicorn
+python-multipart
+httpx                    # tests only (TestClient)

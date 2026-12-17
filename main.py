@@ -177,7 +177,9 @@ def _keep_ins_from_args(args, x0, log):
     return keep, desc
 
 
-def run(args, log=print) -> RunSummary:
+def run(args, log=print, callback=None) -> RunSummary:
+    """Run the pipeline. ``callback(record)`` is called after every optimiser
+    iteration (raise from it to abort)."""
     from cem_shape_opt import shape_optimizer as so
     from cem_shape_opt.cad_io import export_step, is_watertight, load_cad, pack_control_points, read_shape
 
@@ -218,7 +220,7 @@ def run(args, log=print) -> RunSummary:
         res = so.optimize_shape(model, sectors, param=args.param, keep_ins=keep, clearance=clearance,
                                 length_scale=args.length_scale, max_iter=args.max_iter,
                                 quad_order=args.quad_order, cell_size=args.cell_size, param_kw=pkw,
-                                verbose=not args.quiet)
+                                callback=callback, verbose=not args.quiet)
         new_patches = res.model.patches if hasattr(res.model, "patches") else res.model
         # re-evaluate on the readjusted geometry with a fresh quadrature
         sig1 = _sector_sigma(new_patches, freqs, az, el, pols, **sig_kw)
