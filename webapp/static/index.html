@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NURBS-CAD</title>
+<link rel="stylesheet" href="/static/style.css">
+<script type="module" src="/static/app.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand">NURBS-CAD</div>
+  <nav id="tabs">
+    <button data-tab="model" class="active">Model &amp; 3D</button>
+    <button data-tab="rcs">RCS analysis</button>
+    <button data-tab="opt">Optimise</button>
+    <button data-tab="bp">Blueprint</button>
+    <button data-tab="jobs">Jobs</button>
+  </nav>
+  <div id="status" class="status"></div>
+</header>
+
+<main>
+  <!-- ============ MODEL & 3D ============ -->
+  <section id="tab-model" class="tab active">
+    <aside>
+      <h3>Models</h3>
+      <div class="row">
+        <label class="btn">Import STEP / IGES<input type="file" id="cad-file" accept=".step,.stp,.iges,.igs" hidden></label>
+      </div>
+      <details>
+        <summary>Default smooth shell</summary>
+        <div class="grid3">
+          <label>L mm<input id="ds-l" type="number" value="600"></label>
+          <label>W mm<input id="ds-w" type="number" value="300"></label>
+          <label>H mm<input id="ds-h" type="number" value="150"></label>
+        </div>
+        <label>Squareness<input id="ds-sq" type="number" value="2.5" step="0.1"></label>
+        <button id="ds-make">Create</button>
+      </details>
+      <ul id="model-list" class="list"></ul>
+      <h3>View</h3>
+      <label class="chk"><input type="checkbox" id="v-wire"> Wireframe</label>
+      <label class="chk"><input type="checkbox" id="v-net"> Control net (selected)</label>
+      <label class="chk"><input type="checkbox" id="v-keep" checked> Keep-in volumes</label>
+      <label class="chk"><input type="checkbox" id="v-bp" checked> Blueprint curves</label>
+      <div class="row"><button id="v-fit">Fit view</button>
+        <button data-view="top">Top</button><button data-view="side">Side</button><button data-view="front">Front</button></div>
+      <p class="hint">Units: mm. Z up. Drag to orbit, right-drag to pan, wheel to zoom.</p>
+    </aside>
+    <div class="stage" id="viewer"></div>
+  </section>
+
+  <!-- ============ RCS ============ -->
+  <section id="tab-rcs" class="tab">
+    <aside>
+      <h3>Monostatic PO sweep</h3>
+      <label>Model<select id="rcs-model" class="model-select"></select></label>
+      <label>Frequencies (GHz)<input id="rcs-f" value="2 10 16"></label>
+      <div class="grid3">
+        <label>Az min<input id="rcs-a0" type="number" value="-180"></label>
+        <label>Az max<input id="rcs-a1" type="number" value="180"></label>
+        <label>Step<input id="rcs-da" type="number" value="1" step="0.1"></label>
+      </div>
+      <label>Elevations (deg)<input id="rcs-el" value="0"></label>
+      <div class="row pols" id="rcs-pols">
+        <label class="chk"><input type="checkbox" value="HH" checked>HH</label>
+        <label class="chk"><input type="checkbox" value="VV" checked>VV</label>
+        <label class="chk"><input type="checkbox" value="HV">HV</label>
+        <label class="chk"><input type="checkbox" value="VH">VH</label>
+      </div>
+      <details><summary>Quadrature</summary>
+        <div class="grid3">
+          <label>GL order<input id="rcs-q" type="number" value="6"></label>
+          <label>Cell (λ)<input id="rcs-cell" type="number" value="0.5" step="0.05"></label>
+          <label>mm→m<input id="rcs-ls" type="number" value="0.001" step="0.001"></label>
+        </div>
+      </details>
+      <div id="rcs-est" class="hint"></div>
+      <button id="rcs-run" class="primary">Run sweep</button>
+      <h3>Results</h3>
+      <ul id="rcs-results" class="list"></ul>
+      <h3>Plot</h3>
+      <div class="grid3">
+        <label>Pol<select id="rcs-plot-pol"></select></label>
+        <label>El<select id="rcs-plot-el"></select></label>
+        <label>Type<select id="rcs-plot-type"><option value="cart">Cartesian</option><option value="polar">Polar</option></select></label>
+      </div>
+      <button id="rcs-csv">Export CSV (checked)</button>
+    </aside>
+    <div class="stage col">
+      <canvas id="rcs-plot" class="plot"></canvas>
+    </div>
+  </section>
+
+  <!-- ============ OPTIMISE ============ -->
+  <section id="tab-opt" class="tab">
+    <aside>
+      <h3>Shape readjustment</h3>
+      <label>Model<select id="opt-model" class="model-select"></select></label>
+      <label>Frequencies (GHz)<input id="opt-f" value="2 10 16"></label>
+      <div class="grid3">
+        <label>Az min<input id="opt-a0" type="number" value="-30"></label>
+        <label>Az max<input id="opt-a1" type="number" value="30"></label>
+        <label>Step<input id="opt-da" type="number" value="2" step="0.5"></label>
+      </div>
+      <label>Elevations (deg)<input id="opt-el" value="0"></label>
+      <div class="row pols" id="opt-pols">
+        <label class="chk"><input type="checkbox" value="HH" checked>HH</label>
+        <label class="chk"><input type="checkbox" value="VV" checked>VV</label>
+        <label class="chk"><input type="checkbox" value="HV">HV</label>
+        <label class="chk"><input type="checkbox" value="VH">VH</label>
+      </div>
+      <div class="grid3">
+        <label>Objective<select id="opt-agg"><option value="mean">mean</option><option value="max">worst lobe</option></select></label>
+        <label>Param<select id="opt-param"><option>ffd</option><option>direct</option><option>direct_xyz</option></select></label>
+        <label>Iterations<input id="opt-it" type="number" value="60"></label>
+      </div>
+      <div class="grid3">
+        <label>Max disp mm<input id="opt-disp" type="number" placeholder="auto"></label>
+        <label>Clearance mm<input id="opt-clear" type="number" placeholder="1%"></label>
+        <label>GL order<input id="opt-q" type="number" value="6"></label>
+      </div>
+      <h3>Keep-in volumes (mm)</h3>
+      <div class="row">
+        <button data-keep="box">+ Box</button><button data-keep="sphere">+ Sphere</button>
+        <button data-keep="cylinder">+ Cylinder</button><button data-keep="model">+ Component CAD</button>
+      </div>
+      <div id="keep-list"></div>
+      <label class="chk"><input type="checkbox" id="opt-auto" checked> Auto central box if none (0.5 × half extents)</label>
+      <div id="opt-est" class="hint"></div>
+      <div class="row"><button id="opt-run" class="primary">Optimise</button><button id="opt-cancel">Cancel</button></div>
+    </aside>
+    <div class="stage col">
+      <canvas id="opt-plot" class="plot half"></canvas>
+      <div class="split">
+        <pre id="opt-table" class="out"></pre>
+        <div id="opt-actions" class="out"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ BLUEPRINT ============ -->
+  <section id="tab-bp" class="tab">
+    <aside>
+      <h3>View</h3>
+      <div class="row seg" id="bp-views">
+        <button data-view="top" class="active">Top (XY)</button>
+        <button data-view="side">Side (XZ)</button>
+        <button data-view="front">Front (YZ)</button>
+      </div>
+      <label class="btn">Load image (PNG/JPG/SVG)<input type="file" id="bp-file" accept=".png,.jpg,.jpeg,.svg" hidden></label>
+      <h3>1. Calibrate</h3>
+      <p class="hint">Click <b>Pick</b>, then click two ends of a known length, then the world origin.</p>
+      <div class="grid3">
+        <label>Length mm<input id="bp-dist" type="number" value="1000"></label>
+        <label class="chk"><input type="checkbox" id="bp-flip"> Flip H</label>
+        <button id="bp-pick">Pick</button>
+      </div>
+      <div id="bp-cal" class="hint"></div>
+      <h3>2. Trace</h3>
+      <div class="grid3">
+        <label>Mirror<select id="bp-mirror"><option value="">none</option></select></label>
+        <label>Offset<input id="bp-moff" type="number" value="0"></label>
+        <label>Ctrl pts<input id="bp-n" type="number" value="12"></label>
+      </div>
+      <div class="row">
+        <button id="bp-auto" class="primary">Auto-trace</button>
+        <button id="bp-manual">Manual trace</button>
+        <button id="bp-finish" disabled>Finish</button>
+      </div>
+      <div class="row">
+        <label>Mode<select id="bp-mode"><option value="control">control pts</option><option value="interpolate">through pts</option></select></label>
+      </div>
+      <p class="hint">Drag points to refine. Shift-click on the curve inserts a point; select a point and press Delete to remove it.</p>
+      <ul id="bp-contours" class="list"></ul>
+      <div id="bp-g2" class="hint"></div>
+      <h3>3. Check &amp; export</h3>
+      <div class="row">
+        <button id="bp-extents">Extent mismatch</button>
+        <button id="bp-to3d">Show in 3D</button>
+      </div>
+      <div class="row">
+        <button id="bp-save">Save project</button>
+        <label class="btn">Load project<input type="file" id="bp-load" accept=".json" hidden></label>
+      </div>
+      <pre id="bp-out" class="out small"></pre>
+    </aside>
+    <div class="stage"><canvas id="bp-canvas"></canvas></div>
+  </section>
+
+  <!-- ============ JOBS ============ -->
+  <section id="tab-jobs" class="tab">
+    <div class="stage col pad">
+      <h3>Jobs (one runs at a time)</h3>
+      <table id="jobs-table" class="tbl"><thead><tr><th>Id</th><th>Kind</th><th>Status</th><th>Created</th><th></th></tr></thead><tbody></tbody></table>
+      <h3>Server</h3>
+      <pre id="health" class="out"></pre>
+    </div>
+  </section>
+</main>
+
+<div id="auth" class="modal" hidden>
+  <div class="card">
+    <h3>Access token</h3>
+    <p>This server requires a token.</p>
+    <input id="auth-token" type="password" autocomplete="off">
+    <button id="auth-ok" class="primary">OK</button>
+  </div>
+</div>
+<div id="toast" class="toast" hidden></div>
+</body>
+</html>

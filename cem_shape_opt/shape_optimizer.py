@@ -1,0 +1,1128 @@
+"""Smooth, differentiable RCS shape optimiser for NURBS models.
+
+Readjusts the outer-surface control points of a :class:`cad_io.CadModel` to
+reduce Physical-Optics backscatter / bistatic scatter over user-defined
+frequency and angle sectors, while
+
+* never intruding into internal keep-in volumes (electronics, mounts,
+  structural clearances), and
+* keeping the surface fair and G2 (no ripples, curvature-continuous across
+  patch boundaries and at degenerate poles).
+
+Gradients come from ``jax.value_and_grad`` through the exact NURBS evaluation
+and the PO integral of :mod:`cem_shape_opt.curved_cem`; the optimiser is
+SciPy L-BFGS-B (box bounds = maximum displacement) wrapped in an augmented
+Lagrangian loop for the keep-in constraints.
+
+Design parameterisations (both linear in the design vector, x = x0 + M z)
+-------------------------------------------------------------------------
+* :class:`FFDParam` (default): trivariate cubic B-spline Free-Form
+  Deformation lattice around the body. The deformation is a C2 map of space,
+  so coincident control points (shared patch edges, collapsed poles) move
+  together and smoothness is inherited. Control points in the three rows
+  nearest a degenerate pole move with the *affine* part of the FFD at the
+  pole, which keeps the tangent plane and curvature at the pole exact (G2).
+* :class:`DirectParam`: one variable per (group of coincident) control
+  point(s), along the surface normal (``mode="normal"``) or free in xyz.
+  Pole rows are frozen by default (exact G2 at poles).
+
+Regularisation
+--------------
+* ``fair``: thin-plate bending energy of the displacement field,
+  int |d2(S - S0)|^2 du dv, relative to that of the initial surface.
+  Penalises ripples / curvature changes inside every patch.
+* ``g1`` / ``g2``: across every shared patch edge, the normal-angle and
+  normal-curvature jumps (three tangent directions -> full second
+  fundamental form) are sampled exactly in JAX; increases over the initial
+  model are penalised. Inside a patch G2 is automatic (B-spline degree >= 3,
+  simple knots).
+
+Keep-in volumes
+---------------
+:class:`KeepInSphere`, :class:`KeepInBox` (oriented), :class:`KeepInCylinder`
+and :class:`KeepInPoints` (union of spheres, e.g. sampled from a component
+STEP with :func:`keep_in_from_cad`). Every surface sample point must stay at
+signed distance >= ``clearance`` outside every keep-in. With
+``ensure_feasible=True`` (default) the final design is pulled back along the
+straight path from the (feasible) start until a denser check grid is clear,
+so the returned shape never intrudes, whatever the optimiser did.
+
+Units: control points, keep-ins, clearance and ``max_disp`` are in model
+units (mm for STEP/IGES); ``length_scale`` converts to metres for the EM.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+import warnings
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+import scipy.optimize
+from scipy.interpolate import BSpline
+
+from . import curved_cem as cc  # enables x64
+from .cad_io import CadModel, NurbsPatch, pack_control_points, unpack_control_points
+
+import jax
+import jax.numpy as jnp
+
+__all__ = [
+    "Sector",
+    "KeepInSphere",
+    "KeepInBox",
+    "KeepInCylinder",
+    "KeepInPoints",
+    "keep_in_from_cad",
+    "FFDParam",
+    "DirectParam",
+    "ShapeObjective",
+    "ShapeOptResult",
+    "optimize_shape",
+    "evaluate_sectors",
+]
+
+_POL = {"H": 0, "V": 1}
+
+
+# --------------------------------------------------------------------------
+# Threat sectors
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Sector:
+    """Frequency x angle sector over which scattering is to be reduced.
+
+    ``az`` / ``el`` in degrees (curved_cem convention). With ``meshgrid``
+    (default) 1-D ``az`` and ``el`` span a full grid; otherwise they are
+    broadcast pairwise. ``bistatic=(inc_az, inc_el)`` fixes the transmitter
+    and treats (az, el) as receiver directions; default is monostatic.
+
+    ``aggregate``: ``"mean"`` minimises 10 log10(mean sigma) (energy over
+    the sector); ``"max"`` minimises a soft maximum of the dBsm values with
+    temperature ``softmax_db`` (suppresses the worst lobe/spike).
+    """
+
+    freqs: Sequence[float]
+    az: Sequence[float]
+    el: Sequence[float] = (0.0,)
+    pols: Tuple[str, ...] = ("HH", "VV")
+    weight: float = 1.0
+    aggregate: str = "mean"
+    softmax_db: float = 3.0
+    meshgrid: bool = True
+    bistatic: Optional[Tuple[float, float]] = None
+    name: str = ""
+
+    def angles(self):
+        az = np.atleast_1d(np.asarray(self.az, float))
+        el = np.atleast_1d(np.asarray(self.el, float))
+        if self.meshgrid:
+            az, el = np.meshgrid(az, el, indexing="ij")
+        az, el = np.broadcast_arrays(az, el)
+        return az.ravel(), el.ravel()
+
+    def pol_index(self):
+        return np.array([[_POL[p[0].upper()], _POL[p[1].upper()]] for p in self.pols], int)
+
+
+def _sector_vectors(s: Sector):
+    az, el = s.angles()
+    so = cc.direction(az, el)
+    eo = cc.pol_basis(az, el)
+    if s.bistatic is None:
+        return -so, so, eo, eo
+    A = az.size
+    ki = -jnp.broadcast_to(cc.direction(*s.bistatic), (A, 3))
+    ei = jnp.broadcast_to(cc.pol_basis(*s.bistatic), (A, 2, 3))
+    return ki, so, ei, eo
+
+
+def _sector_sigma(geom, s: Sector, vecs, shadow_width, max_elements):
+    """sigma (F, A, P) [m^2] for the sector's polarisations."""
+    ki, so, ei, eo = vecs
+    I = cc.po_scattering(geom, np.asarray(s.freqs, float), ki, so, ei, eo, shadow_width, max_elements)
+    sig = cc._sigma(I, np.asarray(s.freqs, float))  # (F, A, 2, 2)
+    pi = s.pol_index()
+    return sig[..., pi[:, 0], pi[:, 1]]
+
+
+def _aggregate_db(sig, s: Sector, floor=1e-30):
+    if s.aggregate == "mean":
+        return 10.0 * jnp.log10(jnp.maximum(jnp.mean(sig), floor))
+    if s.aggregate == "max":
+        db = 10.0 * jnp.log10(jnp.maximum(sig, floor)).ravel()
+        t = s.softmax_db
+        return t * (jax.scipy.special.logsumexp(db / t) - math.log(db.size))
+    raise ValueError(f"unknown aggregate {s.aggregate!r}")
+
+
+# --------------------------------------------------------------------------
+# Keep-in volumes (signed distance, negative inside, model units)
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class KeepInSphere:
+    center: Sequence[float]
+    radius: float
+
+    def sdf(self, r):
+        return jnp.linalg.norm(r - jnp.asarray(self.center, float), axis=-1) - self.radius
+
+
+@dataclass
+class KeepInBox:
+    """Oriented box. ``rotation`` (3x3) columns are the box axes in model
+    coordinates (identity = axis-aligned)."""
+
+    center: Sequence[float]
+    half_size: Sequence[float]
+    rotation: Optional[np.ndarray] = None
+
+    def sdf(self, r):
+        R = jnp.eye(3) if self.rotation is None else jnp.asarray(self.rotation, float)
+        q = jnp.abs((r - jnp.asarray(self.center, float)) @ R) - jnp.asarray(self.half_size, float)
+        outside = jnp.linalg.norm(jnp.maximum(q, 0.0) + 1e-300, axis=-1)
+        return outside + jnp.minimum(jnp.max(q, axis=-1), 0.0)
+
+
+@dataclass
+class KeepInCylinder:
+    p0: Sequence[float]
+    p1: Sequence[float]
+    radius: float
+
+    def sdf(self, r):
+        a, b = jnp.asarray(self.p0, float), jnp.asarray(self.p1, float)
+        ax = b - a
+        h = jnp.linalg.norm(ax)
+        ax = ax / h
+        t = (r - a) @ ax
+        radial = jnp.linalg.norm(r - a - t[..., None] * ax + 1e-300, axis=-1) - self.radius
+        axial = jnp.abs(t - 0.5 * h) - 0.5 * h
+        q = jnp.stack([radial, axial], -1)
+        return jnp.linalg.norm(jnp.maximum(q, 0.0) + 1e-300, axis=-1) + jnp.minimum(jnp.max(q, -1), 0.0)
+
+
+@dataclass
+class KeepInPoints:
+    """Union of spheres of ``radius`` around ``points`` (N, 3): a generic
+    keep-in for arbitrary component geometry. Use a radius at least the
+    point spacing so the union is closed."""
+
+    points: np.ndarray
+    radius: float
+    chunk: int = 4096
+
+    def sdf(self, r):
+        P = jnp.asarray(self.points, float)
+        r2 = jnp.sum(r * r, -1)[:, None]
+        best = jnp.full(r.shape[0], jnp.inf)
+        for i in range(0, P.shape[0], self.chunk):
+            p = P[i : i + self.chunk]
+            d2 = r2 - 2.0 * r @ p.T + jnp.sum(p * p, -1)[None, :]
+            best = jnp.minimum(best, jnp.min(d2, axis=1))
+        return jnp.sqrt(jnp.maximum(best, 1e-300)) - self.radius
+
+
+def keep_in_from_cad(path_or_model, spacing: float, radius: Optional[float] = None) -> KeepInPoints:
+    """Sample a component's CAD surface (STEP/IGES path or CadModel) every
+    ~``spacing`` model units into a :class:`KeepInPoints` keep-in."""
+    from .cad_io import load_cad
+
+    model = load_cad(path_or_model) if isinstance(path_or_model, str) else path_or_model
+    pts = []
+    for p in model.patches:
+        u, v = _uniform_params(p, 16)
+        S = _eval_np_grid(p, u, v)
+        L = max(np.ptp(S.reshape(-1, 3), axis=0).max(), spacing)
+        n = int(np.clip(math.ceil(L / spacing) * 2, 4, 400))
+        u, v = _uniform_params(p, n)
+        S = _eval_np_grid(p, u, v)
+        if not getattr(p, "natural", True) and getattr(p, "wires", None):
+            S = S[cc._trim_mask(p, u, v) > 0.5]
+        pts.append(S.reshape(-1, 3))
+    pts = np.concatenate(pts)
+    return KeepInPoints(pts, spacing if radius is None else radius)
+
+
+def _keep_in_sdf(keep_ins, r):
+    return jnp.min(jnp.stack([k.sdf(r) for k in keep_ins]), axis=0)
+
+
+# --------------------------------------------------------------------------
+# B-spline bases with second derivatives (NumPy, tabulated once)
+# --------------------------------------------------------------------------
+
+
+def _basis_derivs(knots, mults, p, periodic, t):
+    """(N, dN, d2N), each (len(t), n_poles), OCC-style knots, periodic or
+    clamped; same pole numbering as curved_cem._direction_basis."""
+    knots = np.asarray(knots, float)
+    mults = np.asarray(mults, int)
+    t = np.asarray(t, float)
+    if not periodic:
+        flat = np.repeat(knots, mults)
+        n = len(flat) - p - 1
+        B = BSpline(flat, np.eye(n), p, extrapolate=True)
+        tt = np.clip(t, flat[p], flat[n])
+        return B(tt), B(tt, 1), B(tt, 2)
+    T = knots[-1] - knots[0]
+    flat = np.repeat(knots[:-1], mults[:-1])
+    n = len(flat)
+    j = np.arange(-p, n + p + 1)
+    tau = flat[j % n] + T * np.floor_divide(j, n)
+    B = BSpline(tau, np.eye(n + p), p, extrapolate=True)
+    tt = np.clip(t, knots[0], knots[-1])
+    cols = (np.arange(-p, n) + p - int(mults[0]) + 1) % n
+    outs = []
+    for d in range(3):
+        E = B(tt, d)
+        M = np.zeros((len(t), n))
+        np.add.at(M.T, cols, E.T)
+        outs.append(M)
+    return tuple(outs)
+
+
+def _uniform_params(patch, n_per_span):
+    """Midpoint samples, ``n_per_span`` per knot span, in u and v."""
+    def one(knots):
+        k = np.asarray(knots, float)
+        return np.concatenate([a + (np.arange(n_per_span) + 0.5) * (b - a) / n_per_span for a, b in zip(k[:-1], k[1:])])
+
+    return one(patch.knots_u), one(patch.knots_v)
+
+
+def _eval_np_grid(patch, u, v):
+    Nu, _, _ = _basis_derivs(patch.knots_u, patch.mults_u, patch.degree_u, patch.periodic_u, u)
+    Nv, _, _ = _basis_derivs(patch.knots_v, patch.mults_v, patch.degree_v, patch.periodic_v, v)
+    w = patch.weights
+    A = np.einsum("ai,bj,ijc->abc", Nu, Nv, patch.ctrlpts * w[..., None])
+    W = (Nu @ w @ Nv.T)[..., None]
+    return A / W
+
+
+# --------------------------------------------------------------------------
+# JAX surface evaluation with second derivatives
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class _GridPatch:
+    """Tensor sample grid on one patch."""
+
+    B: Tuple[np.ndarray, ...]  # Nu, dNu, d2Nu, Nv, dNv, d2Nv
+    weights: np.ndarray
+    offset: int
+    shape: Tuple[int, int]
+    reversed: bool
+    mask: np.ndarray  # (Qu, Qv) 1 = sample on the face
+    area: np.ndarray  # (Qu, Qv) parameter-cell area (for integrals)
+
+
+@dataclass
+class _PointSet:
+    """Scattered (u, v) samples on one patch."""
+
+    B: Tuple[np.ndarray, ...]  # per-point Nu, dNu, d2Nu (Q, nu); Nv, dNv, d2Nv (Q, nv)
+    weights: np.ndarray
+    offset: int
+    shape: Tuple[int, int]
+    reversed: bool
+
+
+def _make_grid(patches, offsets, n_per_span):
+    out = []
+    for p, off in zip(patches, offsets):
+        u, v = _uniform_params(p, n_per_span)
+        Bu = _basis_derivs(p.knots_u, p.mults_u, p.degree_u, p.periodic_u, u)
+        Bv = _basis_derivs(p.knots_v, p.mults_v, p.degree_v, p.periodic_v, v)
+        du = np.repeat(np.diff(np.asarray(p.knots_u, float)) / n_per_span, n_per_span)
+        dv = np.repeat(np.diff(np.asarray(p.knots_v, float)) / n_per_span, n_per_span)
+        mask = np.ones((len(u), len(v)))
+        if not getattr(p, "natural", True) and getattr(p, "wires", None):
+            mask = cc._trim_mask(p, u, v)
+        out.append(_GridPatch(Bu + Bv, np.asarray(p.weights, float), off, p.ctrlpts.shape[:2],
+                              bool(p.reversed), mask, np.outer(du, dv)))
+    return out
+
+
+def _rational_derivs(P, w, Nu, dNu, d2Nu, Nv, dNv, d2Nv, ein, second=True):
+    """S, Su, Sv[, Suu, Suv, Svv] of a rational surface. ``ein`` contracts
+    (basis_u, basis_v, Pw) for a tensor grid or a point set."""
+    Pw = P * w[..., None]
+    wexp = w[..., None]
+    A = ein(Nu, Nv, Pw)
+    Au, Av = ein(dNu, Nv, Pw), ein(Nu, dNv, Pw)
+    W = ein(Nu, Nv, wexp)
+    Wu, Wv = ein(dNu, Nv, wexp), ein(Nu, dNv, wexp)
+    S = A / W
+    Su = (Au - Wu * S) / W
+    Sv = (Av - Wv * S) / W
+    if not second:
+        return S, Su, Sv
+    Auu, Auv, Avv = ein(d2Nu, Nv, Pw), ein(dNu, dNv, Pw), ein(Nu, d2Nv, Pw)
+    Wuu, Wuv, Wvv = ein(d2Nu, Nv, wexp), ein(dNu, dNv, wexp), ein(Nu, d2Nv, wexp)
+    Suu = (Auu - 2 * Wu * Su - Wuu * S) / W
+    Svv = (Avv - 2 * Wv * Sv - Wvv * S) / W
+    Suv = (Auv - Wu * Sv - Wv * Su - Wuv * S) / W
+    return S, Su, Sv, Suu, Suv, Svv
+
+
+def _ein_grid(Bu, Bv, X):
+    return jnp.einsum("ai,bj,ijc->abc", Bu, Bv, X)
+
+
+def _ein_pts(Bu, Bv, X):
+    return jnp.einsum("qi,qj,ijc->qc", Bu, Bv, X)
+
+
+def _patch_ctrl(x, off, shape):
+    nu, nv = shape
+    return x[off : off + nu * nv].reshape(nu, nv, 3)
+
+
+def _grid_eval(x, g: _GridPatch, second=True):
+    P = _patch_ctrl(x, g.offset, g.shape)
+    B = [jnp.asarray(b) for b in g.B]
+    return _rational_derivs(P, jnp.asarray(g.weights), B[0], B[1], B[2], B[3], B[4], B[5], _ein_grid, second)
+
+
+def _pts_eval(x, ps: _PointSet, second=True):
+    P = _patch_ctrl(x, ps.offset, ps.shape)
+    B = [jnp.asarray(b) for b in ps.B]
+    return _rational_derivs(P, jnp.asarray(ps.weights), B[0], B[1], B[2], B[3], B[4], B[5], _ein_pts, second)
+
+
+def _unit_normal(Su, Sv, rev):
+    c = jnp.cross(Su, Sv)
+    n = c / jnp.maximum(jnp.linalg.norm(c, axis=-1, keepdims=True), 1e-300)
+    return -n if rev else n
+
+
+# --------------------------------------------------------------------------
+# Topology: coincident control points, poles, shared edges
+# --------------------------------------------------------------------------
+
+
+def _coincident_groups(x0, tol_rel=1e-7):
+    """group id (N,) such that control points at the same location share it."""
+    scale = max(float(np.ptp(x0, axis=0).max()), 1e-12)
+    keys = np.round(x0 / (tol_rel * scale)).astype(np.int64)
+    _, gid = np.unique(keys, axis=0, return_inverse=True)
+    return gid.ravel()
+
+
+def _sides(p: NurbsPatch, off: int):
+    """Boundary sides of a patch: (name, flat CP indices along the side,
+    flat indices of the next two inward rows, along-edge direction 'u'/'v')."""
+    nu, nv = p.ctrlpts.shape[:2]
+    idx = off + np.arange(nu * nv).reshape(nu, nv)
+    out = []
+    if not p.periodic_u:
+        out.append(("u0", idx[0, :], idx[1:3, :], "v"))
+        out.append(("u1", idx[-1, :], idx[-2:-4:-1, :], "v"))
+    if not p.periodic_v:
+        out.append(("v0", idx[:, 0], idx[:, 1:3].T, "u"))
+        out.append(("v1", idx[:, -1], idx[:, -2:-4:-1].T, "u"))
+    return out
+
+
+@dataclass
+class _Topology:
+    gid: np.ndarray
+    poles: List[dict]  # {pole: idx, rows: (2, m) idx}
+    edges: List[dict]  # matched shared sides
+
+
+def _analyse_topology(patches, offsets, x0) -> _Topology:
+    gid = _coincident_groups(x0)
+    poles, sides = [], []
+    for k, (p, off) in enumerate(zip(patches, offsets)):
+        for name, line, rows, along in _sides(p, off):
+            if len(set(gid[line])) == 1:
+                poles.append(dict(patch=k, side=name, pole=int(line[0]), rows=rows))
+            else:
+                sides.append(dict(patch=k, side=name, line=line, along=along, key=tuple(gid[line])))
+    edges, used = [], set()
+    for a in range(len(sides)):
+        if a in used:
+            continue
+        for b in range(a + 1, len(sides)):
+            if b in used:
+                continue
+            A, B = sides[a], sides[b]
+            if A["patch"] == B["patch"] and A["side"] == B["side"]:
+                continue
+            if A["key"] == B["key"]:
+                flip = False
+            elif A["key"] == B["key"][::-1]:
+                flip = True
+            else:
+                continue
+            edges.append(dict(a=A, b=B, flip=flip))
+            used.update((a, b))
+            break
+    return _Topology(gid, poles, edges)
+
+
+def _edge_pointsets(patches, offsets, edges, n_samples):
+    """Matched scattered sample points on both sides of every shared edge."""
+    out = []
+    for e in edges:
+        pts = []
+        ns = max(n_samples, 2 * len(e["a"]["line"]) + 4)
+        for key, flip in (("a", False), ("b", e["flip"])):
+            s = e[key]
+            p = patches[s["patch"]]
+            ku, kv = np.asarray(p.knots_u, float), np.asarray(p.knots_v, float)
+            f = (np.arange(ns) + 0.5) / ns
+            if flip:
+                f = 1.0 - f
+            if s["along"] == "v":
+                v = kv[0] + f * (kv[-1] - kv[0])
+                u = np.full_like(v, ku[0] if s["side"] == "u0" else ku[-1])
+            else:
+                u = ku[0] + f * (ku[-1] - ku[0])
+                v = np.full_like(u, kv[0] if s["side"] == "v0" else kv[-1])
+            Bu = _basis_derivs(p.knots_u, p.mults_u, p.degree_u, p.periodic_u, u)
+            Bv = _basis_derivs(p.knots_v, p.mults_v, p.degree_v, p.periodic_v, v)
+            pts.append(_PointSet(Bu + Bv, np.asarray(p.weights, float), offsets[s["patch"]],
+                                 p.ctrlpts.shape[:2], bool(p.reversed)))
+        ka = patches[e["a"]["patch"]]
+        kb = patches[e["b"]["patch"]]
+        ea = ka.knots_v if e["a"]["along"] == "v" else ka.knots_u
+        eb = kb.knots_v if e["b"]["along"] == "v" else kb.knots_u
+        na = (np.asarray(ea) - ea[0]) / (ea[-1] - ea[0])
+        nb = (np.asarray(eb) - eb[0]) / (eb[-1] - eb[0])
+        if e["flip"]:
+            nb = 1.0 - nb[::-1]
+        if len(na) != len(nb) or not np.allclose(na, nb, atol=1e-6):
+            warnings.warn("shared edge with different knot spacing: G1/G2 samples are matched by "
+                          "normalised parameter and may be offset along the edge")
+        out.append((pts[0], pts[1], e["a"]["along"]))
+    return out
+
+
+# --------------------------------------------------------------------------
+# Parameterisations
+# --------------------------------------------------------------------------
+
+
+class _LinearParam:
+    """x = x0 + M(z). Subclasses set n, x0, lower, upper and implement
+    ``delta(z)`` (JAX)."""
+
+    n: int
+    x0: np.ndarray
+    lower: np.ndarray
+    upper: np.ndarray
+
+    def x_of(self, z):
+        return jnp.asarray(self.x0) + self.delta(z)
+
+    def delta(self, z):  # pragma: no cover - abstract
+        raise NotImplementedError
+
+
+class DirectParam(_LinearParam):
+    """Direct control-point design variables.
+
+    mode="normal": one scalar per free group of coincident control points,
+    moving along the averaged outward surface normal at its Greville point.
+    mode="xyz": three per group. ``direction`` limits normal moves to
+    "both", "outward" (only add material) or "inward".
+
+    ``freeze_pole_rows`` rows next to each collapsed pole are fixed (with
+    the pole) so position, tangent plane and curvature at poles are exactly
+    preserved. ``freeze`` is an optional (N,) bool mask of further fixed
+    control points. Coincident points always move together.
+    """
+
+    def __init__(self, model, mode="normal", max_disp=None, direction="both",
+                 freeze_pole_rows: int = 2, freeze: Optional[np.ndarray] = None):
+        patches = getattr(model, "patches", model)
+        x0, layout = pack_control_points(patches)
+        self.x0, self.layout, self.mode = x0, layout, mode
+        offsets = [o for o, _ in layout]
+        topo = _analyse_topology(patches, offsets, x0)
+        frozen = np.zeros(len(x0), bool) if freeze is None else np.asarray(freeze, bool).copy()
+        for pl in topo.poles:
+            frozen[pl["pole"]] = True
+            frozen[pl["rows"][: max(freeze_pole_rows, 0)].ravel()] = True
+        gid = topo.gid
+        frozen_g = np.zeros(gid.max() + 1, bool)
+        np.logical_or.at(frozen_g, gid, frozen)
+        free_groups = np.flatnonzero(~frozen_g)
+        var_of_group = -np.ones(gid.max() + 1, int)
+        var_of_group[free_groups] = np.arange(len(free_groups))
+        self.var = var_of_group[gid]  # (N,) -1 = fixed
+        ng = len(free_groups)
+        if max_disp is None:
+            max_disp = 0.1 * float(np.ptp(x0, axis=0).max())
+        self.max_disp = float(max_disp)
+        if mode == "normal":
+            nrm = _greville_normals(patches, offsets)
+            gn = np.zeros((gid.max() + 1, 3))
+            np.add.at(gn, gid, nrm)
+            gn /= np.maximum(np.linalg.norm(gn, axis=-1, keepdims=True), 1e-300)
+            self.dirs = gn[gid]
+            self.n = ng
+            lo = {"both": -1.0, "outward": 0.0, "inward": -1.0}[direction]
+            hi = {"both": 1.0, "outward": 1.0, "inward": 0.0}[direction]
+            self.lower, self.upper = np.full(ng, lo), np.full(ng, hi)
+        elif mode == "xyz":
+            self.n = 3 * ng
+            self.lower, self.upper = -np.ones(self.n), np.ones(self.n)
+        else:
+            raise ValueError(mode)
+
+    def delta(self, z):
+        z = jnp.asarray(z) * self.max_disp
+        fixed = self.var < 0
+        idx = np.where(fixed, 0, self.var)
+        if self.mode == "normal":
+            zz = jnp.where(jnp.asarray(fixed), 0.0, z[idx])
+            return zz[:, None] * jnp.asarray(self.dirs)
+        Z = z.reshape(-1, 3)
+        return jnp.where(jnp.asarray(fixed)[:, None], 0.0, Z[idx])
+
+
+def _greville_normals(patches, offsets):
+    out = np.zeros((sum(p.ctrlpts.shape[0] * p.ctrlpts.shape[1] for p in patches), 3))
+    for p, off in zip(patches, offsets):
+        nu, nv = p.ctrlpts.shape[:2]
+        gu = _greville(p.knots_u, p.mults_u, p.degree_u, p.periodic_u, nu)
+        gv = _greville(p.knots_v, p.mults_v, p.degree_v, p.periodic_v, nv)
+        Bu = _basis_derivs(p.knots_u, p.mults_u, p.degree_u, p.periodic_u, gu)
+        Bv = _basis_derivs(p.knots_v, p.mults_v, p.degree_v, p.periodic_v, gv)
+        w = p.weights
+        Pw = p.ctrlpts * w[..., None]
+        e = lambda a, b, X: np.einsum("ai,bj,ijc->abc", a, b, X)
+        A, Au, Av = e(Bu[0], Bv[0], Pw), e(Bu[1], Bv[0], Pw), e(Bu[0], Bv[1], Pw)
+        W, Wu, Wv = (e(Bu[0], Bv[0], w[..., None]), e(Bu[1], Bv[0], w[..., None]), e(Bu[0], Bv[1], w[..., None]))
+        S = A / W
+        n = np.cross((Au - Wu * S) / W, (Av - Wv * S) / W)
+        n /= np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-300)
+        if p.reversed:
+            n = -n
+        out[off : off + nu * nv] = n.reshape(-1, 3)
+    return out
+
+
+def _greville(knots, mults, p, periodic, n):
+    """Parameter where each pole's basis function peaks (Greville-like),
+    nudged off the domain ends (degenerate boundaries)."""
+    k = np.asarray(knots, float)
+    eps = 1e-4 * (k[-1] - k[0])
+    t = np.linspace(k[0] + eps, k[-1] - eps, 64 * n + 1)
+    N, _, _ = _basis_derivs(knots, mults, p, periodic, t)
+    return t[np.argmax(N, axis=0)]
+
+
+class FFDParam(_LinearParam):
+    """Trivariate cubic B-spline Free-Form Deformation.
+
+    ``lattice`` = number of lattice control points per axis (x, y, z) over
+    the model's bounding box padded by ``pad`` (fraction). ``axes`` selects
+    which displacement components are designed (default all three).
+    ``fixed_layers`` freezes that many outer lattice layers (deformation then
+    fades to zero near the box faces). ``max_disp`` bounds each lattice
+    displacement (model units, default 10 % of the box size).
+
+    Rows next to a collapsed pole use the affine (first-order) part of the
+    FFD at the pole, so tangent plane and curvature at the pole stay exactly
+    continuous (affine images of C2 surfaces are C2).
+    """
+
+    def __init__(self, model, lattice=(6, 5, 5), degree=3, pad=0.1, axes=(0, 1, 2),
+                 fixed_layers: int = 0, max_disp=None, pole_rows: int = 2):
+        patches = getattr(model, "patches", model)
+        x0, layout = pack_control_points(patches)
+        self.x0, self.layout = x0, layout
+        offsets = [o for o, _ in layout]
+        topo = _analyse_topology(patches, offsets, x0)
+        lo, hi = x0.min(0), x0.max(0)
+        ext = np.maximum(hi - lo, 1e-9 * max(np.ptp(x0), 1.0))
+        lo, hi = lo - pad * ext, hi + pad * ext
+        self.box = (lo, hi)
+        size = hi - lo
+        lattice = tuple(int(n) for n in lattice)
+        degs = [min(degree, n - 1) for n in lattice]
+        bases, dbases = [], []
+        for d in range(3):
+            n, p = lattice[d], degs[d]
+            knots = np.concatenate([np.zeros(p), np.linspace(0, 1, n - p + 1), np.ones(p)])
+            spl = BSpline(knots, np.eye(n), p, extrapolate=True)
+            s = np.clip((x0[:, d] - lo[d]) / size[d], 0, 1)
+            bases.append(spl(s))
+            dbases.append(spl(s, 1) / size[d])
+        Bx, By, Bz = bases
+        B = np.einsum("ni,nj,nk->nijk", Bx, By, Bz).reshape(len(x0), -1)
+        # affine pole lock: B_l(y) ~ B_l(y0) + grad B_l(y0) . (y - y0)
+        for pl in topo.poles:
+            i0 = pl["pole"]
+            G = np.stack([
+                np.einsum("i,j,k->ijk", dbases[0][i0], By[i0], Bz[i0]).ravel(),
+                np.einsum("i,j,k->ijk", Bx[i0], dbases[1][i0], Bz[i0]).ravel(),
+                np.einsum("i,j,k->ijk", Bx[i0], By[i0], dbases[2][i0]).ravel(),
+            ])  # (3, L)
+            for r in pl["rows"][:pole_rows].ravel():
+                B[r] = B[i0] + (x0[r] - x0[i0]) @ G
+        # coincident points: identical rows (pole-locked row wins)
+        locked = np.zeros(len(x0), bool)
+        for pl in topo.poles:
+            locked[pl["rows"][:pole_rows].ravel()] = True
+        gid = topo.gid
+        for g in np.unique(gid[locked]):
+            members = np.flatnonzero(gid == g)
+            src = members[locked[members]][0]
+            B[members] = B[src]
+        self.lattice = lattice
+        L = int(np.prod(lattice))
+        free = np.ones(lattice, bool)
+        if fixed_layers > 0:
+            f = fixed_layers
+            free[:f], free[-f:] = False, False
+            free[:, :f], free[:, -f:] = False, False
+            free[:, :, :f], free[:, :, -f:] = False, False
+        self.free_lattice = np.flatnonzero(free.ravel())
+        self.axes = tuple(axes)
+        self.B = B[:, self.free_lattice]
+        self.n = len(self.free_lattice) * len(self.axes)
+        self.max_disp = float(0.1 * size.max() if max_disp is None else max_disp)
+        self.lower, self.upper = -np.ones(self.n), np.ones(self.n)
+        self.L = L
+
+    def delta(self, z):
+        Z = (jnp.asarray(z) * self.max_disp).reshape(len(self.free_lattice), len(self.axes))
+        D = jnp.zeros((len(self.free_lattice), 3)).at[:, jnp.asarray(self.axes)].set(Z)
+        return jnp.asarray(self.B) @ D
+
+    def lattice_points(self, z=None):
+        """Lattice control points (nx, ny, nz, 3) (deformed if z is given)."""
+        lo, hi = self.box
+        g = [np.linspace(lo[d], hi[d], self.lattice[d]) for d in range(3)]
+        P = np.stack(np.meshgrid(*g, indexing="ij"), -1).reshape(-1, 3)
+        if z is not None:
+            Z = np.asarray(z).reshape(len(self.free_lattice), len(self.axes)) * self.max_disp
+            P[self.free_lattice[:, None], np.asarray(self.axes)[None, :]] += Z
+        return P.reshape(*self.lattice, 3)
+
+
+class ConstrainedParam(_LinearParam):
+    """Restricts a linear parameterisation to the null space of linear
+    equality constraints G z = 0: z = Z y with Z orthonormal. Used to make
+    shared patch edges that start out parametrically C2 stay exactly C2
+    (hence G2). The base box bounds become a stiff penalty (``soft_bounds``)."""
+
+    def __init__(self, base: _LinearParam, G: np.ndarray, rtol: float = 1e-9):
+        self.base = base
+        self.x0, self.layout = base.x0, base.layout
+        if G.size:
+            U, sv, Vt = np.linalg.svd(G, full_matrices=True)
+            rank = int(np.sum(sv > rtol * max(sv.max(), 1e-300)))
+            self.Z = Vt[rank:].T
+        else:
+            self.Z = np.eye(base.n)
+        self.n = self.Z.shape[1]
+        self.soft_bounds = (np.asarray(base.lower, float), np.asarray(base.upper, float))
+        lim = float(np.max(np.abs(np.concatenate(self.soft_bounds))))
+        self.lower, self.upper = -np.full(self.n, lim), np.full(self.n, lim)
+        self.max_disp = getattr(base, "max_disp", None)
+
+    def base_z(self, y):
+        return jnp.asarray(self.Z) @ jnp.asarray(y)
+
+    def delta(self, y):
+        return self.base.delta(self.base_z(y))
+
+
+# --------------------------------------------------------------------------
+# Objective
+# --------------------------------------------------------------------------
+
+
+class ShapeObjective:
+    """Assembles RCS, regularisation and keep-in terms as JAX functions of
+    the normalised design vector z (L-BFGS-B variables in [lower, upper])."""
+
+    def __init__(self, model, sectors: Sequence[Sector], param: _LinearParam,
+                 keep_ins=(), clearance=0.0, length_scale=1.0,
+                 w_fair=1.0, w_g1=100.0, w_g2=1.0,
+                 quad_order=6, cell_size=0.5, shadow_width=0.02, max_elements=2**23,
+                 constraint_samples_per_span=16, edge_samples=16, fair_samples_per_span=4):
+        self.patches = list(getattr(model, "patches", model))
+        self.model = model
+        self.sectors = list(sectors)
+        self.param = param
+        self.keep_ins = list(keep_ins)
+        self.clearance = float(clearance)
+        self.length_scale = float(length_scale)
+        self.w_fair, self.w_g1, self.w_g2 = float(w_fair), float(w_g1), float(w_g2)
+        self.shadow_width = float(shadow_width)
+        self.max_elements = int(max_elements)
+        x0 = param.x0
+        offsets = [o for o, _ in param.layout]
+        self.Lref = float(np.linalg.norm(np.ptp(x0, axis=0)))
+
+        f_max = max(float(np.max(s.freqs)) for s in self.sectors)
+        self.quad = cc.build_quadrature(self.patches, f_max, order=quad_order, cell_size=cell_size,
+                                        length_scale=length_scale)
+        self.vecs = [_sector_vectors(s) for s in self.sectors]
+
+        # fairness grid + initial bending energy
+        self.fair_grid = _make_grid(self.patches, offsets, fair_samples_per_span)
+        self.fair_ref = float(self._bending(jnp.asarray(x0), None)) or 1.0
+
+        # keep-in grid and dense check grid
+        self.cgrid = _make_grid(self.patches, offsets, constraint_samples_per_span)
+        self.check_grid = _make_grid(self.patches, offsets, 3 * constraint_samples_per_span)
+        self.cscale = max(self.clearance, 1e-3 * self.Lref)
+
+        # shared edges
+        topo = _analyse_topology(self.patches, offsets, x0)
+        self.topology = topo
+        self.edge_sets = _edge_pointsets(self.patches, offsets, topo.edges, edge_samples)
+        self.c2_edges = []
+        if self.edge_sets:
+            m1, m2 = self._edge_metrics(jnp.asarray(x0))
+            self.g1_0, self.g2_0 = np.asarray(m1), np.asarray(m2)
+        else:
+            self.g1_0 = self.g2_0 = None
+        self.rcs0 = np.asarray(self.sector_db(param.x_of(jnp.zeros(param.n))))
+
+    # -- terms -------------------------------------------------------------
+    def sector_db(self, x, shadow_width=None):
+        sw = self.shadow_width if shadow_width is None else shadow_width
+        geom = cc.surface_geometry(x, self.quad)
+        return jnp.stack([
+            _aggregate_db(_sector_sigma(geom, s, v, sw, self.max_elements), s)
+            for s, v in zip(self.sectors, self.vecs)
+        ])
+
+    def _bending(self, x, x0):
+        tot = 0.0
+        for g in self.fair_grid:
+            _, _, _, Suu, Suv, Svv = _grid_eval(x, g)
+            if x0 is not None:
+                _, _, _, Suu0, Suv0, Svv0 = _grid_eval(x0, g)
+                Suu, Suv, Svv = Suu - Suu0, Suv - Suv0, Svv - Svv0
+            e = jnp.sum(Suu**2, -1) + 2 * jnp.sum(Suv**2, -1) + jnp.sum(Svv**2, -1)
+            tot = tot + jnp.sum(e * jnp.asarray(g.area * g.mask))
+        return tot
+
+    def fairness(self, x):
+        return self._bending(x, jnp.asarray(self.param.x0)) / self.fair_ref
+
+    def _edge_metrics(self, x):
+        """Per-sample |nA x nB|^2 and (L * curvature jump)^2 (max over three
+        tangent directions) on all shared edges."""
+        g1s, g2s = [], []
+        for pa, pb, along in self.edge_sets:
+            A = _pts_eval(x, pa)
+            B = _pts_eval(x, pb)
+            nA = _unit_normal(A[1], A[2], pa.reversed)
+            nB = _unit_normal(B[1], B[2], pb.reversed)
+            g1s.append(jnp.sum(jnp.cross(nA, nB) ** 2, -1))
+            T = A[2] if along == "v" else A[1]
+            T = T / jnp.linalg.norm(T, axis=-1, keepdims=True)
+            X = jnp.cross(nA, T)
+            sgn = jnp.sign(jnp.sum(nA * nB, -1))[:, None]
+            jumps = []
+            for d in (T, X, (T + X) / math.sqrt(2.0)):
+                jumps.append(_normal_curv(A, nA, d) - _normal_curv(B, nB * sgn, d))
+            jumps = jnp.stack(jumps, -1) * self.Lref
+            g2s.append(jnp.max(jumps**2, -1))
+        return jnp.concatenate(g1s), jnp.concatenate(g2s)
+
+    def c2_edge_residual(self, x, edges=None):
+        """Linear residual [S_A - S_B, dA - a dB, ddA - a^2 ddB] (cross-edge
+        derivatives) at the samples of the edges that are parametrically C2
+        in the initial model (``self.c2_edges``)."""
+        edges = self.c2_edges if edges is None else edges
+        out = []
+        for i, alpha in edges:
+            pa, pb, along = self.edge_sets[i]
+            A, B = _pts_eval(x, pa), _pts_eval(x, pb)
+            c = 1 if along == "v" else 2  # cross-edge first derivative index
+            cc2 = 3 if along == "v" else 5
+            out += [A[0] - B[0], A[c] - alpha * B[c], (A[cc2] - alpha**2 * B[cc2]) / max(abs(alpha), 1e-300)]
+        if not out:
+            return jnp.zeros((0,))
+        return jnp.concatenate([o.ravel() for o in out])
+
+    def _detect_c2_edges(self, tol=1e-6):
+        x0 = jnp.asarray(self.param.x0)
+        found = []
+        for i, (pa, pb, along) in enumerate(self.edge_sets):
+            A, B = _pts_eval(x0, pa), _pts_eval(x0, pb)
+            c, c2 = (1, 3) if along == "v" else (2, 5)
+            dA, dB = np.asarray(A[c]), np.asarray(B[c])
+            alpha = float(np.sum(dA * dB) / max(np.sum(dB * dB), 1e-300))
+            scale1 = np.linalg.norm(dA) + 1e-300
+            scale2 = np.linalg.norm(np.asarray(A[c2])) + np.linalg.norm(dA) / self.Lref + 1e-300
+            r1 = np.linalg.norm(dA - alpha * dB) / scale1
+            r2 = np.linalg.norm(np.asarray(A[c2]) - alpha**2 * np.asarray(B[c2])) / scale2
+            if r1 < tol and r2 < 1e3 * tol:
+                found.append((i, alpha))
+        return found
+
+    def continuity(self, x):
+        if not self.edge_sets:
+            return 0.0, 0.0
+        m1, m2 = self._edge_metrics(x)
+        p1 = jnp.mean(jnp.maximum(m1 - jnp.asarray(self.g1_0), 0.0))
+        p2 = jnp.mean(jnp.maximum(m2 - jnp.asarray(self.g2_0), 0.0))
+        return p1, p2
+
+    def keep_in_h(self, x, grid=None):
+        """Normalised constraint values h = (clearance - sdf) / scale on the
+        sample grid; feasible where h <= 0 (masked samples give -1)."""
+        grid = self.cgrid if grid is None else grid
+        hs = []
+        for g in grid:
+            S = _grid_eval(x, g, second=False)[0].reshape(-1, 3)
+            h = (self.clearance - _keep_in_sdf(self.keep_ins, S)) / self.cscale
+            hs.append(jnp.where(jnp.asarray(g.mask.ravel()) > 0.5, h, -1.0))
+        return jnp.concatenate(hs)
+
+    def min_clearance(self, x, dense=True):
+        """Smallest signed distance from the surface samples to any keep-in
+        (model units)."""
+        if not self.keep_ins:
+            return float("inf")
+        h = self.keep_in_h(jnp.asarray(x), self.check_grid if dense else self.cgrid)
+        return float(self.clearance - jnp.max(h) * self.cscale)
+
+    # -- assembled loss ----------------------------------------------------
+    def terms(self, z):
+        x = self.param.x_of(z)
+        rcs = self.sector_db(x) - jnp.asarray(self.rcs0)
+        w = jnp.asarray([s.weight for s in self.sectors])
+        out = dict(rcs=jnp.sum(w * rcs) / jnp.sum(w), sector_db=rcs, fair=self.fairness(x))
+        out["g1"], out["g2"] = self.continuity(x)
+        return x, out
+
+    def loss(self, z, lam, mu):
+        x, t = self.terms(z)
+        L = t["rcs"] + self.w_fair * t["fair"] + self.w_g1 * t["g1"] + self.w_g2 * t["g2"]
+        sb = getattr(self.param, "soft_bounds", None)
+        if sb is not None:
+            zb = self.param.base_z(z)
+            L = L + 1e3 * jnp.sum(jnp.maximum(zb - sb[1], 0.0) ** 2 + jnp.maximum(sb[0] - zb, 0.0) ** 2)
+        if self.keep_ins:
+            h = self.keep_in_h(x)
+            L = L + jnp.sum(jnp.maximum(lam + mu * h, 0.0) ** 2 - lam**2) / (2.0 * mu)
+        return L, t
+
+
+def _normal_curv(D, n, d):
+    """Normal curvature of surface derivs D=(S,Su,Sv,Suu,Suv,Svv) along unit
+    3D tangent d, measured with normal n."""
+    _, Su, Sv, Suu, Suv, Svv = D
+    E, F, G = jnp.sum(Su * Su, -1), jnp.sum(Su * Sv, -1), jnp.sum(Sv * Sv, -1)
+    bu, bv = jnp.sum(Su * d, -1), jnp.sum(Sv * d, -1)
+    det = E * G - F * F
+    a = (G * bu - F * bv) / det
+    b = (E * bv - F * bu) / det
+    Ln, Mn, Nn = jnp.sum(Suu * n, -1), jnp.sum(Suv * n, -1), jnp.sum(Svv * n, -1)
+    I = E * a * a + 2 * F * a * b + G * b * b
+    return (Ln * a * a + 2 * Mn * a * b + Nn * b * b) / I
+
+
+# --------------------------------------------------------------------------
+# Driver
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class ShapeOptResult:
+    model: object  # optimised CadModel / patch list
+    x0: np.ndarray
+    x: np.ndarray
+    z: np.ndarray
+    sector_db_before: np.ndarray  # hard-shadow PO, aggregate dB per sector
+    sector_db_after: np.ndarray
+    min_clearance_before: float
+    min_clearance_after: float
+    fairness: float
+    g1: float
+    g2: float
+    feasibility_scale: float  # 1 = optimiser result used unchanged
+    history: List[dict] = field(default_factory=list)
+    scipy_results: List[object] = field(default_factory=list)
+
+    @property
+    def reduction_db(self) -> np.ndarray:
+        return self.sector_db_before - self.sector_db_after
+
+    def export_step(self, path, **kw):
+        from .cad_io import export_step
+
+        return export_step(self.model, path, **kw)
+
+
+def evaluate_sectors(model, sectors, length_scale=1.0, x=None, quad=None, order=6, cell_size=0.5,
+                     max_elements=2**23):
+    """Hard-shadow PO aggregate dB per sector (the reporting metric)."""
+    patches = getattr(model, "patches", model)
+    if x is None:
+        x, _ = pack_control_points(patches)
+    if quad is None:
+        f_max = max(float(np.max(s.freqs)) for s in sectors)
+        quad = cc.build_quadrature(patches, f_max, order=order, cell_size=cell_size, length_scale=length_scale)
+    geom = cc.surface_geometry(jnp.asarray(x), quad)
+    return np.array([
+        float(_aggregate_db(_sector_sigma(geom, s, _sector_vectors(s), 0.0, max_elements), s)) for s in sectors
+    ])
+
+
+def optimize_shape(
+    model,
+    sectors: Sequence[Sector],
+    param: Union[str, _LinearParam] = "ffd",
+    keep_ins: Sequence = (),
+    clearance: float = 0.0,
+    length_scale: float = 1.0,
+    max_iter: int = 100,
+    al_iters: int = 6,
+    mu0: float = 10.0,
+    feas_tol: float = 1e-3,
+    ensure_feasible: bool = True,
+    w_fair: float = 1.0,
+    w_g1: float = 100.0,
+    w_g2: float = 1.0,
+    shadow_width: float = 0.02,
+    quad_order: int = 6,
+    cell_size: float = 0.5,
+    max_elements: int = 2**23,
+    step_frac: float = 0.05,
+    exact_c2_edges: bool = True,
+    param_kw: Optional[dict] = None,
+    callback: Optional[Callable[[dict], None]] = None,
+    verbose: bool = False,
+) -> ShapeOptResult:
+    """Minimise weighted sector backscatter (dB, relative to the start) of a
+    NURBS model subject to keep-in clearance and smoothness.
+
+    ``param``: "ffd", "direct" (normal offsets), "direct_xyz", or a
+    :class:`FFDParam` / :class:`DirectParam` instance (``param_kw`` is
+    passed to the constructor for string choices).
+    ``max_iter``: total L-BFGS-B iterations, split over the augmented
+    Lagrangian stages when there are keep-ins.
+    Returns a :class:`ShapeOptResult`; ``result.export_step(path)`` writes
+    the readjusted CAD.
+    """
+    patches = list(getattr(model, "patches", model))
+    if isinstance(param, str):
+        kw = dict(param_kw or {})
+        if param == "ffd":
+            param = FFDParam(patches, **kw)
+        elif param == "direct":
+            param = DirectParam(patches, mode="normal", **kw)
+        elif param == "direct_xyz":
+            param = DirectParam(patches, mode="xyz", **kw)
+        else:
+            raise ValueError(param)
+    obj = ShapeObjective(patches, sectors, param, keep_ins, clearance, length_scale, w_fair, w_g1, w_g2,
+                         quad_order, cell_size, shadow_width, max_elements)
+    obj.c2_edges = obj._detect_c2_edges() if exact_c2_edges else []
+    if obj.c2_edges:
+        base = param
+        G = np.asarray(jax.jacfwd(lambda zz: obj.c2_edge_residual(base.x_of(zz)))(jnp.zeros(base.n)))
+        param = ConstrainedParam(base, G)
+        obj.param = param
+        if verbose:
+            print(f"exact C2 on {len(obj.c2_edges)} shared edge(s): {base.n} -> {param.n} design variables")
+    t0 = time.time()
+    vg = jax.jit(jax.value_and_grad(obj.loss, has_aux=True))
+    h_fn = jax.jit(obj.keep_in_h) if obj.keep_ins else None
+    x0j = jnp.asarray(param.x0)
+    # L-BFGS-B takes a unit first step; measure the design in units of
+    # ``step_frac`` * max_disp so that step stays a gentle move.
+    k = 1.0 / float(step_frac)
+    z = np.zeros(param.n)
+    bounds = list(zip(param.lower * k, param.upper * k))
+    n_h = int(obj.keep_in_h(x0j).shape[0]) if obj.keep_ins else 1
+    lam = jnp.zeros(n_h)
+    mu = float(mu0)
+    history, results = [], []
+    stages = al_iters if obj.keep_ins else 1
+    per_stage = max(1, int(math.ceil(max_iter / stages)))
+    prev_viol = np.inf
+
+    for stage in range(stages):
+        def fun(zz):
+            (L, t), g = vg(jnp.asarray(zz) / k, lam, mu)
+            g = g / k
+            rec = dict(stage=stage, loss=float(L), rcs_db=float(t["rcs"]), fair=float(t["fair"]),
+                       g1=float(t["g1"]), g2=float(t["g2"]), t=time.time() - t0)
+            history.append(rec)
+            return float(L), np.asarray(g, dtype=float)
+
+        def cb(zz):
+            if callback is not None:
+                callback(history[-1])
+            if verbose:
+                r = history[-1]
+                print(f"[{r['stage']}] it {len(history):4d}  loss {r['loss']:+.4f}  rcs {r['rcs_db']:+.3f} dB  "
+                      f"fair {r['fair']:.2e}  g1 {r['g1']:.1e}  g2 {r['g2']:.1e}  {r['t']:.1f}s")
+
+        res = scipy.optimize.minimize(fun, z, jac=True, method="L-BFGS-B", bounds=bounds, callback=cb,
+                                      options=dict(maxiter=per_stage, maxcor=20))
+        results.append(res)
+        z = np.asarray(res.x)
+        if not obj.keep_ins:
+            z = z / k
+            break
+        h = h_fn(param.x_of(jnp.asarray(z) / k))
+        viol = float(jnp.max(jnp.maximum(h, 0.0)))
+        lam = jnp.maximum(lam + mu * h, 0.0)
+        if verbose:
+            print(f"  AL stage {stage}: max violation {viol * obj.cscale:.3g} (model units), mu {mu:g}")
+        if viol <= feas_tol and res.success:
+            break
+        if viol > 0.25 * prev_viol:
+            mu *= 10.0
+        prev_viol = viol
+    if obj.keep_ins:
+        z = z / k
+
+    # never intrude: pull back towards the (feasible) start if needed
+    scale = 1.0
+    clear0 = obj.min_clearance(x0j)
+    if obj.keep_ins and ensure_feasible:
+        def ok(s):
+            return obj.min_clearance(param.x_of(jnp.asarray(z * s))) >= obj.clearance - 1e-9 * obj.Lref
+
+        if not ok(1.0):
+            if clear0 < obj.clearance:
+                warnings.warn("initial shape already violates the keep-in clearance; cannot guarantee "
+                              "feasibility by pull-back")
+            else:
+                a, b = 0.0, 1.0
+                for _ in range(30):
+                    m = 0.5 * (a + b)
+                    a, b = (m, b) if ok(m) else (a, m)
+                scale = a
+                z = z * scale
+
+    x = np.asarray(param.x_of(jnp.asarray(z)))
+    _, t = obj.terms(jnp.asarray(z))
+    if isinstance(param, ConstrainedParam):
+        z = np.asarray(param.base_z(z))  # report in the base parameterisation
+    before = evaluate_sectors(patches, sectors, x=param.x0, quad=obj.quad, max_elements=max_elements)
+    after = evaluate_sectors(patches, sectors, x=x, quad=obj.quad, max_elements=max_elements)
+    new_model = unpack_control_points(model, x, param.layout)
+    return ShapeOptResult(
+        model=new_model, x0=param.x0, x=x, z=z,
+        sector_db_before=before, sector_db_after=after,
+        min_clearance_before=clear0, min_clearance_after=obj.min_clearance(jnp.asarray(x)),
+        fairness=float(t["fair"]), g1=float(t["g1"]), g2=float(t["g2"]),
+        feasibility_scale=scale, history=history, scipy_results=results,
+    )

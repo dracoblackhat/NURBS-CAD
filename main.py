@@ -1,0 +1,303 @@
+#!/usr/bin/env python
+"""NURBS-CAD command line runner.
+
+Imports a STEP/IGES model, evaluates broadband Physical-Optics backscatter
+over an azimuth sector, readjusts the smooth NURBS outer surface to reduce it
+(keeping clear of internal keep-in volumes and G2-smooth), prints a
+before/after table and writes the readjusted STEP.
+
+Example::
+
+    python main.py --input model.step --freq-ghz 2.0 10.0 16.0 \
+        --az-range -30 30 --output optimized_model.step
+
+Units: STEP/IGES geometry is read in millimetres (``--length-scale 1e-3``
+converts to metres for the EM). Keep-in volumes and clearance are given in
+model units (mm).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from dataclasses import dataclass, field
+from typing import List, Optional, Sequence
+
+import numpy as np
+
+
+# --------------------------------------------------------------------------
+# Argument parsing
+# --------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="main.py",
+        description="Broadband PO scattering analysis + smooth NURBS shape readjustment.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--input", "-i", default=None,
+                   help="STEP/IGES model (.step/.stp/.iges/.igs). Omit to use the built-in default smooth shell.")
+    p.add_argument("--output", "-o", default="optimized_model.step", help="readjusted STEP file to write")
+    p.add_argument("--freq-ghz", type=float, nargs="+", default=[2.0, 10.0, 16.0],
+                   help="analysis / optimisation frequencies in GHz")
+    p.add_argument("--az-range", type=float, nargs=2, default=[-30.0, 30.0], metavar=("AZ_MIN", "AZ_MAX"),
+                   help="azimuth sector in degrees (from +x in the xy-plane)")
+    p.add_argument("--az-step", type=float, default=2.0, help="azimuth sample spacing in degrees")
+    p.add_argument("--el", type=float, nargs="+", default=[0.0], help="elevation cut(s) in degrees")
+    p.add_argument("--pols", nargs="+", default=["HH", "VV"], help="polarisation pairs (rx tx)")
+    p.add_argument("--aggregate", choices=["mean", "max"], default="mean",
+                   help="per-frequency objective: mean energy or soft max (worst lobe)")
+    p.add_argument("--length-scale", type=float, default=1e-3,
+                   help="model unit -> metres (1e-3 for STEP/IGES in mm)")
+
+    g = p.add_argument_group("optimiser")
+    g.add_argument("--param", choices=["ffd", "direct", "direct_xyz"], default="ffd",
+                   help="shape parameterisation")
+    g.add_argument("--max-iter", type=int, default=60, help="total L-BFGS-B iterations")
+    g.add_argument("--max-disp", type=float, default=None,
+                   help="max displacement per design variable (model units); default from the parameterisation")
+    g.add_argument("--quad-order", type=int, default=6, help="Gauss-Legendre nodes per cell edge")
+    g.add_argument("--cell-size", type=float, default=0.5, help="quadrature cell size in wavelengths at f_max")
+    g.add_argument("--no-optimize", action="store_true", help="only analyse, do not readjust or export")
+
+    k = p.add_argument_group("keep-in volumes (model units)")
+    k.add_argument("--keep-in-box", type=float, nargs=6, action="append", default=[],
+                   metavar=("CX", "CY", "CZ", "HX", "HY", "HZ"), help="axis-aligned box: centre and half sizes")
+    k.add_argument("--keep-in-sphere", type=float, nargs=4, action="append", default=[],
+                   metavar=("CX", "CY", "CZ", "R"), help="sphere: centre and radius")
+    k.add_argument("--keep-in-cylinder", type=float, nargs=7, action="append", default=[],
+                   metavar=("AX", "AY", "AZ", "BX", "BY", "BZ", "R"), help="cylinder: axis end points and radius")
+    k.add_argument("--keep-in-step", action="append", default=[],
+                   help="component STEP/IGES whose volume must stay inside (sampled as spheres)")
+    k.add_argument("--keep-in-step-spacing", type=float, default=None,
+                   help="sampling spacing for --keep-in-step (default 2%% of the model size)")
+    k.add_argument("--keep-in-auto", type=float, default=0.5,
+                   help="if no keep-in is given: central box with half sizes = FRAC x the model half extents "
+                        "(0 disables)")
+    k.add_argument("--clearance", type=float, default=None,
+                   help="min surface distance outside keep-ins (default 1%% of the model size)")
+
+    p.add_argument("--json", default=None, help="also write the summary as JSON to this path")
+    p.add_argument("--quiet", "-q", action="store_true", help="no optimiser progress")
+    return p
+
+
+# --------------------------------------------------------------------------
+# Pipeline
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class BandSummary:
+    freq_ghz: float
+    mean_before: float  # dBsm, 10 log10 of the mean sigma over the sector (selected pols)
+    mean_after: float
+    peak_before: float  # dBsm, max over the sector
+    peak_after: float
+
+    @property
+    def mean_delta(self):
+        return self.mean_after - self.mean_before
+
+    @property
+    def peak_delta(self):
+        return self.peak_after - self.peak_before
+
+
+@dataclass
+class RunSummary:
+    input: str
+    output: Optional[str]
+    bands: List[BandSummary]
+    broadband_before: float  # dBsm, mean sigma over all frequencies x angles x pols
+    broadband_after: float
+    min_clearance_before: float
+    min_clearance_after: float
+    clearance: float
+    keep_ins: List[str]
+    feasibility_scale: float
+    iterations: int
+    seconds: float
+    max_displacement: float
+    extra: dict = field(default_factory=dict)
+
+    @property
+    def broadband_reduction_db(self):
+        return self.broadband_before - self.broadband_after
+
+    def to_dict(self):
+        d = {k: v for k, v in self.__dict__.items() if k != "bands"}
+        d["bands"] = [dict(b.__dict__, mean_delta=b.mean_delta, peak_delta=b.peak_delta) for b in self.bands]
+        d["broadband_reduction_db"] = self.broadband_reduction_db
+        return d
+
+
+def _db(x, floor=1e-30):
+    return float(10.0 * np.log10(max(float(x), floor)))
+
+
+def _sector_sigma(patches, freqs_hz, az, el, pols, length_scale, quad_order, cell_size):
+    """Hard-shadow PO sigma (F, A, P) in m^2 over the sector."""
+    from cem_shape_opt import curved_cem as cc
+
+    AZ, EL = np.meshgrid(az, el, indexing="ij")
+    r = cc.monostatic_rcs(patches, freqs_hz, AZ.ravel(), EL.ravel(), length_scale=length_scale,
+                          order=quad_order, cell_size=cell_size)
+    return np.stack([r.pol(p) for p in pols], axis=-1)
+
+
+def _keep_ins_from_args(args, x0, log):
+    from cem_shape_opt import shape_optimizer as so
+
+    keep, desc = [], []
+    for b in args.keep_in_box:
+        keep.append(so.KeepInBox(center=b[:3], half_size=b[3:]))
+        desc.append(f"box c={b[:3]} h={b[3:]}")
+    for s in args.keep_in_sphere:
+        keep.append(so.KeepInSphere(center=s[:3], radius=s[3]))
+        desc.append(f"sphere c={s[:3]} r={s[3]}")
+    for c in args.keep_in_cylinder:
+        keep.append(so.KeepInCylinder(c[:3], c[3:6], radius=c[6]))
+        desc.append(f"cylinder {c[:3]}->{c[3:6]} r={c[6]}")
+    size = float(np.max(np.ptp(x0, axis=0)))
+    for path in args.keep_in_step:
+        sp = args.keep_in_step_spacing or 0.02 * size
+        keep.append(so.keep_in_from_cad(path, spacing=sp))
+        desc.append(f"cad {path} (spacing {sp:g})")
+    if not keep and args.keep_in_auto > 0:
+        lo, hi = x0.min(0), x0.max(0)
+        c, h = 0.5 * (lo + hi), 0.5 * (hi - lo) * args.keep_in_auto
+        keep.append(so.KeepInBox(center=c, half_size=h))
+        desc.append(f"auto box c={np.round(c, 4).tolist()} h={np.round(h, 4).tolist()}")
+        log(f"no keep-in given: using central box at {args.keep_in_auto:g} x half extents")
+    return keep, desc
+
+
+def run(args, log=print, callback=None) -> RunSummary:
+    """Run the pipeline. ``callback(record)`` is called after every optimiser
+    iteration (raise from it to abort)."""
+    from cem_shape_opt import shape_optimizer as so
+    from cem_shape_opt.cad_io import export_step, is_watertight, load_cad, pack_control_points, read_shape
+
+    t0 = time.time()
+    freqs = np.asarray(sorted(args.freq_ghz), float) * 1e9
+    a0, a1 = sorted(args.az_range)
+    n_az = max(1, int(round((a1 - a0) / args.az_step)) + 1)
+    az = np.linspace(a0, a1, n_az)
+    el = np.asarray(args.el, float)
+    pols = tuple(p.upper() for p in args.pols)
+
+    model = load_cad(args.input)
+    patches = model.patches
+    x0, _ = pack_control_points(patches)
+    log(f"model: {model.source}  ({len(patches)} NURBS patch(es), {len(x0)} control points, "
+        f"bbox {np.round(np.ptp(x0, 0), 3).tolist()} model units)")
+    log(f"sector: {len(freqs)} freq(s) {np.round(freqs / 1e9, 3).tolist()} GHz, az {a0:g}..{a1:g} deg "
+        f"({n_az} pts), el {el.tolist()} deg, pols {list(pols)}")
+
+    sig_kw = dict(length_scale=args.length_scale, quad_order=args.quad_order, cell_size=args.cell_size)
+    sig0 = _sector_sigma(patches, freqs, az, el, pols, **sig_kw)
+
+    keep, keep_desc = _keep_ins_from_args(args, x0, log)
+    size = float(np.max(np.ptp(x0, axis=0)))
+    clearance = args.clearance if args.clearance is not None else 0.01 * size
+
+    if args.no_optimize:
+        sig1, res, out = sig0, None, None
+    else:
+        # one sector per frequency so every band counts equally in the objective
+        sectors = [so.Sector(freqs=[f], az=az, el=el, pols=pols, aggregate=args.aggregate, name=f"{f / 1e9:g} GHz")
+                   for f in freqs]
+        pkw = {}
+        if args.max_disp is not None:
+            pkw["max_disp"] = args.max_disp
+        if args.param == "ffd":
+            pkw.setdefault("fixed_layers", 1)
+        res = so.optimize_shape(model, sectors, param=args.param, keep_ins=keep, clearance=clearance,
+                                length_scale=args.length_scale, max_iter=args.max_iter,
+                                quad_order=args.quad_order, cell_size=args.cell_size, param_kw=pkw,
+                                callback=callback, verbose=not args.quiet)
+        new_patches = res.model.patches if hasattr(res.model, "patches") else res.model
+        # re-evaluate on the readjusted geometry with a fresh quadrature
+        sig1 = _sector_sigma(new_patches, freqs, az, el, pols, **sig_kw)
+        out = args.output
+        shape = res.export_step(out)
+        if not is_watertight(read_shape(out)):
+            raise RuntimeError(f"exported {out} is not a closed solid")
+        log(f"wrote {out} (closed solid: {is_watertight(shape)})")
+
+    bands = [
+        BandSummary(freq_ghz=float(f / 1e9),
+                    mean_before=_db(sig0[i].mean()), mean_after=_db(sig1[i].mean()),
+                    peak_before=_db(sig0[i].max()), peak_after=_db(sig1[i].max()))
+        for i, f in enumerate(freqs)
+    ]
+    summary = RunSummary(
+        input=str(model.source), output=out, bands=bands,
+        broadband_before=_db(sig0.mean()), broadband_after=_db(sig1.mean()),
+        min_clearance_before=float(res.min_clearance_before) if res else float("nan"),
+        min_clearance_after=float(res.min_clearance_after) if res else float("nan"),
+        clearance=float(clearance), keep_ins=keep_desc,
+        feasibility_scale=float(res.feasibility_scale) if res else 1.0,
+        iterations=len(res.history) if res else 0,
+        seconds=time.time() - t0,
+        max_displacement=float(np.abs(res.x - res.x0).max()) if res else 0.0,
+    )
+    if res is not None:
+        summary.extra = dict(fairness=res.fairness, g1=res.g1, g2=res.g2)
+    return summary
+
+
+def format_table(s: RunSummary) -> str:
+    hdr = (f"{'Freq (GHz)':>10} | {'Mean before':>11} {'Mean after':>10} {'Delta':>7} | "
+           f"{'Peak before':>11} {'Peak after':>10} {'Delta':>7}")
+    sep = "-" * len(hdr)
+    lines = ["Broadband monostatic PO scattering summary (dBsm)", sep, hdr, sep]
+    for b in s.bands:
+        lines.append(f"{b.freq_ghz:>10.3f} | {b.mean_before:>11.2f} {b.mean_after:>10.2f} {b.mean_delta:>+7.2f} | "
+                     f"{b.peak_before:>11.2f} {b.peak_after:>10.2f} {b.peak_delta:>+7.2f}")
+    lines.append(sep)
+    lines.append(f"{'Broadband':>10} | {s.broadband_before:>11.2f} {s.broadband_after:>10.2f} "
+                 f"{s.broadband_after - s.broadband_before:>+7.2f} |")
+    lines.append(sep)
+    if s.output:
+        lines.append(f"Keep-ins: {'; '.join(s.keep_ins) or 'none'}")
+        lines.append(f"Clearance (model units): required {s.clearance:.4g}, before {s.min_clearance_before:.4g}, "
+                     f"after {s.min_clearance_after:.4g}")
+        lines.append(f"Max control-point move: {s.max_displacement:.4g} model units; "
+                     f"iterations {s.iterations}; feasibility scale {s.feasibility_scale:.3f}")
+        lines.append(f"Broadband reduction: {s.broadband_reduction_db:.2f} dB -> {s.output}")
+    lines.append(f"Run time: {s.seconds:.1f} s")
+    return "\n".join(lines)
+
+
+def _quiet_occ():
+    """Silence OpenCascade's STEP transfer banners (errors still shown)."""
+    try:
+        from OCP.Message import Message, Message_Gravity
+
+        printers = Message.DefaultMessenger_s().Printers()
+        for i in range(1, printers.Size() + 1):
+            (printers.First() if i == 1 else printers.Value(i)).SetTraceLevel(Message_Gravity.Message_Fail)
+    except Exception:  # pragma: no cover - cosmetic only
+        pass
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    _quiet_occ()
+    log = (lambda *a, **k: None) if args.quiet else print
+    s = run(args, log=log)
+    print(format_table(s))
+    if args.json:
+        with open(args.json, "w") as fh:
+            json.dump(s.to_dict(), fh, indent=2)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
