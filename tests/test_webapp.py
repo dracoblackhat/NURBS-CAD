@@ -180,3 +180,25 @@ def test_token_auth(tmp_path):
     assert c.get("/api/models", headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert c.get("/api/models", headers={"Authorization": "Bearer s3cret"}).status_code == 200
     assert c.get("/").status_code == 200  # page itself loads, then asks for the token
+
+
+def test_convert_glb_to_nurbs_model(client):
+    from tests.test_mesh_import import ellipsoid, glb_bytes
+
+    V, F = ellipsoid(n=32, m=16)
+    r = client.post("/api/models/convert?tol_pct=0.2", files={"file": ("pod.glb", glb_bytes(V, F))})
+    assert r.status_code == 200, r.text
+    m = r.json()
+    assert m["kind"] == "converted" and m["n_patches"] == 1 and m["name"] == "pod_nurbs.step"
+    fit = m["summary"]["fit"]
+    assert fit["watertight"] and fit["converged"] and fit["surface_rms_rel"] < 1e-3 and fit["coverage"] > 0.99
+    assert np.allclose(m["bbox"][3], 1000, atol=40)  # metres -> mm
+    f = client.get(f"/api/models/{m['id']}/file")
+    assert f.status_code == 200 and b"ISO-10303-21" in f.content[:200]
+    assert client.get(f"/api/models/{m['id']}/mesh").status_code == 200
+    # plain upload still refuses meshes; convert refuses junk and CAD files
+    assert client.post("/api/models", files={"file": ("pod.glb", glb_bytes(V, F))}).status_code == 400
+    assert client.post("/api/models/convert", files={"file": ("bad.glb", b"junk")}).status_code == 400
+    assert client.post("/api/models/convert", files={"file": ("a.step", b"x")}).status_code == 400
+    assert client.post("/api/models/convert?mode=nope", files={"file": ("pod.glb", b"x")}).status_code == 422
+    assert client.delete(f"/api/models/{m['id']}").status_code == 200

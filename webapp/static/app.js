@@ -76,13 +76,47 @@ async function selectModel(id) {
   if (!state.shown.has(id)) await toggleModel(id, true);
   for (const sel of document.querySelectorAll('.model-select')) if ([...sel.options].some((o) => o.value === id)) sel.value = id;
   if ($('v-net').checked) viewer.showControlNet(await api(`/api/models/${id}/control_net`));
+  showFitReport(state.models.find((m) => m.id === id));
   refreshModels(); updateKeep3d();
+}
+
+function fitReportText(m) {
+  const f = m.summary && m.summary.fit; if (!f) return '';
+  const pct = (x) => (100 * x / (f.diagonal || 1)).toFixed(3) + '%';
+  const mm = (x) => Number(x).toPrecision(3) + ' mm';
+  return [
+    `${m.name}  (from ${m.summary.source})`,
+    `Mesh: ${f.n_triangles.toLocaleString()} triangles, ${f.n_components} body(ies), size ${mm(f.diagonal)}`,
+    `NURBS: ${f.n_fitted} patch(es), control net ${f.patches.map((p) => `${p.n_around}x${p.n_along}`).join(', ')}`,
+    `Surface deviation: rms ${mm(f.surface_rms)} (${pct(f.surface_rms)}), 95% ${mm(f.surface_p95)}, max ${mm(f.surface_max)}`,
+    `Mesh not followed: rms ${mm(f.mesh_rms)} (${pct(f.mesh_rms)}), max ${mm(f.mesh_max)}`,
+    `Coverage: ${(100 * f.coverage).toFixed(1)}% of mesh area within ${mm(f.coverage_tol)} of the skin`,
+    `Target ${pct(f.tol)}: ${f.converged ? 'met' : 'NOT met'}; watertight: ${f.watertight ? 'yes' : 'no'}`,
+    ...f.warnings.map((w) => `Warning: ${w}`),
+  ].join('\n');
+}
+
+function showFitReport(m) {
+  const el = $('fit-report'); const t = m ? fitReportText(m) : '';
+  el.textContent = t; el.hidden = !t;
 }
 
 $('cad-file').addEventListener('change', async (e) => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
-  status(`Importing ${f.name}…`);
-  try { const m = await upload('/api/models', f); await refreshModels(); await selectModel(m.id); toast(`Imported ${m.name}: ${m.n_patches} NURBS patch(es)`); } catch (err) { toast(err.message, true); }
+  const isMesh = /\.(glb|gltf)$/i.test(f.name);
+  status(isMesh ? `Fitting NURBS to ${f.name}…` : `Importing ${f.name}…`);
+  try {
+    let url = '/api/models';
+    if (isMesh) {
+      const q = new URLSearchParams({ mode: $('mi-mode').value, axis: $('mi-axis').value, tol_pct: $('mi-tol').value, scale: $('mi-scale').value, up: $('mi-up').value });
+      url = `/api/models/convert?${q}`;
+    }
+    const m = await upload(url, f); await refreshModels(); await selectModel(m.id);
+    if (isMesh) {
+      const fit = m.summary.fit;
+      toast(`Converted ${f.name}: ${m.n_patches} NURBS patch(es), rms deviation ${(100 * fit.surface_rms_rel).toFixed(3)}%${fit.warnings.length ? ' (see fit report)' : ''}`, fit.warnings.length > 0);
+    } else toast(`Imported ${m.name}: ${m.n_patches} NURBS patch(es)`);
+  } catch (err) { toast(err.message, true); }
   status('');
 });
 $('ds-make').addEventListener('click', async () => {

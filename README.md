@@ -120,9 +120,32 @@ c.curve().to_3d(depth=0.0)      # planar 3D B-spline for the hull / OCC pipeline
 * `mode="control"` (points are control points) or `"interpolate"` (curve passes through them).
 * Auto-trace: Otsu threshold + `skimage.measure.find_contours` (or OpenCV `findContours`), then a least-squares symmetric B-spline fit with parameter correction.
 
+# cem_shape_opt.mesh_import (GLB / glTF to STEP)
+
+A GLB is a triangle mesh with no surface definition, so it is re-surfaced: each body is wrapped by one smooth bicubic NURBS patch (periodic around the body, clamped nose to tail, tangent-continuous poles; the same topology as the default shell) and written as a watertight STEP solid that the PO solver and the optimiser accept.
+
+```bash
+python -m cem_shape_opt.mesh_import part.glb part.step            # one skin around everything
+python -m cem_shape_opt.mesh_import part.glb --mode components    # one skin per mesh body
+python main.py --input part.glb ...                               # fitted on load with the defaults
+```
+
+```python
+from cem_shape_opt.mesh_import import glb_to_step
+patches, report = glb_to_step("part.glb", "part.step", mode="envelope", tol_rel=1e-3)
+print(report.format())
+```
+
+* **Method**: body axis from the surface's principal moments (or `--axis x|y|z`); the mesh is sliced by planes along that axis and rays from each section centroid keep the outermost crossing; a least-squares B-spline surface is fitted to that grid and the control net is refined (12x10 up to 64x48) until the RMS deviation meets `--tol` (% of the bounding-box diagonal, default 0.1).
+* **Fit report**: surface-to-mesh deviation (rms / 95% / max, exact point-to-triangle distance measured on the OpenCascade surface that is written), mesh-to-surface deviation, coverage (share of mesh area lying on the skin), watertightness and warnings.
+* **Limits**: the skin is the outer envelope. Sharp edges are rounded, and interior parts, pockets and anything hidden from the body axis are not reproduced; the report says how much. Several bodies in `components` mode become separate, possibly overlapping solids (the PO solver has no inter-part occlusion). If the model came from CAD, a STEP export from the source is always better.
+* **Units / axes**: glTF is metres and Y-up; output is mm and Z-up (`--scale`, `--up` to change).
+* **Reader**: built in, no mesh library and no network: GLB and .gltf (embedded or sidecar buffers), node transforms, triangle lists / strips / fans, quantised attributes. Draco and meshopt compressed files are rejected with a clear message (re-export without compression).
+* Tests: `pytest -q tests/test_mesh_import.py`.
+
 # Browser app (`webapp/`)
 
-Self-hosted web UI over the modules above: STEP/IGES import, three.js 3D viewer (models, control nets, keep-in volumes), monostatic PO sweeps with Cartesian/polar plots and CSV export, optimiser runs with live progress and before/after comparison, and the 3-view blueprint tracer (calibrate, auto-trace, drag/insert/delete control points, G2 centreline check, extent mismatch, save/load project).
+Self-hosted web UI over the modules above: STEP/IGES import, GLB/glTF mesh conversion to NURBS with a fit report, three.js 3D viewer (models, control nets, keep-in volumes), monostatic PO sweeps with Cartesian/polar plots and CSV export, optimiser runs with live progress and before/after comparison, and the 3-view blueprint tracer (calibrate, auto-trace, drag/insert/delete control points, G2 centreline check, extent mismatch, save/load project).
 
 ```bash
 pip install -r requirements.txt
@@ -133,5 +156,5 @@ python -m webapp --host 0.0.0.0 --token <secret>   # serve the LAN; token requir
 * **Offline by design**: every asset (including a bundled three.js + OrbitControls, MIT, `webapp/static/vendor/`) is served by the same process; the page sends a `Content-Security-Policy` of `default-src 'self'`, so it cannot reach any third-party origin. No telemetry.
 * **Workspace**: models, optimised results and blueprint rasters live in `NURBS_CAD_DATA` (default `./workspace`) and survive restarts.
 * **Jobs**: RCS sweeps and optimisations run one at a time on a worker thread (`GET /api/jobs/{id}` to poll, `POST .../cancel` to stop after the current iteration). Run the server on the GPU box; browsers only draw.
-* **API**: `/api/docs` (OpenAPI). Main endpoints: `POST /api/models` (upload), `POST /api/models/default`, `GET /api/models/{id}/mesh|control_net|file`, `POST /api/rcs`, `POST /api/optimize`, `POST /api/images`, `POST /api/blueprint/calibration|auto_trace|curve|extents`.
+* **API**: `/api/docs` (OpenAPI). Main endpoints: `POST /api/models` (upload), `POST /api/models/convert` (GLB/glTF to NURBS STEP), `POST /api/models/default`, `GET /api/models/{id}/mesh|control_net|file`, `POST /api/rcs`, `POST /api/optimize`, `POST /api/images`, `POST /api/blueprint/calibration|auto_trace|curve|extents`.
 * Tests: `pytest -q tests/test_webapp.py`.

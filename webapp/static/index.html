@@ -26,8 +26,20 @@
     <aside>
       <h3>Models</h3>
       <div class="row">
-        <label class="btn">Import STEP / IGES<input type="file" id="cad-file" accept=".step,.stp,.iges,.igs" hidden></label>
+        <label class="btn">Import STEP / IGES / GLB<input type="file" id="cad-file" accept=".step,.stp,.iges,.igs,.glb,.gltf" hidden></label>
       </div>
+      <details id="mesh-opts">
+        <summary>Mesh import (GLB / glTF to NURBS)</summary>
+        <p class="hint">A mesh is re-surfaced with smooth NURBS and stored as STEP. Sharp edges and inner parts are smoothed away; the fit report shows by how much.</p>
+        <label>Fit<select id="mi-mode"><option value="envelope">One skin around everything</option><option value="components">One skin per mesh body</option></select></label>
+        <div class="grid3">
+          <label>Body axis<select id="mi-axis"><option value="auto">auto</option><option>x</option><option>y</option><option>z</option></select></label>
+          <label>Tolerance %<input id="mi-tol" type="number" value="0.1" min="0.01" max="20" step="0.05"></label>
+          <label>Unit to mm<input id="mi-scale" type="number" value="1000" step="any"></label>
+        </div>
+        <label>File up axis<select id="mi-up"><option value="y">Y (glTF standard)</option><option value="z">Z</option></select></label>
+      </details>
+      <div id="fit-report" class="out small" hidden></div>
       <details>
         <summary>Default smooth shell</summary>
         <div class="grid3">
