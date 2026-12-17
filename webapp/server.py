@@ -16,6 +16,8 @@ Configuration (environment variables):
 * ``NURBS_CAD_TOKEN``       if set, every ``/api`` call needs
                             ``Authorization: Bearer <token>``
 * ``NURBS_CAD_MAX_UPLOAD_MB`` upload size cap (default 200)
+* ``NURBS_CAD_MAX_NODES``    refuse sweeps/optimisations whose quadrature would
+                            exceed this many nodes (default 2e7, roughly 4 GB RAM)
 """
 
 from __future__ import annotations
@@ -365,6 +367,39 @@ class ExtentsReq(BaseModel):
     contours: List[dict]
 
 
+class EstimateReq(BaseModel):
+    model_id: str
+    freq_ghz: List[float] = Field(min_length=1)
+    quad_order: int = Field(6, ge=2, le=12)
+    cell_size: float = Field(0.5, gt=0.05, le=2.0)
+    length_scale: float = 1e-3
+
+
+BYTES_PER_NODE = 200  # measured order of magnitude for surface_geometry + PO batches (x64)
+
+
+def estimate_run(model, freq_ghz, quad_order, cell_size, length_scale, max_nodes) -> dict:
+    from cem_shape_opt import curved_cem as cc
+
+    f_max = float(max(freq_ghz)) * 1e9
+    n = cc.estimate_quadrature_points(model.patches, f_max, order=quad_order, cell_size=cell_size,
+                                      length_scale=length_scale)
+    # nodes ~ f^2: largest top frequency that fits the budget
+    f_ok = f_max * math.sqrt(max_nodes / n) if n > 0 else f_max
+    return dict(n_nodes=n, max_nodes=max_nodes, ok=n <= max_nodes, est_gb=n * BYTES_PER_NODE / 2**30,
+                f_max_ghz=f_max / 1e9, f_max_ok_ghz=math.floor(f_ok / 1e9 * 100) / 100)
+
+
+def check_budget(est: dict):
+    if not est["ok"]:
+        raise HTTPException(
+            400,
+            f"run refused: {est['n_nodes']:,} quadrature nodes at {est['f_max_ghz']:g} GHz "
+            f"(~{est['est_gb']:.1f} GB) exceeds the server limit of {est['max_nodes']:,}. "
+            f"Lower the top frequency to <= {est['f_max_ok_ghz']:g} GHz, raise cell size, "
+            f"or raise NURBS_CAD_MAX_NODES on a bigger machine.")
+
+
 # --------------------------------------------------------------------------
 # app
 # --------------------------------------------------------------------------
@@ -393,11 +428,12 @@ def curve_payload(contour, n_samples=400, depth=0.0) -> dict:
 
 
 def create_app(data_dir: Optional[str] = None, token: Optional[str] = None,
-               max_upload_mb: Optional[float] = None) -> FastAPI:
+               max_upload_mb: Optional[float] = None, max_nodes: Optional[int] = None) -> FastAPI:
     _quiet_occ()
     root = Path(data_dir or os.environ.get("NURBS_CAD_DATA", "workspace")).resolve()
     token = token if token is not None else os.environ.get("NURBS_CAD_TOKEN") or None
     max_bytes = int(float(max_upload_mb or os.environ.get("NURBS_CAD_MAX_UPLOAD_MB", 200)) * 2**20)
+    max_nodes = int(float(max_nodes if max_nodes is not None else os.environ.get("NURBS_CAD_MAX_NODES", 2e7)))
 
     reg = Registry(root)
     jobs = JobManager()
@@ -440,7 +476,7 @@ def create_app(data_dir: Optional[str] = None, token: Optional[str] = None,
         import jax
 
         return dict(ok=True, auth=bool(token), jax_backend=jax.default_backend(),
-                    devices=[str(d) for d in jax.devices()], workspace=str(root))
+                    devices=[str(d) for d in jax.devices()], workspace=str(root), max_nodes=max_nodes)
 
     # -- models -------------------------------------------------------------
     @app.get("/api/models")
@@ -514,10 +550,18 @@ def create_app(data_dir: Optional[str] = None, token: Optional[str] = None,
             raise HTTPException(404, "unknown job")
         return dict(id=j.id, status=j.status, cancel_requested=j.cancel_requested)
 
+    # -- cost estimate ------------------------------------------------------
+    @app.post("/api/estimate")
+    def estimate(req: EstimateReq):
+        model = reg.cad(req.model_id)
+        return estimate_run(model, req.freq_ghz, req.quad_order, req.cell_size, req.length_scale, max_nodes)
+
     # -- RCS ----------------------------------------------------------------
     @app.post("/api/rcs")
     def rcs(req: RCSReq):
         e = reg.get(req.model_id)
+        check_budget(estimate_run(reg.cad(e.id), req.freq_ghz, req.quad_order, req.cell_size,
+                                  req.length_scale, max_nodes))
 
         def work(job: Job):
             from cem_shape_opt import curved_cem as cc
@@ -545,6 +589,8 @@ def create_app(data_dir: Optional[str] = None, token: Optional[str] = None,
     @app.post("/api/optimize")
     def optimize(req: OptimizeReq):
         e = reg.get(req.model_id)
+        check_budget(estimate_run(reg.cad(e.id), req.freq_ghz, req.quad_order, req.cell_size,
+                                  req.length_scale, max_nodes))
         argv = ["--input", e.path, "--freq-ghz", *map(str, req.freq_ghz),
                 "--az-range", str(req.az_min), str(req.az_max), "--az-step", str(req.az_step),
                 "--el", *map(str, req.el), "--pols", *req.pols, "--aggregate", req.aggregate,
@@ -677,12 +723,14 @@ def main(argv=None):
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--data", default=None, help="workspace folder (env NURBS_CAD_DATA, default ./workspace)")
     p.add_argument("--token", default=None, help="require this bearer token on /api (env NURBS_CAD_TOKEN)")
+    p.add_argument("--max-nodes", type=float, default=None,
+                   help="refuse runs above this many quadrature nodes (env NURBS_CAD_MAX_NODES, default 2e7 ~ 4 GB)")
     a = p.parse_args(argv)
     if a.host not in ("127.0.0.1", "localhost", "::1") and not (a.token or os.environ.get("NURBS_CAD_TOKEN")):
         print("WARNING: serving beyond localhost without --token; anyone on the network can use the server.")
     import uvicorn
 
-    uvicorn.run(create_app(a.data, a.token), host=a.host, port=a.port, log_level="info")
+    uvicorn.run(create_app(a.data, a.token, max_nodes=a.max_nodes), host=a.host, port=a.port, log_level="info")
 
 
 if __name__ == "__main__":

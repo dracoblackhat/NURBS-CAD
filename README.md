@@ -132,6 +132,7 @@ python -m webapp --host 0.0.0.0 --token <secret>   # serve the LAN; token requir
 
 * **Offline by design**: every asset (including a bundled three.js + OrbitControls, MIT, `webapp/static/vendor/`) is served by the same process; the page sends a `Content-Security-Policy` of `default-src 'self'`, so it cannot reach any third-party origin. No telemetry.
 * **Workspace**: models, optimised results and blueprint rasters live in `NURBS_CAD_DATA` (default `./workspace`) and survive restarts.
+* **Memory guard**: before a sweep or optimisation the server estimates the quadrature node count (`POST /api/estimate`, shown live in the UI) and refuses runs above `NURBS_CAD_MAX_NODES` (default 2e7, about 4 GB) with the largest top frequency that fits. Nodes scale with surface area x f_max^2: a 17 m body at 10 GHz is ~10^9 nodes, so sweep large bodies at low GHz or on a big-memory GPU box.
 * **Jobs**: RCS sweeps and optimisations run one at a time on a worker thread (`GET /api/jobs/{id}` to poll, `POST .../cancel` to stop after the current iteration). Run the server on the GPU box; browsers only draw.
 * **API**: `/api/docs` (OpenAPI). Main endpoints: `POST /api/models` (upload), `POST /api/models/default`, `GET /api/models/{id}/mesh|control_net|file`, `POST /api/rcs`, `POST /api/optimize`, `POST /api/images`, `POST /api/blueprint/calibration|auto_trace|curve|extents`.
 * Tests: `pytest -q tests/test_webapp.py`.

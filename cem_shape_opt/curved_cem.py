@@ -306,6 +306,22 @@ def _trim_mask(patch, u, v, samples_per_edge=64):
     return inside.astype(float)
 
 
+def estimate_quadrature_points(model_or_patches, f_max: float, order: int = 6, cell_size: float = 0.5,
+                               length_scale: float = 1.0) -> int:
+    """Number of quadrature nodes :func:`build_quadrature` would create, without
+    allocating them (cheap: only samples span lengths). Use it to refuse runs
+    that will not fit in memory; memory scales linearly with this count."""
+    patches = getattr(model_or_patches, "patches", model_or_patches)
+    h = cell_size * C0 / float(f_max)
+    total = 0
+    for p in patches:
+        Lu, Lv = _span_lengths(p, length_scale)
+        nu = sum(max(1, int(np.ceil(L / h - 1e-9))) for L in Lu) * order
+        nv = sum(max(1, int(np.ceil(L / h - 1e-9))) for L in Lv) * order
+        total += nu * nv
+    return int(total)
+
+
 def build_quadrature(
     model_or_patches,
     f_max: float,

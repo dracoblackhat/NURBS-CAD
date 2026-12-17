@@ -180,3 +180,22 @@ def test_token_auth(tmp_path):
     assert c.get("/api/models", headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert c.get("/api/models", headers={"Authorization": "Bearer s3cret"}).status_code == 200
     assert c.get("/").status_code == 200  # page itself loads, then asks for the token
+
+
+def test_node_budget_guard(tmp_path):
+    app2 = create_app(str(tmp_path), max_nodes=6000)
+    c = TestClient(app2)
+    m = c.post("/api/models/default", json=dict(length=300, width=150, height=80)).json()
+    from cem_shape_opt import curved_cem as cc
+
+    patches = app2.state.registry.cad(m["id"]).patches
+    e = c.post("/api/estimate", json=dict(model_id=m["id"], freq_ghz=[2.0])).json()
+    assert e["ok"] and e["n_nodes"] == cc.build_quadrature(patches, 2e9, length_scale=1e-3).n_points
+    e = c.post("/api/estimate", json=dict(model_id=m["id"], freq_ghz=[6.0])).json()
+    assert not e["ok"] and e["n_nodes"] == cc.build_quadrature(patches, 6e9, length_scale=1e-3).n_points
+    assert e["f_max_ok_ghz"] < 6.0
+    r = c.post("/api/rcs", json=dict(model_id=m["id"], freq_ghz=[6.0]))
+    assert r.status_code == 400 and "Lower the top frequency" in r.json()["detail"]
+    r = c.post("/api/optimize", json=dict(model_id=m["id"], freq_ghz=[6.0]))
+    assert r.status_code == 400
+    assert c.post("/api/rcs", json=dict(model_id=m["id"], freq_ghz=[2.0], az_min=0, az_max=10, az_step=10)).status_code == 200

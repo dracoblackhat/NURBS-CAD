@@ -54,6 +54,7 @@ async function refreshModels() {
     sel.value = state.models.some((m) => m.id === v) ? v : (state.sel || (state.models.at(-1) || {}).id || '');
   }
   renderKeepIns();
+  estimateFor('rcs', 'rcs-est'); estimateFor('opt', 'opt-est');
 }
 
 async function toggleModel(id, on) {
@@ -97,6 +98,24 @@ $('v-keep').onchange = (e) => { viewer.keepGroup.visible = e.target.checked; };
 $('v-bp').onchange = (e) => { viewer.bpGroup.visible = e.target.checked; };
 $('v-fit').onclick = () => viewer.fit();
 document.querySelectorAll('[data-view]').forEach((b) => { if (b.closest('#tab-model')) b.onclick = () => viewer.view(b.dataset.view); });
+
+// ---------------- cost estimate ----------------
+let estTimer;
+function estimateFor(prefix, outId) {
+  clearTimeout(estTimer);
+  estTimer = setTimeout(async () => {
+    const out = $(outId); const mid = $(`${prefix}-model`).value; const f = nums($(`${prefix}-f`).value);
+    if (!mid || !f.length) { out.textContent = ''; return; }
+    try {
+      const e = await api('/api/estimate', { method: 'POST', json: { model_id: mid, freq_ghz: f, quad_order: +$(`${prefix}-q`).value, cell_size: prefix === 'rcs' ? +$('rcs-cell').value : 0.5 } });
+      out.style.color = e.ok ? '' : 'var(--bad)';
+      out.textContent = `${e.n_nodes.toLocaleString()} quadrature nodes at ${e.f_max_ghz} GHz (~${e.est_gb.toFixed(2)} GB)` + (e.ok ? '' : ` — over the server limit of ${e.max_nodes.toLocaleString()}; top frequency must be ≤ ${e.f_max_ok_ghz} GHz`);
+    } catch (err) { out.textContent = ''; }
+  }, 300);
+}
+for (const [prefix, out] of [['rcs', 'rcs-est'], ['opt', 'opt-est']]) {
+  for (const id of [`${prefix}-model`, `${prefix}-f`, `${prefix}-q`, 'rcs-cell']) { const el = $(id); if (el) el.addEventListener('input', () => estimateFor(prefix, out)); if (el && el.tagName === 'SELECT') el.addEventListener('change', () => estimateFor(prefix, out)); }
+}
 
 // ---------------- RCS ----------------
 $('rcs-run').addEventListener('click', async () => {
