@@ -4,3 +4,10 @@ jax>=0.4.30           # curved_cem (PO solver)
 scipy>=1.10           # shape_optimizer (L-BFGS-B, B-spline bases)
 geomdl               # optional: NurbsPatch.to_geomdl()
 pytest
+# blueprint_3d (3-view tracer)
+pydantic>=2
+scipy
+scikit-image
+pillow
+cairosvg                 # SVG blueprints
+opencv-python-headless   # optional: OpenCV silhouette / edge detection

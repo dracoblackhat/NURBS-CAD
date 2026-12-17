@@ -96,3 +96,26 @@ Loads the STEP/IGES (mm), computes hard-shadow PO backscatter over the azimuth s
 * Note: `default_shell.step` in the repo is the default shell written in metres-as-mm (2 mm long); use a real-scale model for meaningful numbers.
 
 Verification: `tests/test_cem_optimizer.py` checks exact normals/tangents and PO RCS against closed-form theory on an independent rational NURBS sphere (broadband, 0.05 dB) and a cylinder (exact PO 0.05 dB, textbook asymptotic 0.3 dB), then runs the full CLI loop on a 600 mm STEP shell: valid closed STEP export, >3 dB broadband reduction with every band improved, and keep-in clearance verified independently on the exported B-Rep.
+
+# blueprint_3d.orthographic_tracer
+
+3-view blueprint calibration and smooth 2D spline tracing (first stage of visual-hull reconstruction).
+
+```python
+from blueprint_3d import BlueprintSet, Calibration, mirror_continuity
+bp = BlueprintSet(unit="mm")
+cal = Calibration.from_scale((102, 880), (1702, 880), 6000.0, origin_px=(960, 540))  # scale bar + origin pixel
+bp.load_image("top", "top.png", calibration=cal)                  # PNG / JPG / SVG
+c = bp.auto_trace("top", n_ctrl=12, mirror_axis="y")             # one-click silhouette -> symmetric spline
+c = c.with_control_point(4, (1200.0, 350.0))                      # manual refinement
+bp.trace("side", [(-3000, 0), (0, 600), (3000, 0), (0, -300)], mode="interpolate")
+mirror_continuity(c)            # tangent / curvature error at the centreline (G2 check)
+bp.extent_mismatch()            # x/y/z extent disagreement between views
+c.curve().to_3d(depth=0.0)      # planar 3D B-spline for the hull / OCC pipeline
+```
+
+* Views: TOP = XY, SIDE = XZ, FRONT = YZ; view coords are (first axis, second axis), image-up = +second axis.
+* Calibration: two pixel/world point pairs (scale, rotation, origin) or `from_scale` (known length + origin pixel); `with_origin` re-aligns.
+* `mirror_axis` is the coordinate negated by the symmetry (`"y"` = symmetric about y = `mirror_offset`). Only positive-half points are given; the full curve is one uniform B-spline over a symmetric polygon, so it is C2 (G2) and perpendicular at the centreline.
+* `mode="control"` (points are control points) or `"interpolate"` (curve passes through them).
+* Auto-trace: Otsu threshold + `skimage.measure.find_contours` (or OpenCV `findContours`), then a least-squares symmetric B-spline fit with parameter correction.
