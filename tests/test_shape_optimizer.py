@@ -477,3 +477,63 @@ def test_optimize_against_cad_cloud_keep_in(method, tmp_path):
     exact = so.ShapeObjective(patches, SECTOR, so.FFDParam(patches), keep_ins=KEEP, clearance=CLEAR)
     assert exact.min_clearance(r.x) >= CLEAR - 1e-4
     assert max(it["constraint_violation"] for it in r.iterations[-3:]) < 1e-3
+
+
+# -- augmented-Lagrangian outer loop ------------------------------------------
+
+
+@pytest.mark.parametrize("growth", [10.0, 3.0])
+def test_augmented_lagrangian_outer_loop_rules(growth):
+    patches = small_shell()
+    tol = 1e-4
+    r = so.optimize_shape(patches, SECTOR, param="ffd", keep_ins=KEEP, clearance=CLEAR, max_iter=48, al_iters=8,
+                          violation_tol=tol, mu_growth=growth, mu0=10.0)
+    log = r.al_log
+    assert 1 <= len(log) <= 8 and [a["stage"] for a in log] == list(range(len(log)))
+    assert log[0]["mu"] == 10.0 and log[0]["lam_max"] == 0.0
+    prev = np.inf
+    for i, a in enumerate(log):
+        assert a["v_max"] >= 0 and a["inner_iters"] <= 6
+        if a["v_max"] <= tol and a["inner_converged"]:
+            expect = "converged"
+        elif a["v_max"] <= 0.25 * prev or a["v_max"] <= tol:
+            expect = "update_multipliers"
+        else:
+            expect = "increase_mu"
+        assert a["action"] == expect
+        if i + 1 < len(log):
+            nxt = log[i + 1]
+            if expect == "increase_mu":  # stiffen only: mu grows by gamma, multipliers untouched
+                assert nxt["mu"] == pytest.approx(a["mu"] * growth) and nxt["lam_max"] == a["lam_max"]
+            else:  # multipliers shift, stiffness unchanged
+                assert nxt["mu"] == a["mu"]
+        prev = a["v_max"]
+    assert log[-1]["action"] == "converged" or len(log) == 8
+    assert {a["action"] for a in log} >= {"update_multipliers", "increase_mu"}  # both branches exercised
+    assert any(a["lam_max"] > 0 for a in log)
+    assert max(a["v_max"] for a in log[-2:]) < 5 * tol  # violations driven to the tolerance scale
+    assert r.reduction_db[0] > 3.0 and r.min_clearance_after >= CLEAR - 1e-9
+    assert {it["stage"] for it in r.iterations} <= set(range(len(log)))
+
+
+def test_augmented_lagrangian_stops_when_feasible_and_converged():
+    """A converged inner solve with v_max below tolerance ends the outer loop."""
+    patches = small_shell()
+    r = so.optimize_shape(patches, SECTOR, param="direct", keep_ins=KEEP, clearance=CLEAR, max_iter=60,
+                          al_iters=6, inner_gtol=1e6)  # any gradient counts as converged
+    assert len(r.al_log) == 1 and r.al_log[0]["action"] == "converged"
+    assert r.al_log[0]["v_max"] <= 1e-3 * CLEAR and r.al_log[0]["inner_converged"]
+
+
+def test_al_loss_matches_formula():
+    patches = small_shell()
+    par = so.FFDParam(patches, lattice=(4, 3, 3))
+    obj = so.ShapeObjective(patches, SECTOR, par, keep_ins=KEEP, clearance=CLEAR)
+    z = jnp.asarray(0.3 * np.random.default_rng(30).uniform(-1, 1, par.n))
+    g = np.asarray(obj.keep_in_h(par.x_of(z)))  # (c_min - d_i) / s
+    lam = np.random.default_rng(31).uniform(0, 0.2, g.shape)
+    mu = 7.0
+    J = float(obj.objective(z)[0])
+    expect = J + np.sum(np.maximum(0.0, lam + mu * g) ** 2 - lam**2) / (2 * mu)
+    assert (g > 0).any()
+    assert float(obj.loss(z, jnp.asarray(lam), mu)[0]) == pytest.approx(expect, rel=1e-12)

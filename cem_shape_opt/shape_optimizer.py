@@ -1250,6 +1250,7 @@ class ShapeOptResult:
     method: str = "L-BFGS-B"
     volume_change: float = 0.0  # V/V0 - 1
     iterations: List[dict] = field(default_factory=list)  # per quasi-Newton step
+    al_log: List[dict] = field(default_factory=list)  # augmented-Lagrangian outer stages
     step_path: Optional[str] = None
 
     @property
@@ -1371,6 +1372,10 @@ def optimize_shape(
     al_iters: int = 6,
     mu0: float = 10.0,
     feas_tol: float = 1e-3,
+    violation_tol: Optional[float] = None,
+    mu_growth: float = 10.0,
+    sufficient_decrease: float = 0.25,
+    inner_gtol: float = 1e-5,
     ensure_feasible: bool = True,
     w_fair: float = 1.0,
     w_g1: float = 1e4,
@@ -1414,6 +1419,22 @@ def optimize_shape(
       equalities for exact-C2 edges, and optionally ``fair_max`` (hard cap
       on the bending-energy ratio). Constraint Jacobians come from
       ``jax.jacrev``. Best below ~1000 design variables.
+
+    Augmented Lagrangian (L-BFGS-B with keep-ins). With
+    g_i = (c_min - d_i) / s at every surface sample (d_i signed distance to
+    the keep-ins, s = max(clearance, 1e-3 * model size) a fixed scale that
+    makes mu dimensionless), each outer stage minimises
+
+        L_A = J_rcs + J_smooth + 1/(2 mu) sum_i (max(0, lam_i + mu g_i)^2 - lam_i^2)
+
+    with lam, mu fixed (inner L-BFGS-B, at most max_iter / ``al_iters``
+    iterations, projected-gradient tolerance ``inner_gtol``). Then
+    v_max = max_i max(0, c_min - d_i) is measured in model units:
+    v_max <= ``violation_tol`` (default ``feas_tol`` * s) with a converged
+    inner solve stops; v_max <= ``sufficient_decrease`` * previous v_max
+    updates lam_i <- max(0, lam_i + mu g_i) and keeps mu; otherwise
+    mu <- ``mu_growth`` * mu and lam is kept. ``mu0`` starts mu, lam starts
+    at 0. The stages are in ``result.al_log``.
 
     ``fix_volume``: hold the enclosed volume. SLSQP: nonlinear equality
     V/V0 - 1 = 0. L-BFGS-B: penalty ``w_volume`` * (V/V0 - 1)^2 (default
@@ -1492,6 +1513,8 @@ def optimize_shape(
     n_h = int(obj.keep_in_h(x0j).shape[0]) if obj.keep_ins else 1
     lam = jnp.zeros(n_h)
     mu = float(mu0)
+    al_log: List[dict] = []
+    v_tol = float(violation_tol) if violation_tol is not None else feas_tol * obj.cscale
     log = _IterLog(t0, callback, verbose, log_path)
     history, results = log.history, []
     stages = al_iters if obj.keep_ins else 1
@@ -1510,23 +1533,39 @@ def optimize_shape(
             log.record(zz, stage, L, t, g)
             return float(L), g / k
 
+        # 1. inner solve: lambda, mu fixed; L-BFGS-B until the projected
+        #    gradient converges (or the stage's iteration budget runs out)
         res = scipy.optimize.minimize(fun, z, jac=True, method="L-BFGS-B", bounds=bounds, callback=log.step,
-                                      options=dict(maxiter=per_stage, maxcor=20))
+                                      options=dict(maxiter=per_stage, maxcor=20, gtol=inner_gtol))
         results.append(res)
         z = np.asarray(res.x)
         if not obj.keep_ins:
             z = z / k
             break
+        # 2. max violation v_max = max_i max(0, g_i), g = c_min - d (model units)
         h = h_fn(param.x_of(jnp.asarray(z) / k))
-        viol = float(jnp.max(jnp.maximum(h, 0.0)))
-        lam = jnp.maximum(lam + mu * h, 0.0)
+        v_max = float(jnp.max(jnp.maximum(h, 0.0))) * obj.cscale
+        rec = dict(stage=stage, v_max=v_max, mu=mu, lam_max=float(jnp.max(lam)), inner_iters=int(res.nit),
+                   inner_converged=bool(res.success), n_active=int(jnp.sum(lam + mu * h > 0)))
+        if v_max <= v_tol and res.success:
+            rec["action"] = "converged"
+        elif v_max <= sufficient_decrease * prev_viol or v_max <= v_tol:
+            # 3a. violation dropped well: shift the boundary, same stiffness
+            lam = jnp.maximum(lam + mu * h, 0.0)
+            rec["action"] = "update_multipliers"
+        else:
+            # 3b. stalled: stiffen the penalty, multipliers unchanged
+            mu *= mu_growth
+            rec["action"] = "increase_mu"
+        al_log.append(rec)
+        msg = (f"AL outer {stage}: v_max {v_max:.3e}  mu {rec['mu']:g}  max lambda {rec['lam_max']:.3e}  "
+               f"active {rec['n_active']}  inner its {rec['inner_iters']}  -> {rec['action']}")
+        logger.info(msg)
         if verbose:
-            print(f"  AL stage {stage}: max violation {viol * obj.cscale:.3g} (model units), mu {mu:g}")
-        if viol <= feas_tol and res.success:
+            print(msg)
+        if rec["action"] == "converged":
             break
-        if viol > 0.25 * prev_viol:
-            mu *= 10.0
-        prev_viol = viol
+        prev_viol = v_max
     if obj.keep_ins and method != "SLSQP":
         z = z / k
 
@@ -1562,7 +1601,7 @@ def optimize_shape(
         min_clearance_before=clear0, min_clearance_after=obj.min_clearance(jnp.asarray(x)),
         fairness=float(t["fair"]), g1=float(t["g1"]), g2=float(t["g2"]),
         feasibility_scale=scale, history=history, scipy_results=results, method=method,
-        volume_change=float(obj.volume_ratio(jnp.asarray(x))), iterations=log.iterations,
+        volume_change=float(obj.volume_ratio(jnp.asarray(x))), iterations=log.iterations, al_log=al_log,
     )
     if export_path:
         out.export_step(export_path)
