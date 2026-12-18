@@ -42,9 +42,13 @@ Regularisation
 
 Keep-in volumes
 ---------------
-:class:`KeepInSphere`, :class:`KeepInBox` (oriented), :class:`KeepInCylinder`
-and :class:`KeepInPoints` (union of spheres, e.g. sampled from a component
-STEP with :func:`keep_in_from_cad`). Every surface sample point must stay at
+Closed-form ``jax.numpy`` SDFs: :class:`KeepInSphere`, :class:`KeepInBox`
+(oriented), :class:`KeepInCylinder`, :class:`KeepInCapsule`, and
+:class:`KeepInUnion` (hard or smooth union of any of them). Arbitrary
+internal parts: :func:`keep_in_from_cad` samples the part's STEP once into
+an oriented point cloud (:class:`KeepInCloud`, signed plane distance to the
+k nearest points with smooth blending) or a union of spheres
+(:class:`KeepInPoints`); no CAD kernel call inside the loop. Every surface sample point must stay at
 signed distance >= ``clearance`` outside every keep-in. With
 ``ensure_feasible=True`` (default) the final design is pulled back along the
 straight path from the (feasible) start until a denser check grid is clear,
@@ -82,6 +86,10 @@ __all__ = [
     "KeepInBox",
     "KeepInCylinder",
     "KeepInPoints",
+    "KeepInCapsule",
+    "KeepInUnion",
+    "KeepInCloud",
+    "sample_cad_cloud",
     "keep_in_from_cad",
     "FFDParam",
     "DirectParam",
@@ -238,25 +246,189 @@ class KeepInPoints:
         return jnp.sqrt(jnp.maximum(best, 1e-300)) - self.radius
 
 
-def keep_in_from_cad(path_or_model, spacing: float, radius: Optional[float] = None) -> KeepInPoints:
-    """Sample a component's CAD surface (STEP/IGES path or CadModel) every
-    ~``spacing`` model units into a :class:`KeepInPoints` keep-in."""
+@dataclass
+class KeepInCapsule:
+    """Cylinder from ``p0`` to ``p1`` with hemispherical ends (exact SDF)."""
+
+    p0: Sequence[float]
+    p1: Sequence[float]
+    radius: float
+
+    def sdf(self, r):
+        a, b = jnp.asarray(self.p0, float), jnp.asarray(self.p1, float)
+        ab = b - a
+        t = jnp.clip(((r - a) @ ab) / jnp.sum(ab * ab), 0.0, 1.0)
+        d = r - a - t[..., None] * ab
+        return jnp.sqrt(jnp.sum(d * d, -1) + 1e-300) - self.radius
+
+
+@dataclass
+class KeepInUnion:
+    """Union of keep-ins as one volume. ``blend`` > 0 (model units) gives a
+    smooth union, -blend * logsumexp(-d_i / blend): fillets the creases
+    between members so the SDF gradient is continuous everywhere. It lies
+    at most blend * log(n_members) inside the exact union (conservative).
+    ``blend`` = 0 is the exact (hard min) union."""
+
+    members: Sequence
+    blend: float = 0.0
+
+    def sdf(self, r):
+        d = jnp.stack([m.sdf(r) for m in self.members])
+        if self.blend <= 0:
+            return jnp.min(d, axis=0)
+        return -self.blend * jax.scipy.special.logsumexp(-d / self.blend, axis=0)
+
+
+@dataclass
+class KeepInCloud:
+    """Keep-in from an oriented point cloud of an arbitrary internal part:
+    surface points ``points`` (N, 3) with outward unit ``normals`` (N, 3),
+    sampled once before optimisation (:func:`keep_in_from_cad`). No CAD
+    kernel call inside the loop.
+
+    d(r) = sum_j w_j (r - q_j) . n_j with
+    w = softmax(-|r - q_j|^2 / (2 tau^2)), tau = ``smooth`` * ``spacing``.
+    The soft weights (gradient of a logsumexp smooth minimum over the
+    point distances) remove the gradient jumps of a hard nearest-point
+    lookup when the nearest neighbour switches.
+
+    Neighbour search: the cloud is split once into kd-tree leaves of
+    ``leaf_size`` points; each query blends over the points of its
+    ``n_leaves`` nearest leaves (about 200 candidates instead of the whole
+    cloud). ``k`` optionally restricts the blend to the k nearest of those
+    (``k`` = 1 is the hard nearest-point plane distance).
+
+    Exact on flat faces, error O(spacing^2 * curvature) on curved ones. Off
+    sharp convex edges / corners it reads up to ~30 % / ~40 % closer than
+    the true distance (safe side). Meant for the clearance band near the part; far away only
+    the sign and rough size matter.
+    """
+
+    points: np.ndarray
+    normals: np.ndarray
+    spacing: float
+    k: Optional[int] = None
+    smooth: float = 0.7
+    leaf_size: int = 32
+    n_leaves: int = 6
+    chunk: int = 8192
+
+    def __post_init__(self):
+        # balanced kd-tree leaves (median splits), built once in NumPy
+        P = np.asarray(self.points, float)
+        leaves = [np.arange(len(P))]
+        while max(len(l) for l in leaves) > self.leaf_size:
+            nxt = []
+            for l in leaves:
+                if len(l) <= self.leaf_size:
+                    nxt.append(l)
+                    continue
+                ax = int(np.argmax(np.ptp(P[l], axis=0)))
+                o = l[np.argsort(P[l, ax], kind="stable")]
+                nxt += [o[: len(o) // 2], o[len(o) // 2 :]]
+            leaves = nxt
+        L = max(len(l) for l in leaves)
+        self._leaf_idx = np.stack([np.concatenate([l, np.full(L - len(l), l[0])]) for l in leaves])
+        self._leaf_pad = np.stack([np.arange(L) >= len(l) for l in leaves])
+        self._centres = np.stack([P[l].mean(0) for l in leaves])
+
+    def sdf(self, r):
+        Q = jnp.asarray(self.points, float)
+        Nrm = jnp.asarray(self.normals, float)
+        C = jnp.asarray(self._centres)
+        c2 = jnp.sum(C * C, -1)
+        leaf_idx, leaf_pad = jnp.asarray(self._leaf_idx), jnp.asarray(self._leaf_pad)
+        m = int(min(self.n_leaves, C.shape[0]))
+        tau2 = (self.smooth * self.spacing) ** 2
+        k = self.k
+
+        def one_chunk(rc):
+            # coarse: nearest leaves by centre (selection only, no gradient)
+            dc2 = jnp.sum(rc * rc, -1)[:, None] - 2.0 * rc @ C.T + c2[None, :]
+            _, li = jax.lax.top_k(-jax.lax.stop_gradient(dc2), m)
+            idx = leaf_idx[li].reshape(rc.shape[0], -1)  # (R, m * L) candidates
+            pad = leaf_pad[li].reshape(rc.shape[0], -1)
+            diff = rc[:, None, :] - Q[idx]
+            dist2 = jnp.where(pad, jnp.inf, jnp.sum(diff * diff, -1))
+            plane = jnp.sum(diff * Nrm[idx], -1)
+            if k is not None and k < dist2.shape[1]:
+                _, kk = jax.lax.top_k(-jax.lax.stop_gradient(dist2), k)
+                dist2 = jnp.take_along_axis(dist2, kk, axis=1)
+                plane = jnp.take_along_axis(plane, kk, axis=1)
+            dmin = jax.lax.stop_gradient(jnp.min(dist2, -1, keepdims=True))
+            w = jax.nn.softmax(-(dist2 - dmin) / (2.0 * tau2), axis=-1)
+            return jnp.sum(w * plane, -1)
+
+        r = jnp.asarray(r)
+        n = r.shape[0]
+        if n <= self.chunk:
+            return one_chunk(r)
+        pad = (-n) % self.chunk
+        rp = jnp.concatenate([r, jnp.zeros((pad, 3), r.dtype)]) if pad else r
+        return jax.lax.map(one_chunk, rp.reshape(-1, self.chunk, 3)).reshape(-1)[:n]
+
+
+def sample_cad_cloud(path_or_model, spacing: float):
+    """Sample the surface of a CAD part (STEP/IGES path or CadModel) about
+    every ``spacing`` model units. Returns (points (N, 3), outward unit
+    normals (N, 3)). Runs the CAD kernel once, outside any optimisation."""
     from .cad_io import load_cad
 
     model = load_cad(path_or_model) if isinstance(path_or_model, str) else path_or_model
-    pts = []
+    pts, nrm = [], []
     for p in model.patches:
-        u, v = _uniform_params(p, 16)
+        u, v = _uniform_params(p, 8)
         S = _eval_np_grid(p, u, v)
-        L = max(np.ptp(S.reshape(-1, 3), axis=0).max(), spacing)
-        n = int(np.clip(math.ceil(L / spacing) * 2, 4, 400))
-        u, v = _uniform_params(p, n)
-        S = _eval_np_grid(p, u, v)
+        Lu = np.linalg.norm(np.diff(S, axis=0), axis=-1).sum(0).max() if S.shape[0] > 1 else 0.0
+        Lv = np.linalg.norm(np.diff(S, axis=1), axis=-1).sum(1).max() if S.shape[1] > 1 else 0.0
+        ku, kv = np.asarray(p.knots_u, float), np.asarray(p.knots_v, float)
+        nu = int(np.clip(math.ceil(Lu / spacing), 2, 2000))
+        nv = int(np.clip(math.ceil(Lv / spacing), 2, 2000))
+        u = ku[0] + (np.arange(nu) + 0.5) * (ku[-1] - ku[0]) / nu
+        v = kv[0] + (np.arange(nv) + 0.5) * (kv[-1] - kv[0]) / nv
+        Bu = _basis_derivs(p.knots_u, p.mults_u, p.degree_u, p.periodic_u, u)
+        Bv = _basis_derivs(p.knots_v, p.mults_v, p.degree_v, p.periodic_v, v)
+        w = np.asarray(p.weights, float)[..., None]
+        e = lambda a, b, X: np.einsum("ai,bj,ijc->abc", a, b, X)
+        Pw = p.ctrlpts * w
+        W, Wu, Wv = e(Bu[0], Bv[0], w), e(Bu[1], Bv[0], w), e(Bu[0], Bv[1], w)
+        S = e(Bu[0], Bv[0], Pw) / W
+        Su = (e(Bu[1], Bv[0], Pw) - Wu * S) / W
+        Sv = (e(Bu[0], Bv[1], Pw) - Wv * S) / W
+        n = np.cross(Su, Sv)
+        ln = np.linalg.norm(n, axis=-1)
+        keep = ln > 1e-12 * max(ln.max(), 1e-300)
         if not getattr(p, "natural", True) and getattr(p, "wires", None):
-            S = S[cc._trim_mask(p, u, v) > 0.5]
-        pts.append(S.reshape(-1, 3))
-    pts = np.concatenate(pts)
-    return KeepInPoints(pts, spacing if radius is None else radius)
+            keep &= cc._trim_mask(p, u, v) > 0.5
+        n = n / np.maximum(ln, 1e-300)[..., None] * (-1.0 if p.reversed else 1.0)
+        pts.append(S[keep])
+        nrm.append(n[keep])
+    pts, nrm = np.concatenate(pts), np.concatenate(nrm)
+    # face orientation of a valid solid already points out; guard against
+    # shells written inside-out
+    if np.sum((pts - pts.mean(0)) * nrm) < 0:
+        nrm = -nrm
+    return pts, nrm
+
+
+def keep_in_from_cad(path_or_model, spacing: float, radius: Optional[float] = None, kind: str = "cloud",
+                     k: Optional[int] = None, smooth: float = 0.7):
+    """Keep-in for an arbitrary internal part (STEP/IGES path or CadModel),
+    sampled once every ~``spacing`` model units.
+
+    ``kind="cloud"`` (default): :class:`KeepInCloud`, signed plane distance
+    to the nearest oriented surface points with smooth blending (``k``).
+    ``kind="spheres"``: :class:`KeepInPoints`, union of spheres of
+    ``radius`` (default ``spacing``) around the samples; inflates the part
+    by about the radius.
+    """
+    pts, nrm = sample_cad_cloud(path_or_model, spacing)
+    if kind == "cloud":
+        return KeepInCloud(pts, nrm, float(spacing), k=k, smooth=smooth)
+    if kind == "spheres":
+        return KeepInPoints(pts, spacing if radius is None else radius)
+    raise ValueError("kind must be 'cloud' or 'spheres'")
 
 
 def _keep_in_sdf(keep_ins, r):
@@ -965,7 +1137,11 @@ class ShapeObjective:
         out = dict(rcs=jnp.sum(w * rcs) / jnp.sum(w), sector_db=rcs, fair=self.fairness(x))
         out["g1"], out["g2"] = self.continuity(x)
         # constraint monitors (model units / relative), logged every iteration
-        out["viol"] = (jnp.max(jnp.maximum(self.keep_in_h(x), 0.0)) * self.cscale) if self.keep_ins else 0.0
+        if self.keep_ins:
+            out["_h"] = self.keep_in_h(x)  # reused by the augmented-Lagrangian loss
+            out["viol"] = jnp.max(jnp.maximum(out["_h"], 0.0)) * self.cscale
+        else:
+            out["viol"] = 0.0
         out["dvol"] = self.volume_ratio(x)
         return x, out
 
@@ -986,7 +1162,7 @@ class ShapeObjective:
         """Augmented-Lagrangian loss used with L-BFGS-B."""
         L, (x, t) = self.objective(z)
         if self.keep_ins:
-            h = self.keep_in_h(x)
+            h = t.pop("_h")
             L = L + jnp.sum(jnp.maximum(lam + mu * h, 0.0) ** 2 - lam**2) / (2.0 * mu)
         return L, t
 
@@ -1017,6 +1193,7 @@ class ShapeObjective:
         """Jitted ``f(z) -> ((objective, terms), grad)`` (no keep-in terms)."""
         def f(z):
             L, (_, t) = self.objective(z)
+            t.pop("_h", None)
             return L, t
 
         return jax.jit(jax.value_and_grad(f, has_aux=True))

@@ -384,3 +384,96 @@ def test_convergence_log_and_step_writeback(method, tmp_path, caplog):
     d = np.linalg.norm(r.x[:, None, :] - cp[None, :, :], axis=-1).min(axis=1)
     assert d.max() < 1e-6
     assert np.abs(r.x - r.x0).max() > 1e-3
+
+
+# -- keep-in SDFs: capsule, smooth union, oriented point cloud ----------------
+
+
+def _box_step(tmp_path, size=(0.3, 0.16, 0.08), center=(0.3, 0.0, 0.0)):
+    path = tmp_path / "part.step"
+    cq.exporters.export(cq.Workplane().box(*size).translate(center), str(path))
+    return str(path)
+
+
+def test_capsule_and_smooth_union_sdf():
+    cap = so.KeepInCapsule([0, 0, -1], [0, 0, 1], 0.5)
+    r = jnp.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 0.0, 3.0], [1.0, 0.0, 2.0]])
+    assert np.allclose(cap.sdf(r), [-0.5, 1.5, 1.5, np.sqrt(2) - 0.5])
+    a, b = so.KeepInSphere([-0.4, 0, 0], 0.5), so.KeepInSphere([0.4, 0, 0], 0.5)
+    pts = jnp.asarray(np.random.default_rng(20).normal(size=(500, 3)))
+    hard = np.asarray(so.KeepInUnion([a, b]).sdf(pts))
+    assert np.allclose(hard, np.minimum(a.sdf(pts), b.sdf(pts)))
+    soft = np.asarray(so.KeepInUnion([a, b], blend=0.05).sdf(pts))
+    assert np.all(soft <= hard + 1e-12) and np.all(soft >= hard - 0.05 * np.log(2) - 1e-12)
+    # gradient is continuous across the crease x = 0 only for the smooth union
+    g = lambda k, x: np.asarray(jax.grad(lambda q: k.sdf(q[None])[0])(jnp.array([x, 0.0, 0.6])))
+    assert abs(g(so.KeepInUnion([a, b]), 1e-6)[0] - g(so.KeepInUnion([a, b]), -1e-6)[0]) > 0.5
+    su = so.KeepInUnion([a, b], blend=0.05)
+    assert abs(g(su, 1e-6)[0] - g(su, -1e-6)[0]) < 1e-3
+    for k in (cap, su):
+        check_grads(lambda q: k.sdf(q), (pts[:50] * 2.0,), order=1, modes=["rev"], rtol=1e-5, atol=1e-5)
+
+
+def test_cloud_sdf_matches_analytic_shapes(tmp_path):
+    # box: near-exact off the faces, never reads farther than the truth
+    cloud = so.keep_in_from_cad(_box_step(tmp_path), spacing=0.005)
+    assert isinstance(cloud, so.KeepInCloud)
+    assert np.all(np.sum((cloud.points - cloud.points.mean(0)) * cloud.normals, -1) > 0)  # outward
+    ref = so.KeepInBox([0.3, 0, 0], [0.15, 0.08, 0.04])
+    rng = np.random.default_rng(21)
+    r = jnp.asarray([0.3, 0, 0] + rng.normal(size=(4000, 3)) * [0.2, 0.12, 0.07])
+    d, d_ref = np.asarray(cloud.sdf(r)), np.asarray(ref.sdf(r))
+    band = np.abs(d_ref) < 0.02
+    assert np.all(d[band] <= d_ref[band] + 1e-9)
+    assert np.mean(np.sign(d) == np.sign(d_ref)) > 0.995
+    q = np.abs(np.asarray(r) - [0.3, 0, 0]) - [0.15, 0.08, 0.04]
+    face = band & (np.sum(q > -0.02, axis=1) == 1)  # near one face only, away from edges
+    assert face.sum() > 100 and np.abs(d - d_ref)[face].max() < 0.05 * 0.005
+    # sphere: curved surface, error ~ spacing^2 / radius
+    sph = tmp_path / "sph.step"
+    cq.exporters.export(cq.Workplane().sphere(0.05), str(sph))
+    cs = so.keep_in_from_cad(str(sph), spacing=0.004)
+    r = jnp.asarray(rng.normal(size=(2000, 3)) * 0.05)
+    d_ref = np.linalg.norm(np.asarray(r), axis=1) - 0.05
+    band = np.abs(d_ref) < 0.02
+    assert np.abs(np.asarray(cs.sdf(r)) - d_ref)[band].max() < 0.004**2 / 0.05
+    assert isinstance(so.keep_in_from_cad(str(sph), spacing=0.004, kind="spheres"), so.KeepInPoints)
+
+
+def test_cloud_sdf_gradient_exact_and_smooth(tmp_path):
+    sph = tmp_path / "sph.step"
+    cq.exporters.export(cq.Workplane().sphere(0.05), str(sph))
+    pts, nrm = so.sample_cad_cloud(str(sph), spacing=0.006)
+    hard = so.KeepInCloud(pts, nrm, 0.006, k=1)
+    for smooth in (so.KeepInCloud(pts, nrm, 0.006), so.KeepInCloud(pts, nrm, 0.006, k=8)):
+        _check_cloud_smooth(smooth, hard)
+
+
+def _check_cloud_smooth(smooth, hard):
+    r = jnp.asarray(np.random.default_rng(22).normal(size=(64, 3)) * 0.04)
+    check_grads(smooth.sdf, (r,), order=1, modes=["rev"], rtol=1e-5, atol=1e-5, eps=1e-7)
+    # walk along the surface at 5 mm clearance: the gradient of the hard
+    # nearest-point lookup jumps when the neighbour switches, the blended one
+    # stays smooth and close to the true radial direction
+    t = np.linspace(0.3, 1.2, 600)
+    path = jnp.asarray(0.055 * np.stack([np.cos(t), np.sin(t) * np.cos(0.4), np.sin(t) * np.sin(0.4)], -1))
+    grad = lambda k: np.asarray(jax.grad(lambda q: jnp.sum(k.sdf(q)))(path))  # rows are independent
+    gs, gh = grad(smooth), grad(hard)
+    jump = lambda g: np.linalg.norm(np.diff(g, axis=0), axis=1).max()
+    assert jump(gh) > 0.05 and jump(gs) < 0.2 * jump(gh)
+    radial = np.asarray(path) / 0.055
+    assert np.abs(gs - radial).max() < 0.05
+
+
+@pytest.mark.parametrize("method", ["L-BFGS-B", "SLSQP"])
+def test_optimize_against_cad_cloud_keep_in(method, tmp_path):
+    """Keep-in taken from an internal STEP part: the result must also clear
+    the exact box the cloud was sampled from."""
+    cloud = so.keep_in_from_cad(_box_step(tmp_path), spacing=0.005)
+    patches = small_shell()
+    r = so.optimize_shape(patches, SECTOR, method=method, keep_ins=[cloud], clearance=CLEAR, max_iter=30)
+    assert r.reduction_db[0] > 3.0
+    assert r.min_clearance_after >= CLEAR - 1e-9
+    exact = so.ShapeObjective(patches, SECTOR, so.FFDParam(patches), keep_ins=KEEP, clearance=CLEAR)
+    assert exact.min_clearance(r.x) >= CLEAR - 1e-4
+    assert max(it["constraint_violation"] for it in r.iterations[-3:]) < 1e-3
