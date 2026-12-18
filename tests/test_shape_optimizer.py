@@ -537,3 +537,73 @@ def test_al_loss_matches_formula():
     expect = J + np.sum(np.maximum(0.0, lam + mu * g) ** 2 - lam**2) / (2 * mu)
     assert (g > 0).any()
     assert float(obj.loss(z, jnp.asarray(lam), mu)[0]) == pytest.approx(expect, rel=1e-12)
+
+
+# -- sanity checks: sampling density, penalty cap, initial feasibility --------
+
+
+def test_keep_in_sampled_on_dense_uv_grid_including_edges():
+    patches = split_shell()
+    par = so.FFDParam(patches)
+    obj = so.ShapeObjective(patches, SECTOR, par, keep_ins=KEEP, clearance=CLEAR, constraint_samples_per_span=10)
+    x0 = jnp.asarray(par.x0)
+    for g, q, p in zip(obj.cgrid, obj.quad.patches, patches):
+        Nu, Nv = g.B[0], g.B[3]
+        spans_u, spans_v = len(p.knots_u) - 1, len(p.knots_v) - 1
+        assert Nu.shape[0] == 10 * spans_u + 2 and Nv.shape[0] == 10 * spans_v + 2  # uniform + both edges
+        # first / last samples sit exactly on the patch edges (clamped basis = 1 at the end pole)
+        assert Nu[0, 0] == pytest.approx(1.0) and Nu[-1, -1] == pytest.approx(1.0)
+        assert Nv[0, 0] == pytest.approx(1.0) and Nv[-1, -1] == pytest.approx(1.0)
+        assert g.area[0].sum() == 0 and g.area[:, -1].sum() == 0  # edge samples carry no integration weight
+        # the Gauss-Legendre nodes of the PO integral never reach the edges
+        assert q.u_nodes.min() > p.knots_u[0] and q.u_nodes.max() < p.knots_u[-1]
+    n_c = sum(g.mask.size for g in obj.cgrid)
+    n_check = sum(g.mask.size for g in obj.check_grid)
+    assert n_check > 8 * n_c
+    assert obj.sample_spacing > 0 and obj.clear_opt > obj.clearance  # clearance padded for the spacing
+    assert obj.clear_opt == pytest.approx(np.hypot(CLEAR, 0.5 * obj.sample_spacing))
+    # denser sampling can only find the surface closer to the keep-in
+    assert obj.min_clearance(x0, dense=True) <= obj.min_clearance(x0, dense=False) + 1e-12
+    # density is a user setting and tightens the padding
+    fine = so.ShapeObjective(patches, SECTOR, par, keep_ins=KEEP, clearance=CLEAR, constraint_samples_per_span=20)
+    assert fine.sample_spacing < 0.6 * obj.sample_spacing and fine.clear_opt < obj.clear_opt
+
+
+def test_penalty_stiffness_is_capped():
+    patches = small_shell()
+    kw = dict(param="ffd", keep_ins=KEEP, clearance=CLEAR, max_iter=48, al_iters=8, violation_tol=1e-7)
+    r = so.optimize_shape(patches, SECTOR, mu0=10.0, mu_growth=10.0, mu_max=100.0, **kw)
+    assert max(a["mu"] for a in r.al_log) <= 100.0
+    acts = [a["action"] for a in r.al_log]
+    assert "update_multipliers_mu_capped" in acts  # stalled at the cap: multipliers move instead
+    for a, nxt in zip(r.al_log, r.al_log[1:]):
+        if a["action"] == "update_multipliers_mu_capped":
+            assert a["mu"] == 100.0 and nxt["mu"] == 100.0
+    assert r.min_clearance_after >= CLEAR - 1e-9
+    r = so.optimize_shape(patches, SECTOR, mu0=1e9, **dict(kw, max_iter=6, al_iters=2))
+    assert all(a["mu"] <= 1e6 for a in r.al_log)  # default cap 1e6 also clamps mu0
+
+
+def test_initial_feasibility_is_checked():
+    patches = small_shell()
+    ok = so.optimize_shape(patches, SECTOR, keep_ins=KEEP, clearance=CLEAR, max_iter=6, al_iters=2)
+    assert ok.initial_feasible and ok.min_clearance_before >= CLEAR
+    big = [so.KeepInBox([0.3, 0.0, 0.0], [0.15, 0.2, 0.04])]  # pokes through the sides of the shell
+    with pytest.warns(UserWarning, match="initial shape violates the keep-in clearance"):
+        bad = so.optimize_shape(patches, SECTOR, param="direct", keep_ins=big, clearance=CLEAR, max_iter=30)
+    assert not bad.initial_feasible and bad.min_clearance_before < 0
+    assert bad.min_clearance_after > bad.min_clearance_before  # still pushed outward
+    with pytest.raises(ValueError, match="initial shape violates"):
+        so.optimize_shape(patches, SECTOR, keep_ins=big, clearance=CLEAR, max_iter=1, require_feasible_start=True)
+
+
+def test_primitive_sdf_gradients_finite_inside_and_on_axes():
+    """Deep intersections (samples inside a keep-in, on a cylinder axis, at a
+    sphere centre) must give finite gradients, or an infeasible start stalls."""
+    pts = jnp.array([[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.0, 0.3], [2.0, 0.0, 0.0], [0.0, 0.0, 3.0]])
+    for k in (so.KeepInBox([0, 0, 0], [1, 1, 1]), so.KeepInSphere([0, 0, 0], 1.0),
+              so.KeepInCylinder([0, 0, -1], [0, 0, 1], 1.0), so.KeepInCapsule([0, 0, -1], [0, 0, 1], 1.0),
+              so.KeepInUnion([so.KeepInBox([0, 0, 0], [1, 1, 1]), so.KeepInSphere([0, 0, 0], 1.0)], blend=0.1)):
+        g = np.asarray(jax.grad(lambda q: jnp.sum(k.sdf(q) ** 2))(pts))
+        assert np.all(np.isfinite(g)), type(k).__name__
+        assert np.all(np.isfinite(np.asarray(k.sdf(pts))))

@@ -182,13 +182,21 @@ def _aggregate_db(sig, s: Sector, floor=1e-30):
 # --------------------------------------------------------------------------
 
 
+def _safe_norm(v):
+    """Euclidean norm along the last axis with a zero (not NaN) gradient at
+    v = 0, e.g. for samples inside a box or on a cylinder axis."""
+    s = jnp.sum(v * v, axis=-1)
+    pos = s > 0
+    return jnp.where(pos, jnp.sqrt(jnp.where(pos, s, 1.0)), 0.0)
+
+
 @dataclass
 class KeepInSphere:
     center: Sequence[float]
     radius: float
 
     def sdf(self, r):
-        return jnp.linalg.norm(r - jnp.asarray(self.center, float), axis=-1) - self.radius
+        return _safe_norm(r - jnp.asarray(self.center, float)) - self.radius
 
 
 @dataclass
@@ -203,7 +211,7 @@ class KeepInBox:
     def sdf(self, r):
         R = jnp.eye(3) if self.rotation is None else jnp.asarray(self.rotation, float)
         q = jnp.abs((r - jnp.asarray(self.center, float)) @ R) - jnp.asarray(self.half_size, float)
-        outside = jnp.linalg.norm(jnp.maximum(q, 0.0) + 1e-300, axis=-1)
+        outside = _safe_norm(jnp.maximum(q, 0.0))
         return outside + jnp.minimum(jnp.max(q, axis=-1), 0.0)
 
 
@@ -219,10 +227,10 @@ class KeepInCylinder:
         h = jnp.linalg.norm(ax)
         ax = ax / h
         t = (r - a) @ ax
-        radial = jnp.linalg.norm(r - a - t[..., None] * ax + 1e-300, axis=-1) - self.radius
+        radial = _safe_norm(r - a - t[..., None] * ax) - self.radius
         axial = jnp.abs(t - 0.5 * h) - 0.5 * h
         q = jnp.stack([radial, axial], -1)
-        return jnp.linalg.norm(jnp.maximum(q, 0.0) + 1e-300, axis=-1) + jnp.minimum(jnp.max(q, -1), 0.0)
+        return _safe_norm(jnp.maximum(q, 0.0)) + jnp.minimum(jnp.max(q, -1), 0.0)
 
 
 @dataclass
@@ -259,7 +267,7 @@ class KeepInCapsule:
         ab = b - a
         t = jnp.clip(((r - a) @ ab) / jnp.sum(ab * ab), 0.0, 1.0)
         d = r - a - t[..., None] * ab
-        return jnp.sqrt(jnp.sum(d * d, -1) + 1e-300) - self.radius
+        return _safe_norm(d) - self.radius
 
 
 @dataclass
@@ -516,14 +524,24 @@ class _PointSet:
     reversed: bool
 
 
-def _make_grid(patches, offsets, n_per_span):
+def _make_grid(patches, offsets, n_per_span, include_ends=False):
+    """Uniform midpoint grid, ``n_per_span`` samples per knot span in u and
+    v. ``include_ends`` adds samples exactly on the patch boundaries of
+    non-periodic directions (zero integration weight), so nothing between
+    the last midpoint and a patch edge goes unsampled."""
     out = []
     for p, off in zip(patches, offsets):
         u, v = _uniform_params(p, n_per_span)
-        Bu = _basis_derivs(p.knots_u, p.mults_u, p.degree_u, p.periodic_u, u)
-        Bv = _basis_derivs(p.knots_v, p.mults_v, p.degree_v, p.periodic_v, v)
         du = np.repeat(np.diff(np.asarray(p.knots_u, float)) / n_per_span, n_per_span)
         dv = np.repeat(np.diff(np.asarray(p.knots_v, float)) / n_per_span, n_per_span)
+        if include_ends and not p.periodic_u:
+            u = np.concatenate([[p.knots_u[0]], u, [p.knots_u[-1]]])
+            du = np.concatenate([[0.0], du, [0.0]])
+        if include_ends and not p.periodic_v:
+            v = np.concatenate([[p.knots_v[0]], v, [p.knots_v[-1]]])
+            dv = np.concatenate([[0.0], dv, [0.0]])
+        Bu = _basis_derivs(p.knots_u, p.mults_u, p.degree_u, p.periodic_u, u)
+        Bv = _basis_derivs(p.knots_v, p.mults_v, p.degree_v, p.periodic_v, v)
         mask = np.ones((len(u), len(v)))
         if not getattr(p, "natural", True) and getattr(p, "wires", None):
             mask = cc._trim_mask(p, u, v)
@@ -962,8 +980,12 @@ class ShapeObjective:
         self.fair_ref = float(self._bending(jnp.asarray(x0), None)) or 1.0
 
         # keep-in grid and dense check grid
-        self.cgrid = _make_grid(self.patches, offsets, constraint_samples_per_span)
-        self.check_grid = _make_grid(self.patches, offsets, 3 * constraint_samples_per_span)
+        # Keep-in SDF sampling: dense uniform (u, v) grids including the patch
+        # edges, independent of the (sparser, edge-avoiding) Gauss-Legendre
+        # quadrature nodes of the PO integral.
+        self.constraint_samples_per_span = int(constraint_samples_per_span)
+        self.cgrid = _make_grid(self.patches, offsets, constraint_samples_per_span, include_ends=True)
+        self.check_grid = _make_grid(self.patches, offsets, 3 * constraint_samples_per_span, include_ends=True)
         self.cscale = max(self.clearance, 1e-3 * self.Lref)
         self.w_volume = float(w_volume)
         self.vol0 = float(self.volume(jnp.asarray(x0))) or 1.0
@@ -972,6 +994,7 @@ class ShapeObjective:
         # the optimisation grid uses a clearance padded by the worst case for
         # the initial sample spacing s: sqrt(c^2 + (s/2)^2) - c.
         self.clear_opt = self.clearance
+        self.sample_spacing = 0.0
         if self.keep_ins and sampling_margin:
             sp = 0.0
             for g in self.cgrid:
@@ -980,6 +1003,7 @@ class ShapeObjective:
                 dv = np.linalg.norm(np.diff(S, axis=1), axis=-1).max() if S.shape[1] > 1 else 0.0
                 sp = max(sp, math.hypot(du, dv))
             self.clear_opt = math.hypot(self.clearance, 0.5 * sp)
+            self.sample_spacing = sp
 
         # shared edges
         topo = _analyse_topology(self.patches, offsets, x0)
@@ -1251,6 +1275,7 @@ class ShapeOptResult:
     volume_change: float = 0.0  # V/V0 - 1
     iterations: List[dict] = field(default_factory=list)  # per quasi-Newton step
     al_log: List[dict] = field(default_factory=list)  # augmented-Lagrangian outer stages
+    initial_feasible: bool = True  # start shape met the keep-in clearance
     step_path: Optional[str] = None
 
     @property
@@ -1374,6 +1399,9 @@ def optimize_shape(
     feas_tol: float = 1e-3,
     violation_tol: Optional[float] = None,
     mu_growth: float = 10.0,
+    mu_max: float = 1e6,
+    constraint_samples_per_span: int = 16,
+    require_feasible_start: bool = False,
     sufficient_decrease: float = 0.25,
     inner_gtol: float = 1e-5,
     ensure_feasible: bool = True,
@@ -1433,8 +1461,17 @@ def optimize_shape(
     v_max <= ``violation_tol`` (default ``feas_tol`` * s) with a converged
     inner solve stops; v_max <= ``sufficient_decrease`` * previous v_max
     updates lam_i <- max(0, lam_i + mu g_i) and keeps mu; otherwise
-    mu <- ``mu_growth`` * mu and lam is kept. ``mu0`` starts mu, lam starts
+    mu <- min(``mu_growth`` * mu, ``mu_max``) and lam is kept (at the cap
+    the multipliers are updated instead). ``mu0`` starts mu, lam starts
     at 0. The stages are in ``result.al_log``.
+
+    Keep-in sampling: the SDF is evaluated on a uniform (u, v) grid of
+    ``constraint_samples_per_span`` samples per knot span plus the patch
+    edges (not on the PO quadrature nodes), the clearance is padded for the
+    sample spacing, and the result is re-checked on a 3x denser grid. The
+    start shape is checked first: if it violates the clearance a warning is
+    issued (``require_feasible_start=True`` raises instead) and
+    ``result.initial_feasible`` is False.
 
     ``fix_volume``: hold the enclosed volume. SLSQP: nonlinear equality
     V/V0 - 1 = 0. L-BFGS-B: penalty ``w_volume`` * (V/V0 - 1)^2 (default
@@ -1482,7 +1519,23 @@ def optimize_shape(
     if w_volume is None:
         w_volume = 1e5 if (fix_volume and not is_slsqp) else 0.0
     obj = ShapeObjective(patches, sectors, param, keep_ins, clearance, length_scale, w_fair, w_g1, w_g2,
-                         quad_order, cell_size, shadow_width, max_elements, w_volume=w_volume)
+                         quad_order, cell_size, shadow_width, max_elements, w_volume=w_volume,
+                         constraint_samples_per_span=constraint_samples_per_span)
+    # initial feasibility: a start that already clears the keep-ins converges
+    # far faster than one the optimiser first has to push out of them
+    clear0 = obj.min_clearance(jnp.asarray(param.x0))
+    initial_feasible = (not obj.keep_ins) or clear0 >= obj.clearance - 1e-9 * obj.Lref
+    if obj.keep_ins:
+        logger.info("keep-in sampling: %d samples/span (spacing <= %.3g), check grid %d/span; "
+                    "initial min clearance %.4g (required %.4g)", obj.constraint_samples_per_span,
+                    obj.sample_spacing, 3 * obj.constraint_samples_per_span, clear0, obj.clearance)
+    if not initial_feasible:
+        msg = (f"initial shape violates the keep-in clearance: min clearance {clear0:.4g} < required "
+               f"{obj.clearance:.4g} (model units; negative = intersecting). Expect slow convergence and no "
+               f"feasibility guarantee; enlarge the start shape or shrink the keep-in / clearance.")
+        if require_feasible_start:
+            raise ValueError(msg)
+        warnings.warn(msg)
     method = {"l-bfgs-b": "L-BFGS-B", "lbfgsb": "L-BFGS-B", "slsqp": "SLSQP"}.get(method.lower())
     if method is None:
         raise ValueError("method must be 'L-BFGS-B' or 'SLSQP'")
@@ -1512,7 +1565,7 @@ def optimize_shape(
     bounds = list(zip(param.lower * k, param.upper * k))
     n_h = int(obj.keep_in_h(x0j).shape[0]) if obj.keep_ins else 1
     lam = jnp.zeros(n_h)
-    mu = float(mu0)
+    mu = min(float(mu0), float(mu_max))
     al_log: List[dict] = []
     v_tol = float(violation_tol) if violation_tol is not None else feas_tol * obj.cscale
     log = _IterLog(t0, callback, verbose, log_path)
@@ -1553,9 +1606,14 @@ def optimize_shape(
             # 3a. violation dropped well: shift the boundary, same stiffness
             lam = jnp.maximum(lam + mu * h, 0.0)
             rec["action"] = "update_multipliers"
+        elif mu >= mu_max:
+            # stalled at the stiffness cap: a larger mu would only wreck the
+            # conditioning of the line search, so move the multipliers instead
+            lam = jnp.maximum(lam + mu * h, 0.0)
+            rec["action"] = "update_multipliers_mu_capped"
         else:
-            # 3b. stalled: stiffen the penalty, multipliers unchanged
-            mu *= mu_growth
+            # 3b. stalled: stiffen the penalty (capped), multipliers unchanged
+            mu = min(mu * mu_growth, mu_max)
             rec["action"] = "increase_mu"
         al_log.append(rec)
         msg = (f"AL outer {stage}: v_max {v_max:.3e}  mu {rec['mu']:g}  max lambda {rec['lam_max']:.3e}  "
@@ -1571,16 +1629,12 @@ def optimize_shape(
 
     # never intrude: pull back towards the (feasible) start if needed
     scale = 1.0
-    clear0 = obj.min_clearance(x0j)
     if obj.keep_ins and ensure_feasible:
         def ok(s):
             return obj.min_clearance(param.x_of(jnp.asarray(z * s))) >= obj.clearance - 1e-9 * obj.Lref
 
         if not ok(1.0):
-            if clear0 < obj.clearance:
-                warnings.warn("initial shape already violates the keep-in clearance; cannot guarantee "
-                              "feasibility by pull-back")
-            else:
+            if initial_feasible:
                 a, b = 0.0, 1.0
                 for _ in range(30):
                     m = 0.5 * (a + b)
@@ -1602,6 +1656,7 @@ def optimize_shape(
         fairness=float(t["fair"]), g1=float(t["g1"]), g2=float(t["g2"]),
         feasibility_scale=scale, history=history, scipy_results=results, method=method,
         volume_change=float(obj.volume_ratio(jnp.asarray(x))), iterations=log.iterations, al_log=al_log,
+        initial_feasible=bool(initial_feasible),
     )
     if export_path:
         out.export_step(export_path)
