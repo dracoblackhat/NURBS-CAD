@@ -47,3 +47,50 @@ grad = jax.grad(lambda x: jnp.mean(sig(x)))(x)
 * Validated against closed-form PO: flat plate pattern (<0.05 dB), sphere vs frequency (<0.05 dB), cylinder broadside, bistatic specular peak; quadrature convergence and finite-difference gradient checks in `tests/test_curved_cem.py`.
 * Not included (PO limits): edge diffraction, creeping waves, multi-bounce, occlusion of one part by another.
 * Cost: nodes ~ 36 per (lambda/2)^2 of surface at f_max. 2 m body at 18 GHz = 3.1 M nodes; 18 freqs x 91 angles ~ 65 s on one CPU, far less on GPU. Memory capped by `max_elements`.
+
+# cem_shape_opt.shape_optimizer
+
+Differentiable smooth shape readjustment: moves outer-surface NURBS control points to cut PO backscatter over chosen frequency/angle sectors, without entering internal keep-in volumes and keeping the surface fair and G2. `jax.value_and_grad` through the exact NURBS + PO integral, SciPy L-BFGS-B, augmented Lagrangian for the keep-ins.
+
+```python
+import numpy as np
+from cem_shape_opt.cad_io import load_cad
+from cem_shape_opt import shape_optimizer as so
+
+m = load_cad("hull.step")                                    # mm
+sectors = [
+    so.Sector(freqs=np.linspace(8e9, 12e9, 5), az=np.arange(60, 121, 2), el=[-10, 0, 10]),           # mean energy
+    so.Sector(freqs=[10e9], az=np.arange(-30, 31, 1), aggregate="max", softmax_db=2.0, weight=2.0),  # worst lobe
+]
+keep = [so.KeepInBox(center=[900, 0, 0], half_size=[300, 150, 80]),     # electronics bay
+        so.KeepInCylinder([200, 0, 0], [1800, 0, 0], radius=60),        # spar / cable run
+        so.keep_in_from_cad("mount.step", spacing=5.0)]                 # any component STEP
+r = so.optimize_shape(m, sectors, param="ffd", keep_ins=keep, clearance=10.0,
+                      length_scale=1e-3, max_iter=150, verbose=True)
+r.reduction_db, r.min_clearance_after, r.fairness
+r.export_step("hull_opt.step")
+```
+
+* **Optimisers** (`method=`), both fed by one jitted `jax.value_and_grad` reverse sweep per evaluation (control points -> r, n, |r_u x r_v| -> PO Gauss-Legendre -> scalar loss, all `jax.numpy`):
+  * `"L-BFGS-B"` (default): box bounds, augmented Lagrangian for keep-ins. Scales to thousands of variables.
+  * `"SLSQP"`: true constraints. Box bounds, one KS-aggregated inequality per keep-in volume, exact-C2 edges, optional `fair_max` cap on bending energy; Jacobians from `jax.jacrev`. Best below ~1000 variables.
+  * `fix_volume=True`: enclosed volume held (SLSQP: equality V/V0 = 1; L-BFGS-B: penalty `w_volume`). `disp_bounds=(lo, hi)`: box bounds on the design displacements in model units (both backends).
+  * SLSQP `strict_seams`: seams that are not parametrically C2 get G1/G2 inequality constraints (`seam_g1_tol_deg`, `seam_g2_tol`); L-BFGS-B folds the same measures into the objective (`w_g1`, `w_g2`).
+  * Convergence log: `r.iterations` holds iteration, objective, `grad_norm` (||∇J||), `constraint_violation` and `volume_error` per quasi-Newton step; also sent to `logging` (INFO), printed with `verbose=True`, written as CSV with `log_path="conv.csv"`. `export_path="hull_opt.step"` writes the optimised control points back through the B-Rep/STEP exporter.
+  * Gradient checks: `tests/test_shape_optimizer.py` verifies AD gradients with `jax.test_util.check_grads` and central differences to 1e-5 relative (dJ/dP, full objective, constraints).
+  * Augmented Lagrangian (L-BFGS-B + keep-ins): per-sample multipliers; each outer stage solves the inner problem, then stops if the max violation is under `violation_tol`, updates the multipliers if the violation fell to `sufficient_decrease` (0.25) of the previous, or multiplies mu by `mu_growth` (10) if it stalled. Stages are in `r.al_log`.
+  * Safeguards: keep-in SDF sampled on a uniform (u,v) grid (`constraint_samples_per_span`, default 16) plus the patch edges, not the quadrature nodes; mu capped at `mu_max` (1e6); the start shape is checked against the clearance first (warning, `r.initial_feasible`, or `require_feasible_start=True` to raise).
+  * Raw sensitivity: `f, P0 = so.rcs_value_and_grad(m, sectors, length_scale=1e-3); J, dJ_dP = f(P0)`.
+* **Parameterisations** (`param=`): `"ffd"` (default; cubic B-spline FFD lattice `param_kw=dict(lattice=(8,5,5), axes=(1,2), fixed_layers=1, max_disp=...)`), `"direct"` (control-point offsets along the surface normal, `direction="outward"` to only add material), `"direct_xyz"`. All are linear in the design vector; coincident control points (shared edges, poles) always move together.
+* **Sectors**: monostatic or `bistatic=(inc_az, inc_el)`, any pol pairs (`"HH","VV","HV","VH"`), `aggregate="mean"` (10 log10 mean sigma) or `"max"` (soft max in dB). Objective is the weighted dB change from the start.
+* **Keep-in** (all SDFs are `jax.numpy`, no CAD kernel call in the loop):
+  * Closed-form primitives: `KeepInBox` (oriented), `KeepInSphere`, `KeepInCylinder`, `KeepInCapsule`; `KeepInUnion(members, blend=...)` for a hard or smooth (logsumexp) union.
+  * Arbitrary internal part: `keep_in_from_cad("part.step", spacing)` samples the STEP once into an oriented point cloud (`KeepInCloud`): d(r) = (r - q) . n blended over the nearest cloud points with softmax weights, so the gradient does not jump when the nearest neighbour switches. Near-exact off flat faces, error ~spacing^2 x curvature on curved ones, reads closer than the truth off sharp edges (safe side). `kind="spheres"` gives the older union-of-spheres `KeepInPoints`.
+  * Surface samples must stay `clearance` outside. The optimisation grid pads the clearance for the sample spacing. After optimising, a 3x denser check grid is tested and the design is pulled back along the straight path from the start if needed (`feasibility_scale` < 1), so the returned shape never intrudes when the start was clear.
+* **Smoothness / G2**:
+  * Inside patches: B-spline (degree 3) is C2; thin-plate bending energy of the displacement (`w_fair`) suppresses ripples.
+  * Shared patch edges that start parametrically C2 are kept **exactly** C2 (design restricted to the null space of the edge constraints). Other shared edges: penalties on normal-angle (`w_g1`) and normal-curvature jumps (`w_g2`) beyond their initial values.
+  * Degenerate poles: FFD moves the three pole rows with the local affine part of the deformation; `"direct"` freezes them. Tangent plane and curvature at poles are preserved.
+* Gradients use a smooth lit/shadow switch (`shadow_width=0.02`); reported before/after numbers use the hard PO switch.
+* The PO quadrature is built once on the initial geometry; for very large deformations re-run starting from the result.
+* PO limits still apply (no edge diffraction, creeping waves, multi-bounce): verify final designs with a full-wave or PO+PTD solver.
