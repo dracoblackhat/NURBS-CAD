@@ -3,4 +3,5 @@ numpy
 jax>=0.4.30           # curved_cem (PO solver)
 scipy>=1.10           # shape_optimizer (L-BFGS-B, B-spline bases)
 geomdl               # optional: NurbsPatch.to_geomdl()
+pyyaml               # material stack files (YAML)
 pytest

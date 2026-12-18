@@ -116,6 +116,9 @@ class Sector:
     meshgrid: bool = True
     bistatic: Optional[Tuple[float, float]] = None
     name: str = ""
+    # surface material: None = PEC; a materials.Stack / preset string, or one
+    # per patch -> the objective uses the impedance PO solver (po_ibc)
+    material: object = None
 
     def angles(self):
         az = np.atleast_1d(np.asarray(self.az, float))
@@ -144,7 +147,13 @@ def _sector_vectors(s: Sector):
 def _sector_sigma(geom, s: Sector, vecs, shadow_width, max_elements):
     """sigma (F, A, P) [m^2] for the sector's polarisations."""
     ki, so, ei, eo = vecs
-    I = cc.po_scattering(geom, np.asarray(s.freqs, float), ki, so, ei, eo, shadow_width, max_elements)
+    if getattr(s, "material", None) is None:
+        I = cc.po_scattering(geom, np.asarray(s.freqs, float), ki, so, ei, eo, shadow_width, max_elements)
+    else:
+        from .po_ibc import po_ibc_scattering
+
+        I = po_ibc_scattering(geom, np.asarray(s.freqs, float), ki, so, ei, eo, s.material,
+                              shadow_width=shadow_width, max_elements=max_elements)
     sig = cc._sigma(I, np.asarray(s.freqs, float))  # (F, A, 2, 2)
     pi = s.pol_index()
     return sig[..., pi[:, 0], pi[:, 1]]

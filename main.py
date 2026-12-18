@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """NURBS-CAD command line runner.
 
-Imports a STEP/IGES model, evaluates broadband Physical-Optics backscatter
-over an azimuth sector, readjusts the smooth NURBS outer surface to reduce it
+Imports a STEP/IGES model, evaluates broadband backscatter over an azimuth
+sector (Physical Optics for a perfect conductor, impedance PO for real
+materials / coatings, or curvilinear MoM-IBC as a full-wave check), readjusts the smooth NURBS outer surface to reduce it
 (keeping clear of internal keep-in volumes and G2-smooth), prints a
 before/after table and writes the readjusted STEP.
 
@@ -10,6 +11,12 @@ Example::
 
     python main.py --input model.step --freq-ghz 2.0 10.0 16.0 \
         --az-range -30 30 --output optimized_model.step
+
+    # 0.8 mm titanium skin, or a coating, or a stack from a YAML/JSON file
+    python main.py -i model.step --material titanium --metal-thickness-mm 0.8
+    python main.py -i model.step --material salisbury:f0_ghz=10 --solver po-ibc
+    python main.py -i model.step --material-file stack.yaml --solver mom-ibc --no-optimize
+    python main.py --list-materials
 
 Units: STEP/IGES geometry is read in millimetres (``--length-scale 1e-3``
 converts to metres for the EM). Keep-in volumes and clearance are given in
@@ -81,6 +88,24 @@ def build_parser() -> argparse.ArgumentParser:
     k.add_argument("--clearance", type=float, default=None,
                    help="min surface distance outside keep-ins (default 1%% of the model size)")
 
+    m = p.add_argument_group("materials and solver")
+    m.add_argument("--solver", choices=["auto", "po", "po-ibc", "mom-ibc"], default="auto",
+                   help="po: PEC physical optics; po-ibc: impedance PO (materials, differentiable); "
+                        "mom-ibc: curvilinear method of moments with impedance boundary (full wave, small bodies; "
+                        "the shape update itself then uses po-ibc gradients). auto = po for PEC, else po-ibc")
+    m.add_argument("--material", default=None, metavar="PRESET[:k=v,...]",
+                   help="surface material preset, e.g. pec, aluminum:thickness_mm=0.5, resistive_sheet:rs=200, "
+                        "salisbury:f0_ghz=10, magram:thickness_mm=2 (see --list-materials)")
+    m.add_argument("--material-file", default=None,
+                   help="YAML/JSON file with materials, layer stacks and optional per-patch assignment")
+    m.add_argument("--stack", default=None, help="name of the stack to use from --material-file (default: its default)")
+    m.add_argument("--metal-thickness-mm", type=float, default=None,
+                   help="thickness of the metal skin for metal presets (aluminum, copper, titanium, steel, metal, "
+                        "coated_metal)")
+    m.add_argument("--list-materials", action="store_true", help="print material presets and exit")
+    m.add_argument("--mom-cells-per-wavelength", type=float, default=10.0, help="MoM-IBC mesh density")
+    m.add_argument("--mom-max-unknowns", type=int, default=8000, help="refuse MoM-IBC problems larger than this")
+
     p.add_argument("--json", default=None, help="also write the summary as JSON to this path")
     p.add_argument("--quiet", "-q", action="store_true", help="no optimiser progress")
     return p
@@ -124,6 +149,8 @@ class RunSummary:
     seconds: float
     max_displacement: float
     extra: dict = field(default_factory=dict)
+    solver: str = "po"
+    material: str = "pec"
 
     @property
     def broadband_reduction_db(self):
@@ -140,14 +167,56 @@ def _db(x, floor=1e-30):
     return float(10.0 * np.log10(max(float(x), floor)))
 
 
-def _sector_sigma(patches, freqs_hz, az, el, pols, length_scale, quad_order, cell_size):
-    """Hard-shadow PO sigma (F, A, P) in m^2 over the sector."""
-    from cem_shape_opt import curved_cem as cc
+def _sector_sigma(patches, freqs_hz, az, el, pols, length_scale, quad_order, cell_size,
+                  solver="po", material=None, mom_kw=None, log=None):
+    """Monostatic sigma (F, A, P) in m^2 over the sector with the chosen solver."""
+    from cem_shape_opt.solvers import compute_rcs
 
     AZ, EL = np.meshgrid(az, el, indexing="ij")
-    r = cc.monostatic_rcs(patches, freqs_hz, AZ.ravel(), EL.ravel(), length_scale=length_scale,
-                          order=quad_order, cell_size=cell_size)
+    kw = dict(mom_kw or {}, log=log) if solver == "mom-ibc" else dict(order=quad_order, cell_size=cell_size)
+    r = compute_rcs(patches, freqs_hz, AZ.ravel(), EL.ravel(), solver=solver, material=material,
+                    length_scale=length_scale, **kw)
     return np.stack([r.pol(p) for p in pols], axis=-1)
+
+
+def _material_from_args(args, n_patches):
+    """-> (stack or per-patch list of stacks or None for PEC, description)."""
+    from cem_shape_opt import materials as mat
+
+    if args.material and args.material_file:
+        raise SystemExit("give either --material or --material-file, not both")
+    if args.material_file:
+        cfg = mat.load_material_config(args.material_file)
+        if args.stack:
+            if args.stack not in cfg.stacks:
+                raise SystemExit(f"--stack {args.stack!r} not in {args.material_file}; have {sorted(cfg.stacks)}")
+            cfg.default = args.stack
+        if args.metal_thickness_mm is not None:
+            raise SystemExit("--metal-thickness-mm applies to --material presets; set thicknesses in the file")
+        stacks = cfg.for_patches(n_patches)
+        if isinstance(stacks, list):
+            used = sorted({s.name for s in stacks})
+            return stacks, f"{args.material_file}: per-patch stacks {used}"
+        return stacks, stacks.describe()
+    if args.material is None:
+        if args.metal_thickness_mm is not None:
+            raise SystemExit("--metal-thickness-mm needs --material (e.g. --material aluminum)")
+        return None, "pec"
+    spec = args.material
+    if args.metal_thickness_mm is not None:
+        import inspect
+
+        name = spec.partition(":")[0].strip().lower().replace("-", "_")
+        name = mat._ALIASES.get(name, name)
+        params = inspect.signature(mat.PRESETS[name]).parameters if name in mat.PRESETS else {}
+        key = "metal_mm" if "metal_mm" in params else "thickness_mm" if "sigma" in params or name in (
+            "aluminum", "copper", "titanium", "steel", "cfrp") else None
+        if key is None:
+            raise SystemExit(f"--metal-thickness-mm does not apply to preset {name!r}")
+        if key + "=" not in spec:
+            spec += ("," if ":" in spec else ":") + f"{key}={args.metal_thickness_mm:g}"
+    stack = mat.parse_material_spec(spec)
+    return (None, "pec") if stack.is_pec else (stack, stack.describe())
 
 
 def _keep_ins_from_args(args, x0, log):
@@ -197,7 +266,25 @@ def run(args, log=print) -> RunSummary:
     log(f"sector: {len(freqs)} freq(s) {np.round(freqs / 1e9, 3).tolist()} GHz, az {a0:g}..{a1:g} deg "
         f"({n_az} pts), el {el.tolist()} deg, pols {list(pols)}")
 
-    sig_kw = dict(length_scale=args.length_scale, quad_order=args.quad_order, cell_size=args.cell_size)
+    from cem_shape_opt.solvers import normalize_solver
+
+    material, mat_desc = _material_from_args(args, len(patches))
+    solver = normalize_solver(args.solver, material)
+    if solver == "po" and material is not None:
+        raise SystemExit("--solver po is PEC only; use po-ibc or mom-ibc with a material")
+    log(f"solver: {solver}; surface: {mat_desc}")
+    if material is not None:
+        from cem_shape_opt import materials as mat
+
+        for st in ({id(s): s for s in material}.values() if isinstance(material, list) else [material]):
+            zs = np.asarray(mat.surface_impedance(st, freqs))
+            r0 = 20 * np.log10(np.maximum(np.abs(np.asarray(mat.fresnel(st, freqs, 0.0)[0][:, 0])), 1e-15))
+            log(f"  {st.name}: Zs = " + ", ".join(f"{z:.3g}" for z in zs) + " ohm; normal-incidence reflection "
+                + ", ".join(f"{v:.1f}" for v in r0) + " dB")
+    sig_kw = dict(length_scale=args.length_scale, quad_order=args.quad_order, cell_size=args.cell_size,
+                  solver=solver, material=material, log=log,
+                  mom_kw=dict(cells_per_wavelength=args.mom_cells_per_wavelength,
+                              solver_kw=dict(max_unknowns=args.mom_max_unknowns)))
     sig0 = _sector_sigma(patches, freqs, az, el, pols, **sig_kw)
 
     keep, keep_desc = _keep_ins_from_args(args, x0, log)
@@ -208,8 +295,11 @@ def run(args, log=print) -> RunSummary:
         sig1, res, out = sig0, None, None
     else:
         # one sector per frequency so every band counts equally in the objective
-        sectors = [so.Sector(freqs=[f], az=az, el=el, pols=pols, aggregate=args.aggregate, name=f"{f / 1e9:g} GHz")
+        sectors = [so.Sector(freqs=[f], az=az, el=el, pols=pols, aggregate=args.aggregate, name=f"{f / 1e9:g} GHz",
+                             material=material)
                    for f in freqs]
+        if solver == "mom-ibc":
+            log("shape update uses po-ibc gradients; before/after figures are mom-ibc")
         pkw = {}
         if args.max_disp is not None:
             pkw["max_disp"] = args.max_disp
@@ -247,6 +337,7 @@ def run(args, log=print) -> RunSummary:
     )
     if res is not None:
         summary.extra = dict(fairness=res.fairness, g1=res.g1, g2=res.g2)
+    summary.solver, summary.material = solver, mat_desc
     return summary
 
 
@@ -254,7 +345,8 @@ def format_table(s: RunSummary) -> str:
     hdr = (f"{'Freq (GHz)':>10} | {'Mean before':>11} {'Mean after':>10} {'Delta':>7} | "
            f"{'Peak before':>11} {'Peak after':>10} {'Delta':>7}")
     sep = "-" * len(hdr)
-    lines = ["Broadband monostatic PO scattering summary (dBsm)", sep, hdr, sep]
+    title = {"po": "PO", "po-ibc": "PO-IBC", "mom-ibc": "MoM-IBC"}.get(s.solver, s.solver)
+    lines = [f"Broadband monostatic {title} scattering summary (dBsm)", f"Surface: {s.material}", sep, hdr, sep]
     for b in s.bands:
         lines.append(f"{b.freq_ghz:>10.3f} | {b.mean_before:>11.2f} {b.mean_after:>10.2f} {b.mean_delta:>+7.2f} | "
                      f"{b.peak_before:>11.2f} {b.peak_after:>10.2f} {b.peak_delta:>+7.2f}")
@@ -287,9 +379,19 @@ def _quiet_occ():
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.list_materials:
+        from cem_shape_opt import materials as mat
+
+        print("Material presets (--material NAME[:key=value,...]):")
+        print(mat.list_presets())
+        return 0
     _quiet_occ()
     log = (lambda *a, **k: None) if args.quiet else print
-    s = run(args, log=log)
+    try:
+        s = run(args, log=log)
+    except (MemoryError, NotImplementedError) as e:  # MoM-IBC size / trimmed-face limits
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     print(format_table(s))
     if args.json:
         with open(args.json, "w") as fh:

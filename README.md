@@ -96,3 +96,36 @@ Loads the STEP/IGES (mm), computes hard-shadow PO backscatter over the azimuth s
 * Note: `default_shell.step` in the repo is the default shell written in metres-as-mm (2 mm long); use a real-scale model for meaningful numbers.
 
 Verification: `tests/test_cem_optimizer.py` checks exact normals/tangents and PO RCS against closed-form theory on an independent rational NURBS sphere (broadband, 0.05 dB) and a cylinder (exact PO 0.05 dB, textbook asymptotic 0.3 dB), then runs the full CLI loop on a 600 mm STEP shell: valid closed STEP export, >3 dB broadband reduction with every band improved, and keep-in clearance verified independently on the exported B-Rep.
+
+# Materials and impedance solvers
+
+Real surfaces instead of a perfect conductor: frequency-dependent materials, finite metal thickness, multilayer RAM, and two solvers that use them.
+
+```bash
+python main.py --list-materials
+python main.py -i hull.step --material titanium --metal-thickness-mm 0.8            # PO-IBC (auto)
+python main.py -i hull.step --material salisbury:f0_ghz=10 --freq-ghz 8 10 12
+python main.py -i hull.step --material-file examples/material_stack.yaml             # YAML or JSON
+python main.py -i part.step --material magram --solver mom-ibc --freq-ghz 1 --no-optimize
+```
+
+```python
+from cem_shape_opt import materials as mt, po_ibc, mom_ibc
+from cem_shape_opt.solvers import compute_rcs
+
+st = mt.Stack([mt.Layer(mt.MATERIALS["magram"], 1.2e-3),          # outside first
+               mt.Layer(sheet_resistance=400.0),
+               mt.Layer(mt.MATERIALS["aluminum"], 0.8e-3)], backing="free_space")
+mt.surface_impedance(st, f)                 # Zs(w), ohm
+rte, rtm = mt.fresnel(st, f, [0, 30, 60])   # (F, T) complex
+r = mt.stack_response(st, f, cos_theta)     # r/t amplitudes, input impedance, power R/T/A
+r = compute_rcs(model, f, az, el, solver="po-ibc", material=st, length_scale=1e-3)
+r = compute_rcs(model, f, az, el, solver="mom-ibc", material="magram:thickness_mm=2", length_scale=1e-3)
+```
+
+* **`materials.py`** (JAX, differentiable in thicknesses and material parameters): 2x2 transmission-line transfer matrices for any number of layers, TE and TM, any incidence angle; backing `pec`, `free_space`, `pmc` or a material half space. Materials are complex `eps_r(w)`, `mu_r(w)` (`Const`, `Debye`, `Lorentz`, measured `Table`) plus conductivity. exp(+jwt): losses have negative imaginary parts. Reflection coefficients are tangential-E ratios, so PEC is -1 for both polarisations.
+* **Finite metal thickness**: a metal layer is a slab with `eps_r = 1 - j sigma/(w eps0)`; no thin/thick switch. `t >> delta` reproduces `(1+j)/(sigma delta)`, `t << delta` reproduces the resistive sheet `1/(sigma t)` with its partial transmission. Matrices are scaled so thousands of skin depths do not overflow.
+* **Presets**: `pec`, `impedance`, `metal`, `aluminum`, `copper`, `titanium`, `steel`, `cfrp`, `resistive_sheet`, `salisbury`, `jaumann`, `dallenbach`, `magram`, `ram_multilayer`, `coated_metal`. Spec strings `name:key=value,...`. Files: `materials:`, `stacks:` (layers or `preset:`), `default:`, optional `patches: {index: stack}` for per-patch coatings. The built-in absorber data are generic textbook values; load measured tables for real products.
+* **PO-IBC (`po_ibc.py`)**: PO with the local R_TE/R_TM at every node's incidence angle, electric and magnetic equivalent currents. Identical to `curved_cem` for PEC, about 1.5x its cost, differentiable w.r.t. shape and coating. `Sector(material=...)` makes the shape optimiser use it.
+* **MoM-IBC (`mom_ibc.py`)**: Galerkin EFIE with the Leontovich condition on curvilinear quads cut from the NURBS knot spans (degree-4 exact-surface cells, curvilinear rooftops, Duffy rule for self/near terms). Full wave: creeping waves, tips, shadowing. Dense solve, so bodies of a few wavelengths (default cap 8000 unknowns, about 30 s per frequency at 4000 unknowns on 4 cores). Uses the normal-incidence Zs, untrimmed patches only, analysis only (the optimiser takes its gradients from PO-IBC).
+* **Validation** (`tests/test_materials_solvers.py`): Fresnel/Brewster/Airy closed forms, skin-depth limits, Salisbury null, energy balance of every preset, PO-IBC plate = |R(theta)|^2 x PEC, and MoM-IBC against the Mie series of PEC and impedance spheres (monostatic and bistatic, within 0.2 dB at ka = 3.1; `analytic.py`).
