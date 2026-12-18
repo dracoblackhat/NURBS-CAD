@@ -94,3 +94,18 @@ r.export_step("hull_opt.step")
 * Gradients use a smooth lit/shadow switch (`shadow_width=0.02`); reported before/after numbers use the hard PO switch.
 * The PO quadrature is built once on the initial geometry; for very large deformations re-run starting from the result.
 * PO limits still apply (no edge diffraction, creeping waves, multi-bounce): verify final designs with a full-wave or PO+PTD solver.
+
+# CLI runner (`main.py`)
+
+```bash
+python main.py --input model.step --freq-ghz 2.0 10.0 16.0 --az-range -30 30 --output optimized_model.step
+```
+
+Loads the STEP/IGES (mm), computes hard-shadow PO backscatter over the azimuth sector (HH+VV, `--el` cuts), readjusts the outer NURBS surface (one equally weighted objective term per frequency), re-evaluates on the new geometry, prints a per-frequency before/after table (sector mean and peak dBsm, deltas, broadband row, keep-in clearance) and writes a closed-solid STEP.
+
+* Keep-ins (mm): `--keep-in-box CX CY CZ HX HY HZ`, `--keep-in-sphere`, `--keep-in-cylinder`, `--keep-in-step part.step` (all repeatable), `--clearance`. With none given, a central box at `--keep-in-auto 0.5` x the half extents is used.
+* Optimiser: `--param ffd|direct|direct_xyz`, `--max-iter`, `--max-disp`, `--quad-order`, `--cell-size`. `--no-optimize` only analyses. `--json summary.json` saves the numbers.
+* Cost: quadrature is sized for the highest frequency. 600 mm shell, 2/10/16 GHz, -30..30 deg: ~75 s on 4 CPU for ~10 dB. Multi-metre bodies at 16+ GHz need a GPU.
+* Note: `default_shell.step` in the repo is the default shell written in metres-as-mm (2 mm long); use a real-scale model for meaningful numbers.
+
+Verification: `tests/test_cem_optimizer.py` checks exact normals/tangents and PO RCS against closed-form theory on an independent rational NURBS sphere (broadband, 0.05 dB) and a cylinder (exact PO 0.05 dB, textbook asymptotic 0.3 dB), then runs the full CLI loop on a 600 mm STEP shell: valid closed STEP export, >3 dB broadband reduction with every band improved, and keep-in clearance verified independently on the exported B-Rep.
