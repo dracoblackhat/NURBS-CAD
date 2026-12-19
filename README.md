@@ -147,3 +147,62 @@ r = compute_rcs(model, f, az, el, solver="mom-ibc", material="magram:thickness_m
 * **MoM-IBC (`mom_ibc.py`, alias `mom_ibc_solver.py`)**: Galerkin CFIE (alpha EFIE + (1 - alpha) eta MFIE; `formulation="efie"` optional) with the Leontovich condition on curvilinear quads cut from the NURBS knot spans (degree-4 exact-surface cells, curvilinear rooftops, L and K operators plus the impedance mass matrix, static-kernel subtraction with a Duffy rule for self/near terms). Solved with `jax.numpy.linalg.solve`; the whole chain is JAX, so `make_monostatic_fn(mesh, ...)` gives `f(x, t)` whose `jax.grad` returns shape and coating-thickness gradients. Full wave: creeping waves, tips, shadowing. Dense, so bodies of a few wavelengths (default cap 8000 unknowns, about 20 s per frequency at 2000 unknowns on 4 cores); reverse-mode gradients keep every kernel value and currently fit about 400 unknowns in 16 GB. Uses the normal-incidence Zs, untrimmed patches only. EFIE-IBC alone is wrong by several dB at interior resonances even for lossy Zs; the CFIE (default weight 0.85) stays within about 0.4 dB of Mie on and off resonance at 8 cells per wavelength, worst case in deep bistatic nulls with large |Zs|.
 * **Validation** (`tests/test_materials_solvers.py`): Fresnel/Brewster/Airy closed forms, skin-depth limits, Salisbury null, energy balance of every preset, PO-IBC plate = |R(theta)|^2 x PEC, and MoM-IBC against the Mie series of PEC and impedance spheres (monostatic and bistatic, on and off interior resonances; `analytic.py`), an exact resistive-shell Mie series for the thin-shell sphere, Salisbury / multilayer plate null frequencies, and `check_grads` for control points and layer thicknesses in both solvers.
 * **Joint shape + coating optimisation**: `po_ibc_solver.joint_value_and_grad(quad, freqs, az, el, stack)` returns a `jax.jit`-compiled `vg(x, t) -> (J, (dJ/dx, dJ/dt))` over control points and layer thicknesses for SciPy L-BFGS-B / SLSQP (`po_ibc_solver` is an alias of `po_ibc`).
+
+# Radar visibility at distance (`visibility.py`)
+
+Turns any simulated RCS sigma(f, az, el) into received power, SNR, detection status and maximum detection range against a radar profile, and turns a visibility goal into a differentiable loss for the optimiser. Pure `jax.numpy`.
+
+```bash
+python main.py --list-radars
+python main.py -i hull.step --radar surveillance --ranges 50 100 150 300 --range-unit km --no-optimize
+python main.py -i hull.step --radar airborne:pt_kw=20,snr_min_db=10 --ranges 10 40 80 --range-unit NM --no-optimize
+python main.py -i hull.step --radar my_radar.yaml --stealth-range 150 --range-unit km        # optimise towards the goal
+python main.py -i hull.step --material ram_multilayer --optimize-thickness --radar naval --stealth-range 40 --range-unit NM
+```
+
+```python
+from cem_shape_opt import visibility as vis, shape_optimizer as so
+from cem_shape_opt.solvers import compute_rcs
+
+radar = vis.get_radar("surveillance")                       # or "airborne", "naval", "naval:pt_kw=500", a dict, a file
+radar = vis.RadarProfile(name="mine", peak_power_w=250e3, gain_db=34, freq_hz=5.6e9, losses_db=7,
+                         noise_figure_db=3.5, bandwidth_hz=2e6, snr_min_db=12, integration_gain_db=10)
+rcs = compute_rcs(model, f, az, el, solver="po-ibc", material="magram", length_scale=1e-3)
+rep = vis.evaluate_visibility(rcs, radar, [50, 100, 150, 300], unit="km")      # unit: "km", "NM" (1852 m) or "m"
+rep.pr_dbm, rep.snr_db, rep.margin_db, rep.status    # (F, aspect, pol, range); status DETECTED / MARGINAL / UNDETECTED
+rep.rmax("km"), rep.rmax("NM"), rep.rmax_m           # (F, aspect, pol)
+rep.rmax_summary(az_sectors=[(-30, 30), (60, 120)])  # R_max per sector and frequency: peak / mean / median RCS
+print(rep.table(az_sectors=[(-30, 30), (60, 120)]))
+
+goal = so.StealthGoal(radar, 150, "km")                                    # undetected (SNR < SNR_min) at R >= 150 km
+goal = so.StealthGoal(None, [50, 100, 200], "km", sigma_goal=([50, 200], [-30, -10]))   # custom sigma_goal(R), dBsm
+loss = goal.penalty(sigma, freqs)                                          # differentiable, 0 when met
+r = so.optimize_shape(model, sectors, visibility_goals=[goal], w_visibility=1.0, w_rcs=1.0, length_scale=1e-3)
+r.visibility    # per goal: worst excess over the limit, status and R_max (m, km, NM), before and after
+```
+
+* **Equations**: monostatic P_r = P_t G^2 lambda^2 sigma / ((4 pi)^3 R^4 L); bistatic P_r = P_t G_t G_r lambda^2 sigma_b / ((4 pi)^3 R_t^2 R_r^2 L) (`rx_ranges=` or `tx_range=`, `rx_gain_db`); N = k T0 B F; SNR = P_r G_int / N; R_max = [P_t G_t G_r lambda^2 sigma G_int / ((4 pi)^3 k T0 B F L SNR_min)]^(1/4).
+* **Profile**: `peak_power_w`, `gain_db`, `rx_gain_db`, `freq_hz`, `losses_db`, `noise_figure_db`, `bandwidth_hz`, `snr_min_db`, `integration_gain_db`, `noise_temp_k`, `marginal_db`. `from_dict` / YAML / JSON accept aliases (`pt_kw`, `f_ghz`, `wavelength_m`, `nf_db`, `bandwidth_mhz`, `pt_dbm`, ...). The wavelength follows the RCS frequencies (`use_radar_frequency=True` to force the radar's).
+* **Status**: margin = SNR - SNR_min. DETECTED at margin >= +`marginal_db` (default 3 dB), UNDETECTED at <= -`marginal_db`, MARGINAL between.
+* **Presets** `surveillance` (L band), `airborne` (X band), `naval` (S band) are generic textbook-order numbers, not data for any fielded system. Load real parameters for real answers.
+* **Goal -> loss**: limit(R, f) = RCS at which SNR = SNR_min - `margin_db` at the goal range (or the custom curve). Penalty = mean softhinge(sigma_dB - limit_dB)^2 over ranges x frequencies x aspects; `aggregate="each" | "max" | "mean"`; `sectors=[...]` restricts a goal to some optimiser sectors. Because the threshold grows as R^4, meeting the goal at R meets it beyond R.
+* **Limits**: free space only. No multipath / radar horizon, atmospheric loss, clutter, jamming or Swerling statistics (fold those into `losses_db` / `snr_min_db`). RCS accuracy is that of the solver used (PO misses edge diffraction and creeping waves, which matter most at low RCS).
+
+# Joint shape + layer thickness optimisation (`optimize_shape`)
+
+```python
+st = mt.preset("ram_multilayer")                      # or any Stack / per-patch list of stacks
+r = so.optimize_shape(model, [so.Sector(freqs=[8e9, 10e9, 12e9], az=np.arange(-30, 31, 2), material=st)],
+                      optimize_thickness=True,
+                      thickness_bounds=(0.5e-3, 6e-3),          # metres; scalars or one per slab layer; lo = hi freezes
+                      max_total_thickness=9e-3, w_thickness=0.0,
+                      visibility_goals=[so.StealthGoal("airborne", 40, "NM")],
+                      method="L-BFGS-B", length_scale=1e-3)     # or "SLSQP"
+r.thickness_names, r.thicknesses_before, r.thicknesses           # metres
+r.stacks[0].describe(); r.sector_materials                       # optimised Stack objects
+```
+
+* One design vector [shape variables, layer thicknesses]; one jitted reverse sweep gives both gradient blocks through the TMM reflection coefficients and the PO-IBC integral. Works with both drivers, keep-ins, exact-C2 seams, volume and seam constraints. The input stacks are not modified.
+* Distinct stacks (by object, or by preset string) each contribute their slab thicknesses; resistive sheets have none. Default bounds 0.2x .. 3x the start. `material=` on `optimize_shape` sets one stack (or one per patch) on every sector.
+* `solver="mom-ibc"` takes the objective and gradient from the differentiable MoM-IBC solve instead (`mom_kw=dict(cells_per_wavelength=..., solver_kw=...)`): small bodies only (reverse mode through the dense solve needs about 11 GB at 430 unknowns), fixed mesh topology, so keep moves below about a cell.
+* Before/after figures use the optimised shape with the optimised coating.

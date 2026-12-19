@@ -18,6 +18,12 @@ Example::
     python main.py -i model.step --material-file stack.yaml --solver mom-ibc --no-optimize
     python main.py --list-materials
 
+    # radar visibility at distance, stealth goal and joint shape + coating thickness
+    python main.py -i model.step --radar surveillance --ranges 50 100 150 300 --range-unit km --no-optimize
+    python main.py -i model.step --material ram_multilayer --optimize-thickness \
+        --radar airborne --stealth-range 40 --range-unit NM
+    python main.py --list-radars
+
 Units: STEP/IGES geometry is read in millimetres (``--length-scale 1e-3``
 converts to metres for the EM). Keep-in volumes and clearance are given in
 model units (mm).
@@ -114,6 +120,35 @@ def build_parser() -> argparse.ArgumentParser:
                    help="MoM-IBC integral equation (cfie has no interior resonances)")
     m.add_argument("--mom-max-unknowns", type=int, default=8000, help="refuse MoM-IBC problems larger than this")
 
+    g.add_argument("--optimize-thickness", action="store_true",
+                   help="joint optimisation: the slab thicknesses of the material stack(s) become design variables "
+                        "next to the control points (needs --material / --material-file with slab layers)")
+    g.add_argument("--thickness-bounds-mm", type=float, nargs=2, default=None, metavar=("LO", "HI"),
+                   help="bounds for every optimised layer thickness in mm (default 0.2x .. 3x the start value)")
+    g.add_argument("--max-total-thickness-mm", type=float, default=None,
+                   help="cap on the summed slab thickness of each stack in mm")
+    g.add_argument("--w-thickness", type=float, default=0.0,
+                   help="objective weight on the relative total coating thickness (trade RCS against weight)")
+
+    v = p.add_argument_group("radar visibility")
+    v.add_argument("--radar", default=None, metavar="PRESET[:k=v,...]|FILE",
+                   help="radar profile: surveillance, airborne, naval (override e.g. airborne:pt_kw=20,snr_min_db=10) "
+                        "or a YAML/JSON file; prints received power, SNR, margin, status and R_max")
+    v.add_argument("--ranges", type=float, nargs="+", default=None, help="target ranges to evaluate")
+    v.add_argument("--range-unit", default="km", type=lambda u: {"nm": "NM", "nmi": "NM"}.get(u.lower(), u.lower()),
+                   choices=["km", "NM", "m"], metavar="{km,NM,m}", help="unit of --ranges / --stealth-range")
+    v.add_argument("--visibility-stat", choices=["peak", "mean", "median"], default="peak",
+                   help="RCS over the sector used for the range table (peak = worst aspect)")
+    v.add_argument("--stealth-range", type=float, nargs="+", default=None,
+                   help="stealth goal for the optimiser: remain undetected by --radar at R >= this range")
+    v.add_argument("--stealth-margin-db", type=float, default=0.0, help="required SNR margin below SNR_min")
+    v.add_argument("--stealth-aggregate", choices=["each", "max", "mean"], default="each",
+                   help="goal applies to every aspect sample, the soft maximum, or the sector-mean RCS")
+    v.add_argument("--w-visibility", type=float, default=1.0, help="weight of the stealth-goal penalty")
+    v.add_argument("--w-rcs", type=float, default=1.0,
+                   help="weight of the plain RCS-reduction term (0: only work until the stealth goal is met)")
+    v.add_argument("--list-radars", action="store_true", help="print radar presets and exit")
+
     p.add_argument("--json", default=None, help="also write the summary as JSON to this path")
     p.add_argument("--quiet", "-q", action="store_true", help="no optimiser progress")
     return p
@@ -160,6 +195,8 @@ class RunSummary:
     solver: str = "po"
     material: str = "pec"
     validation: Optional[dict] = None  # {"solver": name, "bands": [...], "broadband_before": .., "broadband_after": ..}
+    visibility: Optional[dict] = None  # {"radar", "unit", "before", "after", "goal", "text"}
+    thickness: Optional[dict] = None  # {"layers": [...], "before_mm": [...], "after_mm": [...]}
 
     @property
     def broadband_reduction_db(self):
@@ -304,6 +341,21 @@ def run(args, log=print) -> RunSummary:
     size = float(np.max(np.ptp(x0, axis=0)))
     clearance = args.clearance if args.clearance is not None else 0.01 * size
 
+    radar = goals = None
+    if args.radar:
+        from cem_shape_opt import visibility as vis
+
+        radar = vis.load_radar(args.radar)
+        log(f"radar: {radar.describe()}")
+        if args.stealth_range:
+            goals = [vis.StealthGoal(radar, args.stealth_range, args.range_unit, margin_db=args.stealth_margin_db,
+                                     aggregate=args.stealth_aggregate)]
+            log(f"stealth goal: {goals[0].describe()}")
+    elif args.stealth_range or args.ranges:
+        raise SystemExit("--ranges / --stealth-range need --radar")
+    if args.optimize_thickness and material is None:
+        raise SystemExit("--optimize-thickness needs --material or --material-file with slab layers")
+
     if args.no_optimize:
         sig1, res, out = sig0, None, None
     else:
@@ -321,8 +373,19 @@ def run(args, log=print) -> RunSummary:
         res = so.optimize_shape(model, sectors, param=args.param, keep_ins=keep, clearance=clearance,
                                 length_scale=args.length_scale, max_iter=args.max_iter,
                                 quad_order=args.quad_order, cell_size=args.cell_size, param_kw=pkw,
-                                verbose=not args.quiet)
+                                verbose=not args.quiet, optimize_thickness=args.optimize_thickness,
+                                thickness_bounds=None if args.thickness_bounds_mm is None
+                                else tuple(1e-3 * b for b in args.thickness_bounds_mm),
+                                max_total_thickness=None if args.max_total_thickness_mm is None
+                                else 1e-3 * args.max_total_thickness_mm,
+                                w_thickness=args.w_thickness, visibility_goals=goals or (),
+                                w_visibility=args.w_visibility, w_rcs=args.w_rcs)
         new_patches = res.model.patches if hasattr(res.model, "patches") else res.model
+        if args.optimize_thickness:
+            material_after = res.sector_materials[0]
+            sig_kw = dict(sig_kw, material=material_after)
+            for st in res.stacks:
+                log(f"optimised stack {st.describe()}")
         # re-evaluate on the readjusted geometry with a fresh quadrature
         sig1 = _sector_sigma(new_patches, freqs, az, el, pols, **sig_kw)
         out = args.output
@@ -345,7 +408,7 @@ def run(args, log=print) -> RunSummary:
             raise SystemExit("--validate-solver po_pec cannot be used with a material")
         log(f"validating with {vs}")
         vkw = dict(sig_kw, solver=vs)
-        v0 = _sector_sigma(patches, freqs, az, el, pols, **vkw)
+        v0 = _sector_sigma(patches, freqs, az, el, pols, **dict(vkw, material=material))
         v1 = v0 if res is None else _sector_sigma(new_patches, freqs, az, el, pols, **vkw)
         validation = dict(solver=vs, bands=_bands(v0, v1), broadband_before=_db(v0.mean()),
                           broadband_after=_db(v1.mean()))
@@ -363,6 +426,35 @@ def run(args, log=print) -> RunSummary:
     if res is not None:
         summary.extra = dict(fairness=res.fairness, g1=res.g1, g2=res.g2)
     summary.solver, summary.material, summary.validation = solver, mat_desc, validation
+    if res is not None and res.thicknesses is not None and args.optimize_thickness:
+        summary.thickness = dict(layers=list(res.thickness_names),
+                                 before_mm=(1e3 * res.thicknesses_before).tolist(),
+                                 after_mm=(1e3 * res.thicknesses).tolist())
+    if radar is not None:
+        from cem_shape_opt import visibility as vis
+
+        rng = args.ranges or sorted(set((args.stealth_range or []) + [10.0, 50.0, 100.0, 200.0, 400.0]))
+        AZ, EL = np.meshgrid(az, el, indexing="ij")
+        kw = dict(unit=args.range_unit, freqs=freqs, az=AZ.ravel(), el=EL.ravel(), pols=pols)
+        rep0 = vis.evaluate_visibility(sig0, radar, rng, **kw)
+        stat = args.visibility_stat
+        text = rep0.table(stat, title=f"Radar visibility, start shape ({stat} RCS over the sector)")
+        summary.visibility = dict(radar=radar.describe(), unit=args.range_unit, before=rep0.to_dict(stat))
+        if res is not None:
+            rep1 = vis.evaluate_visibility(sig1, radar, rng, **kw)
+            text += "\n" + rep1.table(stat, title=f"Radar visibility, optimised ({stat} RCS over the sector)")
+            summary.visibility["after"] = rep1.to_dict(stat)
+            text += (f"\nWorst-aspect R_max: {rep0.worst_rmax('km'):.2f} km / {rep0.worst_rmax('NM'):.2f} NM -> "
+                     f"{rep1.worst_rmax('km'):.2f} km / {rep1.worst_rmax('NM'):.2f} NM")
+        if goals:
+            f = np.asarray(freqs, float)
+            g = goals[0]
+            e0, e1 = g.worst_excess_db(sig0, f), g.worst_excess_db(sig1, f)
+            summary.visibility["goal"] = dict(goal=g.describe(), excess_db_before=e0, excess_db_after=e1,
+                                              met_before=e0 <= 0, met_after=e1 <= 0)
+            text += (f"\nStealth goal: {g.describe()}\n  worst excess over the limit: {e0:+.2f} dB -> {e1:+.2f} dB "
+                     f"({'MET' if e1 <= 0 else 'NOT MET'})")
+        summary.visibility["text"] = text
     return summary
 
 
@@ -389,6 +481,12 @@ def format_table(s: RunSummary) -> str:
         v = s.validation
         lines += block(f"Validation with {_TITLES.get(v['solver'], v['solver'])} (dBsm)", v["bands"],
                        v["broadband_before"], v["broadband_after"])
+    if s.thickness:
+        t = s.thickness
+        lines.append("Layer thickness (mm): " + "; ".join(
+            f"{n} {a:.3f} -> {b:.3f}" for n, a, b in zip(t["layers"], t["before_mm"], t["after_mm"])))
+    if s.visibility:
+        lines.append(s.visibility["text"])
     if s.output:
         lines.append(f"Keep-ins: {'; '.join(s.keep_ins) or 'none'}")
         lines.append(f"Clearance (model units): required {s.clearance:.4g}, before {s.min_clearance_before:.4g}, "
@@ -419,6 +517,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         print("Material presets (--material NAME[:key=value,...]):")
         print(mat.list_presets())
+        return 0
+    if args.list_radars:
+        from cem_shape_opt import visibility as vis
+
+        print("Radar presets (--radar NAME[:key=value,...]; generic illustrative values):")
+        print(vis.list_radars())
         return 0
     _quiet_occ()
     log = (lambda *a, **k: None) if args.quiet else print
