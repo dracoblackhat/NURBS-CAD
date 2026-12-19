@@ -11,8 +11,11 @@ frequency and angle sectors, while
 
 Gradients come from ``jax.value_and_grad`` through the exact NURBS evaluation
 and the PO integral of :mod:`cem_shape_opt.curved_cem`; the optimiser is
-SciPy L-BFGS-B (box bounds = maximum displacement) wrapped in an augmented
-Lagrangian loop for the keep-in constraints.
+a SciPy quasi-Newton method fed by one jitted reverse-mode sweep per
+evaluation: L-BFGS-B (box bounds = maximum displacement, augmented Lagrangian
+for the keep-ins) or SLSQP (keep-ins and exact-C2 edges as true constraints
+with ``jax.jacrev`` Jacobians). See :func:`optimize_shape` (``method=``) and
+:func:`rcs_value_and_grad` for the raw control-point sensitivity dJ/dP.
 
 Design parameterisations (both linear in the design vector, x = x0 + M z)
 -------------------------------------------------------------------------
@@ -39,9 +42,13 @@ Regularisation
 
 Keep-in volumes
 ---------------
-:class:`KeepInSphere`, :class:`KeepInBox` (oriented), :class:`KeepInCylinder`
-and :class:`KeepInPoints` (union of spheres, e.g. sampled from a component
-STEP with :func:`keep_in_from_cad`). Every surface sample point must stay at
+Closed-form ``jax.numpy`` SDFs: :class:`KeepInSphere`, :class:`KeepInBox`
+(oriented), :class:`KeepInCylinder`, :class:`KeepInCapsule`, and
+:class:`KeepInUnion` (hard or smooth union of any of them). Arbitrary
+internal parts: :func:`keep_in_from_cad` samples the part's STEP once into
+an oriented point cloud (:class:`KeepInCloud`, signed plane distance to the
+k nearest points with smooth blending) or a union of spheres
+(:class:`KeepInPoints`); no CAD kernel call inside the loop. Every surface sample point must stay at
 signed distance >= ``clearance`` outside every keep-in. With
 ``ensure_feasible=True`` (default) the final design is pulled back along the
 straight path from the (feasible) start until a denser check grid is clear,
@@ -53,6 +60,8 @@ units (mm for STEP/IGES); ``length_scale`` converts to metres for the EM.
 
 from __future__ import annotations
 
+import csv
+import logging
 import math
 import time
 import warnings
@@ -69,18 +78,26 @@ from .cad_io import CadModel, NurbsPatch, pack_control_points, unpack_control_po
 import jax
 import jax.numpy as jnp
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
     "Sector",
     "KeepInSphere",
     "KeepInBox",
     "KeepInCylinder",
     "KeepInPoints",
+    "KeepInCapsule",
+    "KeepInUnion",
+    "KeepInCloud",
+    "sample_cad_cloud",
     "keep_in_from_cad",
     "FFDParam",
     "DirectParam",
     "ShapeObjective",
     "ShapeOptResult",
     "optimize_shape",
+    "rcs_value_and_grad",
+    "ConstrainedParam",
     "evaluate_sectors",
 ]
 
@@ -174,13 +191,21 @@ def _aggregate_db(sig, s: Sector, floor=1e-30):
 # --------------------------------------------------------------------------
 
 
+def _safe_norm(v):
+    """Euclidean norm along the last axis with a zero (not NaN) gradient at
+    v = 0, e.g. for samples inside a box or on a cylinder axis."""
+    s = jnp.sum(v * v, axis=-1)
+    pos = s > 0
+    return jnp.where(pos, jnp.sqrt(jnp.where(pos, s, 1.0)), 0.0)
+
+
 @dataclass
 class KeepInSphere:
     center: Sequence[float]
     radius: float
 
     def sdf(self, r):
-        return jnp.linalg.norm(r - jnp.asarray(self.center, float), axis=-1) - self.radius
+        return _safe_norm(r - jnp.asarray(self.center, float)) - self.radius
 
 
 @dataclass
@@ -195,7 +220,7 @@ class KeepInBox:
     def sdf(self, r):
         R = jnp.eye(3) if self.rotation is None else jnp.asarray(self.rotation, float)
         q = jnp.abs((r - jnp.asarray(self.center, float)) @ R) - jnp.asarray(self.half_size, float)
-        outside = jnp.linalg.norm(jnp.maximum(q, 0.0) + 1e-300, axis=-1)
+        outside = _safe_norm(jnp.maximum(q, 0.0))
         return outside + jnp.minimum(jnp.max(q, axis=-1), 0.0)
 
 
@@ -211,10 +236,10 @@ class KeepInCylinder:
         h = jnp.linalg.norm(ax)
         ax = ax / h
         t = (r - a) @ ax
-        radial = jnp.linalg.norm(r - a - t[..., None] * ax + 1e-300, axis=-1) - self.radius
+        radial = _safe_norm(r - a - t[..., None] * ax) - self.radius
         axial = jnp.abs(t - 0.5 * h) - 0.5 * h
         q = jnp.stack([radial, axial], -1)
-        return jnp.linalg.norm(jnp.maximum(q, 0.0) + 1e-300, axis=-1) + jnp.minimum(jnp.max(q, -1), 0.0)
+        return _safe_norm(jnp.maximum(q, 0.0)) + jnp.minimum(jnp.max(q, -1), 0.0)
 
 
 @dataclass
@@ -238,25 +263,189 @@ class KeepInPoints:
         return jnp.sqrt(jnp.maximum(best, 1e-300)) - self.radius
 
 
-def keep_in_from_cad(path_or_model, spacing: float, radius: Optional[float] = None) -> KeepInPoints:
-    """Sample a component's CAD surface (STEP/IGES path or CadModel) every
-    ~``spacing`` model units into a :class:`KeepInPoints` keep-in."""
+@dataclass
+class KeepInCapsule:
+    """Cylinder from ``p0`` to ``p1`` with hemispherical ends (exact SDF)."""
+
+    p0: Sequence[float]
+    p1: Sequence[float]
+    radius: float
+
+    def sdf(self, r):
+        a, b = jnp.asarray(self.p0, float), jnp.asarray(self.p1, float)
+        ab = b - a
+        t = jnp.clip(((r - a) @ ab) / jnp.sum(ab * ab), 0.0, 1.0)
+        d = r - a - t[..., None] * ab
+        return _safe_norm(d) - self.radius
+
+
+@dataclass
+class KeepInUnion:
+    """Union of keep-ins as one volume. ``blend`` > 0 (model units) gives a
+    smooth union, -blend * logsumexp(-d_i / blend): fillets the creases
+    between members so the SDF gradient is continuous everywhere. It lies
+    at most blend * log(n_members) inside the exact union (conservative).
+    ``blend`` = 0 is the exact (hard min) union."""
+
+    members: Sequence
+    blend: float = 0.0
+
+    def sdf(self, r):
+        d = jnp.stack([m.sdf(r) for m in self.members])
+        if self.blend <= 0:
+            return jnp.min(d, axis=0)
+        return -self.blend * jax.scipy.special.logsumexp(-d / self.blend, axis=0)
+
+
+@dataclass
+class KeepInCloud:
+    """Keep-in from an oriented point cloud of an arbitrary internal part:
+    surface points ``points`` (N, 3) with outward unit ``normals`` (N, 3),
+    sampled once before optimisation (:func:`keep_in_from_cad`). No CAD
+    kernel call inside the loop.
+
+    d(r) = sum_j w_j (r - q_j) . n_j with
+    w = softmax(-|r - q_j|^2 / (2 tau^2)), tau = ``smooth`` * ``spacing``.
+    The soft weights (gradient of a logsumexp smooth minimum over the
+    point distances) remove the gradient jumps of a hard nearest-point
+    lookup when the nearest neighbour switches.
+
+    Neighbour search: the cloud is split once into kd-tree leaves of
+    ``leaf_size`` points; each query blends over the points of its
+    ``n_leaves`` nearest leaves (about 200 candidates instead of the whole
+    cloud). ``k`` optionally restricts the blend to the k nearest of those
+    (``k`` = 1 is the hard nearest-point plane distance).
+
+    Exact on flat faces, error O(spacing^2 * curvature) on curved ones. Off
+    sharp convex edges / corners it reads up to ~30 % / ~40 % closer than
+    the true distance (safe side). Meant for the clearance band near the part; far away only
+    the sign and rough size matter.
+    """
+
+    points: np.ndarray
+    normals: np.ndarray
+    spacing: float
+    k: Optional[int] = None
+    smooth: float = 0.7
+    leaf_size: int = 32
+    n_leaves: int = 6
+    chunk: int = 8192
+
+    def __post_init__(self):
+        # balanced kd-tree leaves (median splits), built once in NumPy
+        P = np.asarray(self.points, float)
+        leaves = [np.arange(len(P))]
+        while max(len(l) for l in leaves) > self.leaf_size:
+            nxt = []
+            for l in leaves:
+                if len(l) <= self.leaf_size:
+                    nxt.append(l)
+                    continue
+                ax = int(np.argmax(np.ptp(P[l], axis=0)))
+                o = l[np.argsort(P[l, ax], kind="stable")]
+                nxt += [o[: len(o) // 2], o[len(o) // 2 :]]
+            leaves = nxt
+        L = max(len(l) for l in leaves)
+        self._leaf_idx = np.stack([np.concatenate([l, np.full(L - len(l), l[0])]) for l in leaves])
+        self._leaf_pad = np.stack([np.arange(L) >= len(l) for l in leaves])
+        self._centres = np.stack([P[l].mean(0) for l in leaves])
+
+    def sdf(self, r):
+        Q = jnp.asarray(self.points, float)
+        Nrm = jnp.asarray(self.normals, float)
+        C = jnp.asarray(self._centres)
+        c2 = jnp.sum(C * C, -1)
+        leaf_idx, leaf_pad = jnp.asarray(self._leaf_idx), jnp.asarray(self._leaf_pad)
+        m = int(min(self.n_leaves, C.shape[0]))
+        tau2 = (self.smooth * self.spacing) ** 2
+        k = self.k
+
+        def one_chunk(rc):
+            # coarse: nearest leaves by centre (selection only, no gradient)
+            dc2 = jnp.sum(rc * rc, -1)[:, None] - 2.0 * rc @ C.T + c2[None, :]
+            _, li = jax.lax.top_k(-jax.lax.stop_gradient(dc2), m)
+            idx = leaf_idx[li].reshape(rc.shape[0], -1)  # (R, m * L) candidates
+            pad = leaf_pad[li].reshape(rc.shape[0], -1)
+            diff = rc[:, None, :] - Q[idx]
+            dist2 = jnp.where(pad, jnp.inf, jnp.sum(diff * diff, -1))
+            plane = jnp.sum(diff * Nrm[idx], -1)
+            if k is not None and k < dist2.shape[1]:
+                _, kk = jax.lax.top_k(-jax.lax.stop_gradient(dist2), k)
+                dist2 = jnp.take_along_axis(dist2, kk, axis=1)
+                plane = jnp.take_along_axis(plane, kk, axis=1)
+            dmin = jax.lax.stop_gradient(jnp.min(dist2, -1, keepdims=True))
+            w = jax.nn.softmax(-(dist2 - dmin) / (2.0 * tau2), axis=-1)
+            return jnp.sum(w * plane, -1)
+
+        r = jnp.asarray(r)
+        n = r.shape[0]
+        if n <= self.chunk:
+            return one_chunk(r)
+        pad = (-n) % self.chunk
+        rp = jnp.concatenate([r, jnp.zeros((pad, 3), r.dtype)]) if pad else r
+        return jax.lax.map(one_chunk, rp.reshape(-1, self.chunk, 3)).reshape(-1)[:n]
+
+
+def sample_cad_cloud(path_or_model, spacing: float):
+    """Sample the surface of a CAD part (STEP/IGES path or CadModel) about
+    every ``spacing`` model units. Returns (points (N, 3), outward unit
+    normals (N, 3)). Runs the CAD kernel once, outside any optimisation."""
     from .cad_io import load_cad
 
     model = load_cad(path_or_model) if isinstance(path_or_model, str) else path_or_model
-    pts = []
+    pts, nrm = [], []
     for p in model.patches:
-        u, v = _uniform_params(p, 16)
+        u, v = _uniform_params(p, 8)
         S = _eval_np_grid(p, u, v)
-        L = max(np.ptp(S.reshape(-1, 3), axis=0).max(), spacing)
-        n = int(np.clip(math.ceil(L / spacing) * 2, 4, 400))
-        u, v = _uniform_params(p, n)
-        S = _eval_np_grid(p, u, v)
+        Lu = np.linalg.norm(np.diff(S, axis=0), axis=-1).sum(0).max() if S.shape[0] > 1 else 0.0
+        Lv = np.linalg.norm(np.diff(S, axis=1), axis=-1).sum(1).max() if S.shape[1] > 1 else 0.0
+        ku, kv = np.asarray(p.knots_u, float), np.asarray(p.knots_v, float)
+        nu = int(np.clip(math.ceil(Lu / spacing), 2, 2000))
+        nv = int(np.clip(math.ceil(Lv / spacing), 2, 2000))
+        u = ku[0] + (np.arange(nu) + 0.5) * (ku[-1] - ku[0]) / nu
+        v = kv[0] + (np.arange(nv) + 0.5) * (kv[-1] - kv[0]) / nv
+        Bu = _basis_derivs(p.knots_u, p.mults_u, p.degree_u, p.periodic_u, u)
+        Bv = _basis_derivs(p.knots_v, p.mults_v, p.degree_v, p.periodic_v, v)
+        w = np.asarray(p.weights, float)[..., None]
+        e = lambda a, b, X: np.einsum("ai,bj,ijc->abc", a, b, X)
+        Pw = p.ctrlpts * w
+        W, Wu, Wv = e(Bu[0], Bv[0], w), e(Bu[1], Bv[0], w), e(Bu[0], Bv[1], w)
+        S = e(Bu[0], Bv[0], Pw) / W
+        Su = (e(Bu[1], Bv[0], Pw) - Wu * S) / W
+        Sv = (e(Bu[0], Bv[1], Pw) - Wv * S) / W
+        n = np.cross(Su, Sv)
+        ln = np.linalg.norm(n, axis=-1)
+        keep = ln > 1e-12 * max(ln.max(), 1e-300)
         if not getattr(p, "natural", True) and getattr(p, "wires", None):
-            S = S[cc._trim_mask(p, u, v) > 0.5]
-        pts.append(S.reshape(-1, 3))
-    pts = np.concatenate(pts)
-    return KeepInPoints(pts, spacing if radius is None else radius)
+            keep &= cc._trim_mask(p, u, v) > 0.5
+        n = n / np.maximum(ln, 1e-300)[..., None] * (-1.0 if p.reversed else 1.0)
+        pts.append(S[keep])
+        nrm.append(n[keep])
+    pts, nrm = np.concatenate(pts), np.concatenate(nrm)
+    # face orientation of a valid solid already points out; guard against
+    # shells written inside-out
+    if np.sum((pts - pts.mean(0)) * nrm) < 0:
+        nrm = -nrm
+    return pts, nrm
+
+
+def keep_in_from_cad(path_or_model, spacing: float, radius: Optional[float] = None, kind: str = "cloud",
+                     k: Optional[int] = None, smooth: float = 0.7):
+    """Keep-in for an arbitrary internal part (STEP/IGES path or CadModel),
+    sampled once every ~``spacing`` model units.
+
+    ``kind="cloud"`` (default): :class:`KeepInCloud`, signed plane distance
+    to the nearest oriented surface points with smooth blending (``k``).
+    ``kind="spheres"``: :class:`KeepInPoints`, union of spheres of
+    ``radius`` (default ``spacing``) around the samples; inflates the part
+    by about the radius.
+    """
+    pts, nrm = sample_cad_cloud(path_or_model, spacing)
+    if kind == "cloud":
+        return KeepInCloud(pts, nrm, float(spacing), k=k, smooth=smooth)
+    if kind == "spheres":
+        return KeepInPoints(pts, spacing if radius is None else radius)
+    raise ValueError("kind must be 'cloud' or 'spheres'")
 
 
 def _keep_in_sdf(keep_ins, r):
@@ -344,14 +533,24 @@ class _PointSet:
     reversed: bool
 
 
-def _make_grid(patches, offsets, n_per_span):
+def _make_grid(patches, offsets, n_per_span, include_ends=False):
+    """Uniform midpoint grid, ``n_per_span`` samples per knot span in u and
+    v. ``include_ends`` adds samples exactly on the patch boundaries of
+    non-periodic directions (zero integration weight), so nothing between
+    the last midpoint and a patch edge goes unsampled."""
     out = []
     for p, off in zip(patches, offsets):
         u, v = _uniform_params(p, n_per_span)
-        Bu = _basis_derivs(p.knots_u, p.mults_u, p.degree_u, p.periodic_u, u)
-        Bv = _basis_derivs(p.knots_v, p.mults_v, p.degree_v, p.periodic_v, v)
         du = np.repeat(np.diff(np.asarray(p.knots_u, float)) / n_per_span, n_per_span)
         dv = np.repeat(np.diff(np.asarray(p.knots_v, float)) / n_per_span, n_per_span)
+        if include_ends and not p.periodic_u:
+            u = np.concatenate([[p.knots_u[0]], u, [p.knots_u[-1]]])
+            du = np.concatenate([[0.0], du, [0.0]])
+        if include_ends and not p.periodic_v:
+            v = np.concatenate([[p.knots_v[0]], v, [p.knots_v[-1]]])
+            dv = np.concatenate([[0.0], dv, [0.0]])
+        Bu = _basis_derivs(p.knots_u, p.mults_u, p.degree_u, p.periodic_u, u)
+        Bv = _basis_derivs(p.knots_v, p.mults_v, p.degree_v, p.periodic_v, v)
         mask = np.ones((len(u), len(v)))
         if not getattr(p, "natural", True) and getattr(p, "wires", None):
             mask = cc._trim_mask(p, u, v)
@@ -762,9 +961,10 @@ class ShapeObjective:
 
     def __init__(self, model, sectors: Sequence[Sector], param: _LinearParam,
                  keep_ins=(), clearance=0.0, length_scale=1.0,
-                 w_fair=1.0, w_g1=100.0, w_g2=1.0,
+                 w_fair=1.0, w_g1=1e4, w_g2=10.0,
                  quad_order=6, cell_size=0.5, shadow_width=0.02, max_elements=2**23,
-                 constraint_samples_per_span=16, edge_samples=16, fair_samples_per_span=4):
+                 constraint_samples_per_span=16, edge_samples=16, fair_samples_per_span=4,
+                 sampling_margin=True, w_volume=0.0):
         self.patches = list(getattr(model, "patches", model))
         self.model = model
         self.sectors = list(sectors)
@@ -789,9 +989,30 @@ class ShapeObjective:
         self.fair_ref = float(self._bending(jnp.asarray(x0), None)) or 1.0
 
         # keep-in grid and dense check grid
-        self.cgrid = _make_grid(self.patches, offsets, constraint_samples_per_span)
-        self.check_grid = _make_grid(self.patches, offsets, 3 * constraint_samples_per_span)
+        # Keep-in SDF sampling: dense uniform (u, v) grids including the patch
+        # edges, independent of the (sparser, edge-avoiding) Gauss-Legendre
+        # quadrature nodes of the PO integral.
+        self.constraint_samples_per_span = int(constraint_samples_per_span)
+        self.cgrid = _make_grid(self.patches, offsets, constraint_samples_per_span, include_ends=True)
+        self.check_grid = _make_grid(self.patches, offsets, 3 * constraint_samples_per_span, include_ends=True)
         self.cscale = max(self.clearance, 1e-3 * self.Lref)
+        self.w_volume = float(w_volume)
+        self.vol0 = float(self.volume(jnp.asarray(x0))) or 1.0
+        # The optimiser only sees the surface at the sample points. A keep-in
+        # corner between two samples can be closer than either sample says, so
+        # the optimisation grid uses a clearance padded by the worst case for
+        # the initial sample spacing s: sqrt(c^2 + (s/2)^2) - c.
+        self.clear_opt = self.clearance
+        self.sample_spacing = 0.0
+        if self.keep_ins and sampling_margin:
+            sp = 0.0
+            for g in self.cgrid:
+                S = np.asarray(_grid_eval(jnp.asarray(x0), g, second=False)[0])
+                du = np.linalg.norm(np.diff(S, axis=0), axis=-1).max() if S.shape[0] > 1 else 0.0
+                dv = np.linalg.norm(np.diff(S, axis=1), axis=-1).max() if S.shape[1] > 1 else 0.0
+                sp = max(sp, math.hypot(du, dv))
+            self.clear_opt = math.hypot(self.clearance, 0.5 * sp)
+            self.sample_spacing = sp
 
         # shared edges
         topo = _analyse_topology(self.patches, offsets, x0)
@@ -828,11 +1049,11 @@ class ShapeObjective:
     def fairness(self, x):
         return self._bending(x, jnp.asarray(self.param.x0)) / self.fair_ref
 
-    def _edge_metrics(self, x):
+    def _edge_metrics(self, x, only=None):
         """Per-sample |nA x nB|^2 and (L * curvature jump)^2 (max over three
         tangent directions) on all shared edges."""
         g1s, g2s = [], []
-        for pa, pb, along in self.edge_sets:
+        for pa, pb, along in (self.edge_sets if only is None else [self.edge_sets[i] for i in only]):
             A = _pts_eval(x, pa)
             B = _pts_eval(x, pb)
             nA = _unit_normal(A[1], A[2], pa.reversed)
@@ -848,6 +1069,38 @@ class ShapeObjective:
             jumps = jnp.stack(jumps, -1) * self.Lref
             g2s.append(jnp.max(jumps**2, -1))
         return jnp.concatenate(g1s), jnp.concatenate(g2s)
+
+    def seam_constraints(self, x, g1_tol_deg=0.1, g2_tol=0.05):
+        """Strict seam continuity as inequalities (>= 0 feasible), two per
+        shared edge that is not already held exactly C2:
+        1 - mean(excess sin^2 normal angle) / sin^2(g1_tol_deg) and
+        1 - mean(excess (Lref * curvature jump)^2) / g2_tol^2, where excess
+        is the increase over the initial model at each edge sample."""
+        held = {i for i, _ in self.c2_edges}
+        out, off = [], 0
+        t1, t2 = math.sin(math.radians(g1_tol_deg)) ** 2, g2_tol**2
+        for i, (pa, _, _) in enumerate(self.edge_sets):
+            n = pa.B[0].shape[0]
+            if i not in held:
+                m1, m2 = self._edge_metrics(x, only=[i])
+                e1 = jnp.mean(jnp.maximum(m1 - jnp.asarray(self.g1_0[off : off + n]), 0.0))
+                e2 = jnp.mean(jnp.maximum(m2 - jnp.asarray(self.g2_0[off : off + n]), 0.0))
+                out += [1.0 - e1 / t1, 1.0 - e2 / t2]
+            off += n
+        return jnp.stack(out) if out else jnp.zeros((0,))
+
+    def volume(self, x):
+        """Enclosed volume (model units^3) by the divergence theorem,
+        (1/3) sum r . (r_u x r_v) du dv on the constraint grid."""
+        V = 0.0
+        for g in self.cgrid:
+            S, Su, Sv = _grid_eval(x, g, second=False)
+            f = jnp.sum(S * jnp.cross(Su, Sv), -1) * jnp.asarray(g.area * g.mask)
+            V = V + (-1.0 if g.reversed else 1.0) * jnp.sum(f)
+        return V / 3.0
+
+    def volume_ratio(self, x):
+        return self.volume(x) / self.vol0 - 1.0
 
     def c2_edge_residual(self, x, edges=None):
         """Linear residual [S_A - S_B, dA - a dB, ddA - a^2 ddB] (cross-edge
@@ -892,11 +1145,12 @@ class ShapeObjective:
     def keep_in_h(self, x, grid=None):
         """Normalised constraint values h = (clearance - sdf) / scale on the
         sample grid; feasible where h <= 0 (masked samples give -1)."""
+        c = self.clear_opt if grid is None else self.clearance
         grid = self.cgrid if grid is None else grid
         hs = []
         for g in grid:
             S = _grid_eval(x, g, second=False)[0].reshape(-1, 3)
-            h = (self.clearance - _keep_in_sdf(self.keep_ins, S)) / self.cscale
+            h = (c - _keep_in_sdf(self.keep_ins, S)) / self.cscale
             hs.append(jnp.where(jnp.asarray(g.mask.ravel()) > 0.5, h, -1.0))
         return jnp.concatenate(hs)
 
@@ -905,7 +1159,7 @@ class ShapeObjective:
         (model units)."""
         if not self.keep_ins:
             return float("inf")
-        h = self.keep_in_h(jnp.asarray(x), self.check_grid if dense else self.cgrid)
+        h = self.keep_in_h(jnp.asarray(x), self.check_grid if dense else list(self.cgrid))
         return float(self.clearance - jnp.max(h) * self.cscale)
 
     # -- assembled loss ----------------------------------------------------
@@ -915,19 +1169,80 @@ class ShapeObjective:
         w = jnp.asarray([s.weight for s in self.sectors])
         out = dict(rcs=jnp.sum(w * rcs) / jnp.sum(w), sector_db=rcs, fair=self.fairness(x))
         out["g1"], out["g2"] = self.continuity(x)
+        # constraint monitors (model units / relative), logged every iteration
+        if self.keep_ins:
+            out["_h"] = self.keep_in_h(x)  # reused by the augmented-Lagrangian loss
+            out["viol"] = jnp.max(jnp.maximum(out["_h"], 0.0)) * self.cscale
+        else:
+            out["viol"] = 0.0
+        out["dvol"] = self.volume_ratio(x)
         return x, out
 
-    def loss(self, z, lam, mu):
+    def objective(self, z):
+        """Scalar objective without keep-in terms: weighted sector dB change
+        + fairness + G1/G2 penalties. Pure jax.numpy from z to the scalar."""
         x, t = self.terms(z)
         L = t["rcs"] + self.w_fair * t["fair"] + self.w_g1 * t["g1"] + self.w_g2 * t["g2"]
+        if self.w_volume > 0:
+            L = L + self.w_volume * self.volume_ratio(x) ** 2
         sb = getattr(self.param, "soft_bounds", None)
         if sb is not None:
             zb = self.param.base_z(z)
             L = L + 1e3 * jnp.sum(jnp.maximum(zb - sb[1], 0.0) ** 2 + jnp.maximum(sb[0] - zb, 0.0) ** 2)
+        return L, (x, t)
+
+    def loss(self, z, lam, mu):
+        """Augmented-Lagrangian loss used with L-BFGS-B."""
+        L, (x, t) = self.objective(z)
         if self.keep_ins:
-            h = self.keep_in_h(x)
+            h = t.pop("_h")
             L = L + jnp.sum(jnp.maximum(lam + mu * h, 0.0) ** 2 - lam**2) / (2.0 * mu)
         return L, t
+
+    def keep_in_ks(self, x, rho=200.0):
+        """One smooth constraint value per keep-in volume: the
+        Kreisselmeier-Steinhauser (log-sum-exp) upper bound of
+        max_i h_i over the surface samples, h = (clearance - sdf) / scale.
+        Feasible where <= 0; conservative by at most log(n_samples) / rho."""
+        S, m = [], []
+        for g in self.cgrid:
+            S.append(_grid_eval(x, g, second=False)[0].reshape(-1, 3))
+            m.append(jnp.asarray(g.mask.ravel()) > 0.5)
+        S, m = jnp.concatenate(S), jnp.concatenate(m)
+        out = []
+        for k in self.keep_ins:
+            h = jnp.where(m, (self.clear_opt - k.sdf(S)) / self.cscale, -jnp.inf)
+            out.append(jax.scipy.special.logsumexp(rho * h) / rho)
+        return jnp.stack(out)
+
+    # -- jitted reverse-mode AD entry points --------------------------------
+    def make_value_and_grad(self):
+        """``f(z, lam, mu) -> ((loss, terms), dloss/dz)``: one jitted forward
+        + one reverse sweep through parameterisation, NURBS evaluation,
+        normals, Jacobians, PO quadrature and loss."""
+        return jax.jit(jax.value_and_grad(self.loss, has_aux=True))
+
+    def make_objective_and_grad(self):
+        """Jitted ``f(z) -> ((objective, terms), grad)`` (no keep-in terms)."""
+        def f(z):
+            L, (_, t) = self.objective(z)
+            t.pop("_h", None)
+            return L, t
+
+        return jax.jit(jax.value_and_grad(f, has_aux=True))
+
+    def make_constraints_and_jac(self, rho=200.0):
+        """Jitted ``c(z) -> (c, dc/dz)`` with c = -KS >= 0 per keep-in
+        (reverse mode, one sweep per keep-in volume)."""
+        def c(z):
+            v = -self.keep_in_ks(self.param.x_of(z), rho)
+            return v, v
+
+        def both(z):
+            J, v = jax.jacrev(c, has_aux=True)(z)
+            return v, J
+
+        return jax.jit(both)
 
 
 def _normal_curv(D, n, d):
@@ -965,6 +1280,12 @@ class ShapeOptResult:
     feasibility_scale: float  # 1 = optimiser result used unchanged
     history: List[dict] = field(default_factory=list)
     scipy_results: List[object] = field(default_factory=list)
+    method: str = "L-BFGS-B"
+    volume_change: float = 0.0  # V/V0 - 1
+    iterations: List[dict] = field(default_factory=list)  # per quasi-Newton step
+    al_log: List[dict] = field(default_factory=list)  # augmented-Lagrangian outer stages
+    initial_feasible: bool = True  # start shape met the keep-in clearance
+    step_path: Optional[str] = None
 
     @property
     def reduction_db(self) -> np.ndarray:
@@ -991,6 +1312,88 @@ def evaluate_sectors(model, sectors, length_scale=1.0, x=None, quad=None, order=
     ])
 
 
+def rcs_value_and_grad(model, sectors: Sequence[Sector], length_scale: float = 1.0,
+                       shadow_width: float = 0.02, quad=None, order: int = 6, cell_size: float = 0.5,
+                       max_elements: int = 2**23):
+    """Jitted ``f(P) -> (J, dJ/dP)`` for the packed control points P (N, 3).
+
+    J is the weighted mean of the sector aggregates in dBsm. The whole path
+    P -> r(u,v), n(u,v), |r_u x r_v| -> PO Gauss-Legendre quadrature -> J is
+    jax.numpy, so dJ/dP is the exact reverse-mode sensitivity from a single
+    backward pass. Returns ``(f, P0)``.
+    """
+    patches = getattr(model, "patches", model)
+    P0, _ = pack_control_points(patches)
+    if quad is None:
+        f_max = max(float(np.max(s.freqs)) for s in sectors)
+        quad = cc.build_quadrature(patches, f_max, order=order, cell_size=cell_size, length_scale=length_scale)
+    vecs = [_sector_vectors(s) for s in sectors]
+    w = jnp.asarray([s.weight for s in sectors])
+
+    def J(P):
+        geom = cc.surface_geometry(P, quad)
+        db = jnp.stack([_aggregate_db(_sector_sigma(geom, s, v, shadow_width, max_elements), s)
+                        for s, v in zip(sectors, vecs)])
+        return jnp.sum(w * db) / jnp.sum(w)
+
+    f = jax.jit(jax.value_and_grad(J))
+    f.loss = jax.jit(J)  # the plain scalar loss, e.g. for jax.test_util.check_grads
+    return f, P0
+
+
+class _IterLog:
+    """Per-iteration convergence log shared by both backends.
+
+    ``record`` is called at every function evaluation, ``step`` once per
+    accepted quasi-Newton iterate (SciPy callback). Each step logs the
+    iteration count, objective, ||grad J|| (w.r.t. the normalised design
+    vector), the keep-in constraint violation (model units, against the
+    padded clearance of the optimisation grid) and the relative volume
+    error, to ``logging`` (INFO), stdout if ``verbose``, and ``log_path``
+    (CSV) if given."""
+
+    FIELDS = ("iter", "stage", "evals", "objective", "grad_norm", "constraint_violation",
+              "volume_error", "rcs_db", "fair", "g1", "g2", "t")
+
+    def __init__(self, t0, callback=None, verbose=False, log_path=None):
+        self.t0, self.callback, self.verbose, self.log_path = t0, callback, verbose, log_path
+        self.history: List[dict] = []
+        self.iterations: List[dict] = []
+        self._by_z: Dict[bytes, dict] = {}
+        if log_path:
+            with open(log_path, "w", newline="") as f:
+                csv.writer(f).writerow(self.FIELDS)
+
+    def record(self, zz, stage, L, t, g):
+        rec = dict(stage=stage, loss=float(L), objective=float(L), grad_norm=float(np.linalg.norm(g)),
+                   constraint_violation=float(t["viol"]), volume_error=float(t["dvol"]),
+                   rcs_db=float(t["rcs"]), fair=float(t["fair"]), g1=float(t["g1"]), g2=float(t["g2"]),
+                   t=time.time() - self.t0)
+        self.history.append(rec)
+        if len(self._by_z) > 256:
+            self._by_z.clear()
+        self._by_z[np.asarray(zz).tobytes()] = rec
+        return rec
+
+    def step(self, zz):
+        if not self.history:
+            return
+        rec = self._by_z.get(np.asarray(zz).tobytes(), self.history[-1])
+        it = dict(rec, iter=len(self.iterations) + 1, evals=len(self.history))
+        self.iterations.append(it)
+        msg = (f"it {it['iter']:4d} [stage {it['stage']}]  J {it['objective']:+.5f}  |grad J| {it['grad_norm']:.3e}  "
+               f"viol {it['constraint_violation']:.3e}  dV/V {it['volume_error']:+.2e}  "
+               f"rcs {it['rcs_db']:+.3f} dB  fair {it['fair']:.2e}  {it['t']:.1f}s")
+        logger.info(msg)
+        if self.verbose:
+            print(msg)
+        if self.log_path:
+            with open(self.log_path, "a", newline="") as f:
+                csv.writer(f).writerow([it[k] for k in self.FIELDS])
+        if self.callback is not None:
+            self.callback(it)
+
+
 def optimize_shape(
     model,
     sectors: Sequence[Sector],
@@ -999,22 +1402,41 @@ def optimize_shape(
     clearance: float = 0.0,
     length_scale: float = 1.0,
     max_iter: int = 100,
+    method: str = "L-BFGS-B",
     al_iters: int = 6,
     mu0: float = 10.0,
     feas_tol: float = 1e-3,
+    violation_tol: Optional[float] = None,
+    mu_growth: float = 10.0,
+    mu_max: float = 1e6,
+    constraint_samples_per_span: int = 16,
+    require_feasible_start: bool = False,
+    sufficient_decrease: float = 0.25,
+    inner_gtol: float = 1e-5,
     ensure_feasible: bool = True,
     w_fair: float = 1.0,
-    w_g1: float = 100.0,
-    w_g2: float = 1.0,
+    w_g1: float = 1e4,
+    w_g2: float = 10.0,
     shadow_width: float = 0.02,
     quad_order: int = 6,
     cell_size: float = 0.5,
     max_elements: int = 2**23,
     step_frac: float = 0.05,
     exact_c2_edges: bool = True,
+    ks_rho: float = 200.0,
+    fair_max: Optional[float] = None,
+    fix_volume: bool = False,
+    w_volume: Optional[float] = None,
+    strict_seams: bool = True,
+    seam_g1_tol_deg: float = 0.1,
+    seam_g2_tol: float = 0.05,
+    disp_bounds: Optional[Tuple] = None,
+    ftol: float = 1e-7,
     param_kw: Optional[dict] = None,
     callback: Optional[Callable[[dict], None]] = None,
     verbose: bool = False,
+    log_path: Optional[str] = None,
+    export_path: Optional[str] = None,
 ) -> ShapeOptResult:
     """Minimise weighted sector backscatter (dB, relative to the start) of a
     NURBS model subject to keep-in clearance and smoothness.
@@ -1022,10 +1444,66 @@ def optimize_shape(
     ``param``: "ffd", "direct" (normal offsets), "direct_xyz", or a
     :class:`FFDParam` / :class:`DirectParam` instance (``param_kw`` is
     passed to the constructor for string choices).
-    ``max_iter``: total L-BFGS-B iterations, split over the augmented
-    Lagrangian stages when there are keep-ins.
-    Returns a :class:`ShapeOptResult`; ``result.export_step(path)`` writes
-    the readjusted CAD.
+    ``method``: SciPy quasi-Newton driver, both fed by one jitted
+    ``jax.value_and_grad`` (reverse-mode AD) call per evaluation:
+
+    * ``"L-BFGS-B"`` (default): limited-memory BFGS with box bounds;
+      keep-ins through an augmented Lagrangian (``al_iters`` stages,
+      ``max_iter`` split over them); exact-C2 edges through a null-space
+      reparameterisation. Scales to thousands of design variables.
+    * ``"SLSQP"``: dense SQP with true constraints: box bounds, one
+      KS-aggregated inequality per keep-in volume (``ks_rho``), linear
+      equalities for exact-C2 edges, and optionally ``fair_max`` (hard cap
+      on the bending-energy ratio). Constraint Jacobians come from
+      ``jax.jacrev``. Best below ~1000 design variables.
+
+    Augmented Lagrangian (L-BFGS-B with keep-ins). With
+    g_i = (c_min - d_i) / s at every surface sample (d_i signed distance to
+    the keep-ins, s = max(clearance, 1e-3 * model size) a fixed scale that
+    makes mu dimensionless), each outer stage minimises
+
+        L_A = J_rcs + J_smooth + 1/(2 mu) sum_i (max(0, lam_i + mu g_i)^2 - lam_i^2)
+
+    with lam, mu fixed (inner L-BFGS-B, at most max_iter / ``al_iters``
+    iterations, projected-gradient tolerance ``inner_gtol``). Then
+    v_max = max_i max(0, c_min - d_i) is measured in model units:
+    v_max <= ``violation_tol`` (default ``feas_tol`` * s) with a converged
+    inner solve stops; v_max <= ``sufficient_decrease`` * previous v_max
+    updates lam_i <- max(0, lam_i + mu g_i) and keeps mu; otherwise
+    mu <- min(``mu_growth`` * mu, ``mu_max``) and lam is kept (at the cap
+    the multipliers are updated instead). ``mu0`` starts mu, lam starts
+    at 0. The stages are in ``result.al_log``.
+
+    Keep-in sampling: the SDF is evaluated on a uniform (u, v) grid of
+    ``constraint_samples_per_span`` samples per knot span plus the patch
+    edges (not on the PO quadrature nodes), the clearance is padded for the
+    sample spacing, and the result is re-checked on a 3x denser grid. The
+    start shape is checked first: if it violates the clearance a warning is
+    issued (``require_feasible_start=True`` raises instead) and
+    ``result.initial_feasible`` is False.
+
+    ``fix_volume``: hold the enclosed volume. SLSQP: nonlinear equality
+    V/V0 - 1 = 0. L-BFGS-B: penalty ``w_volume`` * (V/V0 - 1)^2 (default
+    1e5 when ``fix_volume``). ``strict_seams`` (SLSQP): shared edges that
+    are not parametrically C2 (those are held exactly) get G1/G2 inequality
+    constraints: mean normal-angle growth <= ``seam_g1_tol_deg`` and mean
+    curvature-jump growth x Lref <= ``seam_g2_tol``. L-BFGS-B folds the same
+    quantities into the objective with ``w_g1`` / ``w_g2``.
+    ``disp_bounds`` = (lo, hi): box bounds on the design displacements in
+    model units (scalars or one value per design variable), tightening the
+    parameterisation's own +-max_disp. For ``DirectParam(mode="normal")``
+    lo/hi are inward/outward limits of each control point.
+    Convergence log: every quasi-Newton iteration records iteration count,
+    objective, ||grad J||, constraint violation and volume error in
+    ``result.iterations`` (also sent to ``logging`` at INFO, printed with
+    ``verbose``, written as CSV to ``log_path``, and passed to
+    ``callback``). ``result.history`` has the same fields per function
+    evaluation (line-search trials included).
+
+    Returns a :class:`ShapeOptResult`. The optimised control points are
+    written back into the NURBS patches (``result.model``);
+    ``export_path`` (or ``result.export_step(path)``) rebuilds the B-Rep
+    and writes the STEP file.
     """
     patches = list(getattr(model, "patches", model))
     if isinstance(param, str):
@@ -1038,18 +1516,55 @@ def optimize_shape(
             param = DirectParam(patches, mode="xyz", **kw)
         else:
             raise ValueError(param)
+    if disp_bounds is not None:
+        lo = np.broadcast_to(np.asarray(disp_bounds[0], float) / param.max_disp, (param.n,))
+        hi = np.broadcast_to(np.asarray(disp_bounds[1], float) / param.max_disp, (param.n,))
+        if np.any(lo > hi):
+            raise ValueError("disp_bounds: lower bound above upper bound")
+        param.lower, param.upper = np.maximum(param.lower, lo), np.minimum(param.upper, hi)
+        if np.any(param.lower > 0) or np.any(param.upper < 0):
+            raise ValueError("disp_bounds must contain zero displacement (the starting shape)")
+    is_slsqp = method.lower() == "slsqp"
+    if w_volume is None:
+        w_volume = 1e5 if (fix_volume and not is_slsqp) else 0.0
     obj = ShapeObjective(patches, sectors, param, keep_ins, clearance, length_scale, w_fair, w_g1, w_g2,
-                         quad_order, cell_size, shadow_width, max_elements)
+                         quad_order, cell_size, shadow_width, max_elements, w_volume=w_volume,
+                         constraint_samples_per_span=constraint_samples_per_span)
+    # initial feasibility: a start that already clears the keep-ins converges
+    # far faster than one the optimiser first has to push out of them
+    clear0 = obj.min_clearance(jnp.asarray(param.x0))
+    initial_feasible = (not obj.keep_ins) or clear0 >= obj.clearance - 1e-9 * obj.Lref
+    if obj.keep_ins:
+        logger.info("keep-in sampling: %d samples/span (spacing <= %.3g), check grid %d/span; "
+                    "initial min clearance %.4g (required %.4g)", obj.constraint_samples_per_span,
+                    obj.sample_spacing, 3 * obj.constraint_samples_per_span, clear0, obj.clearance)
+    if not initial_feasible:
+        msg = (f"initial shape violates the keep-in clearance: min clearance {clear0:.4g} < required "
+               f"{obj.clearance:.4g} (model units; negative = intersecting). Expect slow convergence and no "
+               f"feasibility guarantee; enlarge the start shape or shrink the keep-in / clearance.")
+        if require_feasible_start:
+            raise ValueError(msg)
+        warnings.warn(msg)
+    method = {"l-bfgs-b": "L-BFGS-B", "lbfgsb": "L-BFGS-B", "slsqp": "SLSQP"}.get(method.lower())
+    if method is None:
+        raise ValueError("method must be 'L-BFGS-B' or 'SLSQP'")
     obj.c2_edges = obj._detect_c2_edges() if exact_c2_edges else []
+    lin_bounds = None
     if obj.c2_edges:
         base = param
         G = np.asarray(jax.jacfwd(lambda zz: obj.c2_edge_residual(base.x_of(zz)))(jnp.zeros(base.n)))
         param = ConstrainedParam(base, G)
         obj.param = param
+        if method == "SLSQP":
+            # SLSQP keeps the base box bounds exactly, as linear inequalities
+            # lower <= Z y <= upper, instead of the stiff penalty.
+            lin_bounds = (param.Z, *param.soft_bounds)
+            param.soft_bounds = None
+            param.lower, param.upper = -np.full(param.n, np.inf), np.full(param.n, np.inf)
         if verbose:
             print(f"exact C2 on {len(obj.c2_edges)} shared edge(s): {base.n} -> {param.n} design variables")
     t0 = time.time()
-    vg = jax.jit(jax.value_and_grad(obj.loss, has_aux=True))
+    vg = obj.make_value_and_grad()
     h_fn = jax.jit(obj.keep_in_h) if obj.keep_ins else None
     x0j = jnp.asarray(param.x0)
     # L-BFGS-B takes a unit first step; measure the design in units of
@@ -1059,61 +1574,76 @@ def optimize_shape(
     bounds = list(zip(param.lower * k, param.upper * k))
     n_h = int(obj.keep_in_h(x0j).shape[0]) if obj.keep_ins else 1
     lam = jnp.zeros(n_h)
-    mu = float(mu0)
-    history, results = [], []
+    mu = min(float(mu0), float(mu_max))
+    al_log: List[dict] = []
+    v_tol = float(violation_tol) if violation_tol is not None else feas_tol * obj.cscale
+    log = _IterLog(t0, callback, verbose, log_path)
+    history, results = log.history, []
     stages = al_iters if obj.keep_ins else 1
-    per_stage = max(1, int(math.ceil(max_iter / stages)))
+    if method == "SLSQP":
+        stages = 0
+        extra = dict(fix_volume=fix_volume, seams=(seam_g1_tol_deg, seam_g2_tol) if strict_seams else None)
+        z = _run_slsqp(obj, param, k, bounds, lin_bounds, max_iter, ks_rho, fair_max, ftol,
+                       log, results, extra)
+    per_stage = max(1, int(math.ceil(max_iter / max(stages, 1))))
     prev_viol = np.inf
 
     for stage in range(stages):
         def fun(zz):
             (L, t), g = vg(jnp.asarray(zz) / k, lam, mu)
-            g = g / k
-            rec = dict(stage=stage, loss=float(L), rcs_db=float(t["rcs"]), fair=float(t["fair"]),
-                       g1=float(t["g1"]), g2=float(t["g2"]), t=time.time() - t0)
-            history.append(rec)
-            return float(L), np.asarray(g, dtype=float)
+            g = np.asarray(g, dtype=float)
+            log.record(zz, stage, L, t, g)
+            return float(L), g / k
 
-        def cb(zz):
-            if callback is not None:
-                callback(history[-1])
-            if verbose:
-                r = history[-1]
-                print(f"[{r['stage']}] it {len(history):4d}  loss {r['loss']:+.4f}  rcs {r['rcs_db']:+.3f} dB  "
-                      f"fair {r['fair']:.2e}  g1 {r['g1']:.1e}  g2 {r['g2']:.1e}  {r['t']:.1f}s")
-
-        res = scipy.optimize.minimize(fun, z, jac=True, method="L-BFGS-B", bounds=bounds, callback=cb,
-                                      options=dict(maxiter=per_stage, maxcor=20))
+        # 1. inner solve: lambda, mu fixed; L-BFGS-B until the projected
+        #    gradient converges (or the stage's iteration budget runs out)
+        res = scipy.optimize.minimize(fun, z, jac=True, method="L-BFGS-B", bounds=bounds, callback=log.step,
+                                      options=dict(maxiter=per_stage, maxcor=20, gtol=inner_gtol))
         results.append(res)
         z = np.asarray(res.x)
         if not obj.keep_ins:
             z = z / k
             break
+        # 2. max violation v_max = max_i max(0, g_i), g = c_min - d (model units)
         h = h_fn(param.x_of(jnp.asarray(z) / k))
-        viol = float(jnp.max(jnp.maximum(h, 0.0)))
-        lam = jnp.maximum(lam + mu * h, 0.0)
+        v_max = float(jnp.max(jnp.maximum(h, 0.0))) * obj.cscale
+        rec = dict(stage=stage, v_max=v_max, mu=mu, lam_max=float(jnp.max(lam)), inner_iters=int(res.nit),
+                   inner_converged=bool(res.success), n_active=int(jnp.sum(lam + mu * h > 0)))
+        if v_max <= v_tol and res.success:
+            rec["action"] = "converged"
+        elif v_max <= sufficient_decrease * prev_viol or v_max <= v_tol:
+            # 3a. violation dropped well: shift the boundary, same stiffness
+            lam = jnp.maximum(lam + mu * h, 0.0)
+            rec["action"] = "update_multipliers"
+        elif mu >= mu_max:
+            # stalled at the stiffness cap: a larger mu would only wreck the
+            # conditioning of the line search, so move the multipliers instead
+            lam = jnp.maximum(lam + mu * h, 0.0)
+            rec["action"] = "update_multipliers_mu_capped"
+        else:
+            # 3b. stalled: stiffen the penalty (capped), multipliers unchanged
+            mu = min(mu * mu_growth, mu_max)
+            rec["action"] = "increase_mu"
+        al_log.append(rec)
+        msg = (f"AL outer {stage}: v_max {v_max:.3e}  mu {rec['mu']:g}  max lambda {rec['lam_max']:.3e}  "
+               f"active {rec['n_active']}  inner its {rec['inner_iters']}  -> {rec['action']}")
+        logger.info(msg)
         if verbose:
-            print(f"  AL stage {stage}: max violation {viol * obj.cscale:.3g} (model units), mu {mu:g}")
-        if viol <= feas_tol and res.success:
+            print(msg)
+        if rec["action"] == "converged":
             break
-        if viol > 0.25 * prev_viol:
-            mu *= 10.0
-        prev_viol = viol
-    if obj.keep_ins:
+        prev_viol = v_max
+    if obj.keep_ins and method != "SLSQP":
         z = z / k
 
     # never intrude: pull back towards the (feasible) start if needed
     scale = 1.0
-    clear0 = obj.min_clearance(x0j)
     if obj.keep_ins and ensure_feasible:
         def ok(s):
             return obj.min_clearance(param.x_of(jnp.asarray(z * s))) >= obj.clearance - 1e-9 * obj.Lref
 
         if not ok(1.0):
-            if clear0 < obj.clearance:
-                warnings.warn("initial shape already violates the keep-in clearance; cannot guarantee "
-                              "feasibility by pull-back")
-            else:
+            if initial_feasible:
                 a, b = 0.0, 1.0
                 for _ in range(30):
                     m = 0.5 * (a + b)
@@ -1128,10 +1658,83 @@ def optimize_shape(
     before = evaluate_sectors(patches, sectors, x=param.x0, quad=obj.quad, max_elements=max_elements)
     after = evaluate_sectors(patches, sectors, x=x, quad=obj.quad, max_elements=max_elements)
     new_model = unpack_control_points(model, x, param.layout)
-    return ShapeOptResult(
+    out = ShapeOptResult(
         model=new_model, x0=param.x0, x=x, z=z,
         sector_db_before=before, sector_db_after=after,
         min_clearance_before=clear0, min_clearance_after=obj.min_clearance(jnp.asarray(x)),
         fairness=float(t["fair"]), g1=float(t["g1"]), g2=float(t["g2"]),
-        feasibility_scale=scale, history=history, scipy_results=results,
+        feasibility_scale=scale, history=history, scipy_results=results, method=method,
+        volume_change=float(obj.volume_ratio(jnp.asarray(x))), iterations=log.iterations, al_log=al_log,
+        initial_feasible=bool(initial_feasible),
     )
+    if export_path:
+        out.export_step(export_path)
+        out.step_path = str(export_path)
+        logger.info("optimised control points written to %s", export_path)
+    return out
+
+
+def _run_slsqp(obj, param, k, bounds, lin_bounds, max_iter, ks_rho, fair_max, ftol,
+               log, results, extra):
+    """SLSQP on the scaled design zz = k z with AD gradients/Jacobians."""
+    og = obj.make_objective_and_grad()
+
+    def fun(zz):
+        (L, t), g = og(jnp.asarray(zz) / k)
+        g = np.asarray(g, dtype=float)
+        log.record(zz, 0, L, t, g)
+        return float(L), g / k
+
+    cons = []
+    if lin_bounds is not None:
+        Z, lo, hi = lin_bounds
+        A = np.concatenate([-Z, Z])
+        b = np.concatenate([hi, -lo]) * k
+        fin = np.isfinite(b)
+        A, b = A[fin], b[fin]
+        cons.append(dict(type="ineq", fun=lambda zz: b + A @ zz, jac=lambda zz: A))
+        bounds = None
+    if obj.keep_ins:
+        cj = obj.make_constraints_and_jac(ks_rho)
+        cache = {}
+
+        def both(zz):
+            key = zz.tobytes()
+            if cache.get("key") != key:
+                v, J = cj(jnp.asarray(zz) / k)
+                cache.update(key=key, v=np.asarray(v, float), J=np.asarray(J, float) / k)
+            return cache
+
+        cons.append(dict(type="ineq", fun=lambda zz: both(zz)["v"], jac=lambda zz: both(zz)["J"]))
+    def add_ad_constraint(kind, c):
+        """Vector constraint c(z) with its exact reverse-mode Jacobian."""
+        def both(z):
+            J, v = jax.jacrev(lambda zz: (c(zz),) * 2, has_aux=True)(z)
+            return v, J
+
+        jit, memo = jax.jit(both), {}
+
+        def get(zz):
+            key = zz.tobytes()
+            if memo.get("key") != key:
+                v, J = jit(jnp.asarray(zz) / k)
+                memo.update(key=key, v=np.atleast_1d(np.asarray(v, float)),
+                            J=np.atleast_2d(np.asarray(J, float)) / k)
+            return memo
+
+        cons.append(dict(type=kind, fun=lambda zz: get(zz)["v"], jac=lambda zz: get(zz)["J"]))
+
+    if extra.get("fix_volume"):
+        add_ad_constraint("eq", lambda z: jnp.atleast_1d(obj.volume_ratio(param.x_of(z))))
+    if extra.get("seams") and len(obj.edge_sets) > len(obj.c2_edges):
+        t1, t2 = extra["seams"]
+        add_ad_constraint("ineq", lambda z: obj.seam_constraints(param.x_of(z), t1, t2))
+    if fair_max is not None:
+        fg = jax.jit(jax.value_and_grad(lambda z: fair_max - obj.fairness(param.x_of(z))))
+        cons.append(dict(type="ineq", fun=lambda zz: float(fg(jnp.asarray(zz) / k)[0]),
+                         jac=lambda zz: np.asarray(fg(jnp.asarray(zz) / k)[1], float) / k))
+
+    res = scipy.optimize.minimize(fun, np.zeros(param.n), jac=True, method="SLSQP", bounds=bounds,
+                                  constraints=cons, callback=log.step, options=dict(maxiter=max_iter, ftol=ftol))
+    results.append(res)
+    return np.asarray(res.x) / k
