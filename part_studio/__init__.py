@@ -7,5 +7,8 @@ from .studio import PartStudio, Result, StudioError
 from .features import REGISTRY as FEATURES, ISO_METRIC
 from . import surfacing, sheetmetal, frames  # noqa: F401  (register their features)
 
-__all__ = ["PartStudio", "Result", "Sketch", "SolveResult", "Quantity", "evaluate", "FEATURES", "ISO_METRIC",
+from .assembly import Assembly, AssemblyError
+from . import standard_content
+
+__all__ = ["Assembly", "AssemblyError", "standard_content", "PartStudio", "Result", "Sketch", "SolveResult", "Quantity", "evaluate", "FEATURES", "ISO_METRIC",
            "ExpressionError", "SketchError", "FeatureError", "StudioError"]

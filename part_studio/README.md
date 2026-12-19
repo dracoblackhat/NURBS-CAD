@@ -48,6 +48,8 @@ ps.save("bracket.partstudio.json")
 | `analysis.py` | Surface diagnostics (curvature, zebra, dihedral, draft). |
 | `sheetmetal.py` | Sheet-metal model, folded solid, flat pattern, DXF. |
 | `frames.py` | Structural frames, gussets, end caps, cut list. |
+| `assembly.py` | Assembly document, mate connectors, mates, relations, solver, interference, mass, in-context. |
+| `standard_content.py` | Bolts, screws, nuts, washers, ball bearings with ready-made connectors. |
 
 ## What is in
 
@@ -102,8 +104,48 @@ ps.add("frame", id="fr", profile={"type": "square_tube", "size": 40, "wall": 3},
 ps.regenerate().cut_list()
 ```
 
+## Assemblies and kinematics
+
+```python
+from part_studio import Assembly
+
+asm = Assembly("hinge", {"base": base_studio, "arm": arm_studio})
+asm.insert("base", id="base", fixed=True)
+asm.insert("arm", id="arm")
+c1 = asm.connector("base", edge={"type": "edge", "curve": "circle", "extreme": "z"})   # hole centre, Z out of the part
+c2 = asm.connector("arm", edge={"type": "edge", "curve": "circle", "extreme": "-z"})
+hinge = asm.mate("revolute", c1, c2, flip=True, limits={"rz": ["-90 deg", "90 deg"]})  # one mate locates and orients
+bolt = asm.insert_standard(kind="hex_bolt", size="M8", length=30)
+asm.mate("fastened", asm.connector("arm", edge={"type": "edge", "curve": "circle", "extreme": "z"}),
+         f"{bolt}.under_head", flip=True)
+asm.set_value(hinge, "rz", "30 deg")
+asm.solve()                      # -> converged, remaining DOF, redundant constraints, limits hit
+asm.interferences(); asm.mass_properties(); asm.bom()
+asm.sweep(hinge, "rz", "-90 deg", "90 deg", steps=36)["first_collision"]
+```
+
+- **Mate connectors** are frames picked from a planar face (centre, normal), a cylindrical face (axis), a
+  circular or straight edge, a library part's named connector, or explicit coordinates. They are stored as
+  selections, so they follow the part when its Part Studio changes.
+- **Mates**: fastened, revolute, slider, cylindrical, pin-slot, planar, ball, parallel. Open chains are
+  placed exactly; closed loops (four-bar linkages and the like) are solved numerically. The solver reports
+  the remaining degrees of freedom and redundant constraints.
+- **Relations**: gear (teeth or ratio), rack-and-pinion, screw (pitch), linear. Driving any coupled mate
+  moves the whole train; a travel limit anywhere in the train stops it and is reported.
+- **Checks**: `interferences()` (overlap volume per pair), `clearance(a, b)`, `sweep(...)` (collision
+  detection along a motion), `mass_properties()` (mass, centre of gravity, inertia tensor), `bom()`.
+- **Standard content**: hex bolts (ISO 4017), socket head cap screws (ISO 4762), hex nuts (ISO 4032),
+  plain washers (ISO 7089) M3 to M20, and deep groove ball bearings (62x, 60xx, 62xx).
+- **In-context editing**: `asm.update_context("cover")` writes the neighbouring components, at their
+  assembled positions, into the cover's own Part Studio as reference bodies. Its sketches can project
+  their edges (`projections={...}`), features can pick their faces or use them as boolean tools. They
+  are never part of the studio's output. Call it again after the assembly changes to refresh.
+
 ## Known limits
 
+- Assemblies: no sub-assemblies, no tangent or width mates, ball mates cannot be driven; collision
+  detection samples the motion at the steps you ask for; library parts have nominal dimensions and no
+  modelled threads; an in-context snapshot is refreshed on request, not live.
 - Boundary surfaces take two curves, or two plus two cross curves (no general curve networks).
   Mutual trim works on two surfaces at a time.
 - Zebra values are computed per vertex for one view direction; a live viewer should run the same

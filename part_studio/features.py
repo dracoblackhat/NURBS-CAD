@@ -341,7 +341,21 @@ def feat_plane(ctx, p):
 @feature("sketch")
 def feat_sketch(ctx, p):
     pl = ctx.plane(p.get("plane", "top"))
-    sk = Sketch(p.get("entities"), p.get("constraints"))
+    ents = dict(p.get("entities") or {})
+    cons = list(p.get("constraints") or [])
+    # projected model edges (e.g. of neighbouring parts when editing in context) come in as
+    # fixed sketch geometry that dimensions and constraints can refer to
+    as_profile = set(p.get("projection_profiles") or [])
+    for eid, sel in (p.get("projections") or {}).items():
+        es = ctx.state.select(sel, "edge")
+        if len(es) != 1:
+            raise FeatureError(f"projection '{eid}' must pick exactly one edge (got {len(es)})")
+        ent = _project_edge(es[0], pl)
+        if eid not in as_profile:
+            ent["construction"] = True
+        ents[eid] = ent
+        cons.append({"type": "fix", "refs": [eid]})
+    sk = Sketch(ents, cons)
     try:
         res = sk.solve(ctx.state.variables)
     except (ex.ExpressionError, ValueError) as e:
@@ -354,6 +368,52 @@ def feat_sketch(ctx, p):
     except k.KernelError as e:
         raise FeatureError(str(e)) from e
     return {"solve": res.as_dict(), "solved_entities": sk.entities}
+
+
+def _project_edge(e, pl) -> dict:
+    """Project a straight or circular model edge onto a sketch plane -> sketch entity."""
+    kind = k.curve_type(e)
+    if kind == "line":
+        a, b = k.edge_points(e)
+        (x1, y1), (x2, y2) = pl.to2d(a), pl.to2d(b)
+        if math.hypot(x2 - x1, y2 - y1) < 1e-9:
+            return {"type": "point", "x": x1, "y": y1}
+        return {"type": "line", "x1": x1, "y1": y1, "x2": x2, "y2": y2}
+    if kind == "circle":
+        c = BRepAdaptor_Curve(e)
+        ci = c.Circle()
+        if abs(abs(float(k.arr(ci.Axis().Direction()) @ pl.normal)) - 1) > 1e-6:
+            raise FeatureError("only circles parallel to the sketch plane can be projected")
+        cx, cy = pl.to2d(k.arr(ci.Location()))
+        if abs(c.LastParameter() - c.FirstParameter() - 2 * math.pi) < 1e-9:
+            return {"type": "circle", "cx": cx, "cy": cy, "r": ci.Radius()}
+        pts = [pl.to2d(q) for q in k.edge_points(e, 3)]
+        ccw = ((pts[1][0] - pts[0][0]) * (pts[2][1] - pts[1][1]) - (pts[1][1] - pts[0][1]) * (pts[2][0] - pts[1][0])) > 0
+        s, t = (pts[0], pts[2]) if ccw else (pts[2], pts[0])
+        return {"type": "arc", "cx": cx, "cy": cy, "x1": s[0], "y1": s[1], "x2": t[0], "y2": t[1]}
+    raise FeatureError("only straight and circular edges can be projected into a sketch")
+
+
+@feature("context")
+def feat_context(ctx, p):
+    """Reference geometry from an assembly: neighbouring components at their assembled position,
+    expressed in this part's coordinates.  Selectable and usable as boolean tools, but never
+    part of this studio's output.  Written by Assembly.update_context()."""
+    made = []
+    for name, brep in (p.get("bodies") or {}).items():
+        shape = TopoDS_Shape()
+        BRepTools.Read_s(shape, io.BytesIO(brep.encode()), BRep_Builder())
+        if shape.IsNull():
+            raise FeatureError(f"context body '{name}' is unreadable")
+        bid = f"{ctx.fid}_{name}"
+        if bid in ctx.state.bodies:
+            raise FeatureError(f"body id '{bid}' is taken")
+        ctx.state.bodies[bid] = shape
+        ctx.state.body_names[bid] = f"{name} (context)"
+        ctx.state.refs.add(bid)
+        ctx.state.name_faces(shape, bid)
+        made.append(bid)
+    return {"references": made, "assembly": p.get("assembly"), "instance": p.get("instance")}
 
 
 @feature("import")
@@ -1029,7 +1089,8 @@ def feat_boolean(ctx, p):
     keep = ctx.B(p.get("keep_tools", False))
     if not keep:
         for t in tools:
-            st.remove_body(t)
+            if t not in st.refs:               # context references are never consumed
+                st.remove_body(t)
     touched = ctx.apply_tool(tool, "remove" if op == "subtract" else "intersect", targets, names, record=False)
     return {"bodies": touched}
 

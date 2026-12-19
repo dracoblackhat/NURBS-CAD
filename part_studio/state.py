@@ -75,11 +75,12 @@ class State:
     tools: dict = field(default_factory=dict)         # feature id -> [ToolRecord]
     sheets: dict = field(default_factory=dict)        # sheet-metal model id -> SheetModel
     frames: dict = field(default_factory=dict)        # feature id -> [member / plate records]
+    refs: set = field(default_factory=set)            # body ids that are reference-only (assembly context)
 
     def copy(self) -> "State":
         return State(dict(self.variables), dict(self.bodies), dict(self.body_names), dict(self.names),
                      dict(self.sketches), dict(self.planes), {a: list(b) for a, b in self.tools.items()},
-                     dict(self.sheets), {a: list(b) for a, b in self.frames.items()})
+                     dict(self.sheets), {a: list(b) for a, b in self.frames.items()}, set(self.refs))
 
     # ------------------------------------------------------------------ bodies
     def is_solid(self, bid) -> bool:
@@ -87,7 +88,7 @@ class State:
             self.bodies[bid].ShapeType() == TopAbs_COMPOUND and bool(k.solids(self.bodies[bid])))
 
     def solid_ids(self) -> list:
-        return [b for b in self.bodies if self.is_solid(b)]
+        return [b for b in self.bodies if b not in self.refs and self.is_solid(b)]
 
     def new_body_id(self, base: str) -> str:
         if base not in self.bodies:
@@ -106,6 +107,7 @@ class State:
     def remove_body(self, bid):
         shape = self.bodies.pop(bid)
         self.body_names.pop(bid, None)
+        self.refs.discard(bid)
         for f in k.faces(shape):
             self.names.pop(k.Key(f), None)
 

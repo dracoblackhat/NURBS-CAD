@@ -49,7 +49,12 @@ class Result:
 
     @property
     def bodies(self) -> list:
-        return list(self.state.bodies)
+        """Ids of the parts, surfaces and curves this studio produces (context references excluded)."""
+        return [b for b in self.state.bodies if b not in self.state.refs]
+
+    @property
+    def references(self) -> list:
+        return [b for b in self.state.bodies if b in self.state.refs]
 
     def shape(self, bid):
         return self.state.bodies[bid]
@@ -73,6 +78,7 @@ class Result:
             lo, hi = k.bbox(shape)
             solid = self.state.is_solid(bid)
             out.append({"id": bid, "name": self.state.body_names.get(bid), "solid": solid,
+                        "reference": bid in self.state.refs,
                         "volume": k.volume(shape) if solid else 0.0, "area": k.area(shape),
                         "bbox": [lo.tolist(), hi.tolist()], "faces": len(k.faces(shape)),
                         "valid": k.is_valid(shape)})
@@ -103,13 +109,14 @@ class Result:
                 except Exception:
                     pts = k.edge_points(e, 2).tolist()
                 lines.append({"name": en.get(k.Key(e)), "points": pts})
-            bodies.append({"id": bid, "name": self.state.body_names.get(bid), "vertices": verts, "triangles": tris,
+            bodies.append({"id": bid, "name": self.state.body_names.get(bid), "reference": bid in self.state.refs,
+                           "vertices": verts, "triangles": tris,
                            "faces": ranges, "edges": lines})
         return {"bodies": bodies}
 
     # ---- surface diagnostics (see analysis.py); arrays are numpy, ready for vertex colours
     def _analysis_shape(self, bodies):
-        ids = [bodies] if isinstance(bodies, str) else (bodies or list(self.state.bodies))
+        ids = [bodies] if isinstance(bodies, str) else (bodies or self.bodies)
         shapes = [self.state.bodies[b] for b in ids if k.faces(self.state.bodies[b])]
         if not shapes:
             raise StudioError("no surfaces to analyse")
@@ -155,7 +162,7 @@ class Result:
         return frames.cut_list(self.state)
 
     def export_step(self, path, bodies=None):
-        ids = bodies or list(self.state.bodies)
+        ids = bodies or self.bodies
         if not ids:
             raise StudioError("nothing to export")
         k.write_step([self.state.bodies[b] for b in ids], str(path))
