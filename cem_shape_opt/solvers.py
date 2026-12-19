@@ -30,7 +30,7 @@ def normalize_solver(name: Optional[str], material=None) -> str:
     if name is None or str(name).lower() == "auto":
         return "po" if _all_pec(material) else "po-ibc"
     key = str(name).lower().replace("_", "-")
-    key = {"poibc": "po-ibc", "ibc": "po-ibc", "mom": "mom-ibc", "momibc": "mom-ibc", "pec": "po"}.get(key, key)
+    key = {"poibc": "po-ibc", "ibc": "po-ibc", "mom": "mom-ibc", "momibc": "mom-ibc", "pec": "po", "po-pec": "po"}.get(key, key)
     if key not in SOLVERS:
         raise ValueError(f"unknown solver {name!r}; choose from {SOLVERS}")
     return key

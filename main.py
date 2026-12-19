@@ -89,14 +89,20 @@ def build_parser() -> argparse.ArgumentParser:
                    help="min surface distance outside keep-ins (default 1%% of the model size)")
 
     m = p.add_argument_group("materials and solver")
-    m.add_argument("--solver", choices=["auto", "po", "po-ibc", "mom-ibc"], default="auto",
+    m.add_argument("--solver", type=lambda v: v.lower().replace("_", "-"),
+                   choices=["auto", "po", "po-pec", "po-ibc", "mom-ibc"], default="auto",
+                   metavar="{auto,po_pec,po_ibc,mom_ibc}",
                    help="po: PEC physical optics; po-ibc: impedance PO (materials, differentiable); "
                         "mom-ibc: curvilinear method of moments with impedance boundary (full wave, small bodies; "
                         "the shape update itself then uses po-ibc gradients). auto = po for PEC, else po-ibc")
     m.add_argument("--material", default=None, metavar="PRESET[:k=v,...]",
                    help="surface material preset, e.g. pec, aluminum:thickness_mm=0.5, resistive_sheet:rs=200, "
                         "salisbury:f0_ghz=10, magram:thickness_mm=2 (see --list-materials)")
-    m.add_argument("--material-file", default=None,
+    m.add_argument("--validate-solver", type=lambda v: v.lower().replace("_", "-"),
+                   choices=["po", "po-pec", "po-ibc", "mom-ibc"], default=None, metavar="{po_pec,po_ibc,mom_ibc}",
+                   help="after the run, re-evaluate the start and final shapes with this solver and print a second "
+                        "table (typical: optimise with po_ibc, validate with mom_ibc)")
+    m.add_argument("--material-file", "--material-config", dest="material_file", default=None,
                    help="YAML/JSON file with materials, layer stacks and optional per-patch assignment")
     m.add_argument("--stack", default=None, help="name of the stack to use from --material-file (default: its default)")
     m.add_argument("--metal-thickness-mm", type=float, default=None,
@@ -153,6 +159,7 @@ class RunSummary:
     extra: dict = field(default_factory=dict)
     solver: str = "po"
     material: str = "pec"
+    validation: Optional[dict] = None  # {"solver": name, "bands": [...], "broadband_before": .., "broadband_after": ..}
 
     @property
     def broadband_reduction_db(self):
@@ -162,6 +169,10 @@ class RunSummary:
         d = {k: v for k, v in self.__dict__.items() if k != "bands"}
         d["bands"] = [dict(b.__dict__, mean_delta=b.mean_delta, peak_delta=b.peak_delta) for b in self.bands]
         d["broadband_reduction_db"] = self.broadband_reduction_db
+        if self.validation:
+            d["validation"] = dict(self.validation, bands=[dict(b.__dict__, mean_delta=b.mean_delta,
+                                                               peak_delta=b.peak_delta)
+                                                          for b in self.validation["bands"]])
         return d
 
 
@@ -320,12 +331,24 @@ def run(args, log=print) -> RunSummary:
             raise RuntimeError(f"exported {out} is not a closed solid")
         log(f"wrote {out} (closed solid: {is_watertight(shape)})")
 
-    bands = [
-        BandSummary(freq_ghz=float(f / 1e9),
-                    mean_before=_db(sig0[i].mean()), mean_after=_db(sig1[i].mean()),
-                    peak_before=_db(sig0[i].max()), peak_after=_db(sig1[i].max()))
-        for i, f in enumerate(freqs)
-    ]
+    def _bands(s0, s1):
+        return [BandSummary(freq_ghz=float(f / 1e9),
+                            mean_before=_db(s0[i].mean()), mean_after=_db(s1[i].mean()),
+                            peak_before=_db(s0[i].max()), peak_after=_db(s1[i].max()))
+                for i, f in enumerate(freqs)]
+
+    bands = _bands(sig0, sig1)
+    validation = None
+    if args.validate_solver:
+        vs = normalize_solver(args.validate_solver, material)
+        if vs == "po" and material is not None:
+            raise SystemExit("--validate-solver po_pec cannot be used with a material")
+        log(f"validating with {vs}")
+        vkw = dict(sig_kw, solver=vs)
+        v0 = _sector_sigma(patches, freqs, az, el, pols, **vkw)
+        v1 = v0 if res is None else _sector_sigma(new_patches, freqs, az, el, pols, **vkw)
+        validation = dict(solver=vs, bands=_bands(v0, v1), broadband_before=_db(v0.mean()),
+                          broadband_after=_db(v1.mean()))
     summary = RunSummary(
         input=str(model.source), output=out, bands=bands,
         broadband_before=_db(sig0.mean()), broadband_after=_db(sig1.mean()),
@@ -339,23 +362,33 @@ def run(args, log=print) -> RunSummary:
     )
     if res is not None:
         summary.extra = dict(fairness=res.fairness, g1=res.g1, g2=res.g2)
-    summary.solver, summary.material = solver, mat_desc
+    summary.solver, summary.material, summary.validation = solver, mat_desc, validation
     return summary
+
+
+_TITLES = {"po": "PO (PEC)", "po-ibc": "PO-IBC", "mom-ibc": "MoM-IBC"}
 
 
 def format_table(s: RunSummary) -> str:
     hdr = (f"{'Freq (GHz)':>10} | {'Mean before':>11} {'Mean after':>10} {'Delta':>7} | "
            f"{'Peak before':>11} {'Peak after':>10} {'Delta':>7}")
     sep = "-" * len(hdr)
-    title = {"po": "PO", "po-ibc": "PO-IBC", "mom-ibc": "MoM-IBC"}.get(s.solver, s.solver)
-    lines = [f"Broadband monostatic {title} scattering summary (dBsm)", f"Surface: {s.material}", sep, hdr, sep]
-    for b in s.bands:
-        lines.append(f"{b.freq_ghz:>10.3f} | {b.mean_before:>11.2f} {b.mean_after:>10.2f} {b.mean_delta:>+7.2f} | "
-                     f"{b.peak_before:>11.2f} {b.peak_after:>10.2f} {b.peak_delta:>+7.2f}")
-    lines.append(sep)
-    lines.append(f"{'Broadband':>10} | {s.broadband_before:>11.2f} {s.broadband_after:>10.2f} "
-                 f"{s.broadband_after - s.broadband_before:>+7.2f} |")
-    lines.append(sep)
+
+    def block(title, bands, b0, b1):
+        out = [title, sep, hdr, sep]
+        for b in bands:
+            out.append(f"{b.freq_ghz:>10.3f} | {b.mean_before:>11.2f} {b.mean_after:>10.2f} {b.mean_delta:>+7.2f} | "
+                       f"{b.peak_before:>11.2f} {b.peak_after:>10.2f} {b.peak_delta:>+7.2f}")
+        out += [sep, f"{'Broadband':>10} | {b0:>11.2f} {b1:>10.2f} {b1 - b0:>+7.2f} |", sep]
+        return out
+
+    lines = [f"Surface: {s.material}"]
+    lines += block(f"Broadband monostatic {_TITLES.get(s.solver, s.solver)} scattering summary (dBsm)", s.bands,
+                   s.broadband_before, s.broadband_after)
+    if s.validation:
+        v = s.validation
+        lines += block(f"Validation with {_TITLES.get(v['solver'], v['solver'])} (dBsm)", v["bands"],
+                       v["broadband_before"], v["broadband_after"])
     if s.output:
         lines.append(f"Keep-ins: {'; '.join(s.keep_ins) or 'none'}")
         lines.append(f"Clearance (model units): required {s.clearance:.4g}, before {s.min_clearance_before:.4g}, "

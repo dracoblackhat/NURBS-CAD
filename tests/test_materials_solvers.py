@@ -470,3 +470,125 @@ def test_cli_materials(tmp_path, capsys):
     assert ram["broadband_before"] < pec["broadband_before"] - 3
     assert cli.main(["--list-materials"]) == 0
     assert "salisbury" in capsys.readouterr().out
+
+
+# ------------------------------------------------- spec verification (item 4)
+
+SPHERE_STACKS = {
+    # impedance-coated: magnetic absorber on a PEC core
+    "coated": lambda: mt.preset("magram", thickness_mm=2.0),
+    # finite conductivity: poor conductor many skin depths thick
+    "finite_sigma": lambda: mt.preset("metal", sigma=50.0, thickness_mm=20.0, backing="pec"),
+    # thin shell: 50 nm film, t << skin depth, R_s = 20 ohm / square, hollow
+    "thin_shell": lambda: mt.preset("metal", sigma=1e6, thickness_mm=5e-5),
+}
+
+
+@pytest.mark.parametrize("name", list(SPHERE_STACKS))
+def test_mom_ibc_material_spheres_match_mie(sphere_mom, name):
+    from cem_shape_opt import mom_ibc
+
+    a, f, patches, mesh = sphere_mom
+    st = SPHERE_STACKS[name]()
+    zs = complex(np.asarray(mt.surface_impedance(st, f))[0])
+    r = mom_ibc.monostatic_rcs(patches, [f], [0.0, 37.0], [0.0, 20.0], st, mesh=mesh)
+    ref = 10 * np.log10(an.mie_ibc_backscatter(a, [f], zs)[0])
+    assert np.allclose(r.pol_dbsm("VV"), ref, atol=0.3) and np.allclose(r.pol_dbsm("HH"), ref, atol=0.3)
+    if name == "thin_shell":
+        # exact penetrable resistive shell (fields inside the sphere included)
+        rs = float(mt.sheet_resistance(1e6, 5e-8))
+        assert rs == pytest.approx(20.0)
+        shell = 10 * np.log10(an.mie_sheet_backscatter(a, [f], rs)[0])
+        assert np.allclose(r.pol_dbsm("VV"), shell, atol=0.3)
+
+
+@pytest.mark.parametrize("name", list(SPHERE_STACKS))
+def test_po_ibc_material_spheres_match_mie_optics_region(name):
+    """ka = 63: PO-IBC backscatter of the material sphere equals the Mie
+    series of the impedance sphere."""
+    a, f = 0.5, 6e9
+    st = SPHERE_STACKS[name]()
+    zs = complex(np.asarray(mt.surface_impedance(st, f))[0])
+    r = po_ibc.monostatic_rcs(sphere(a * 1e3), [f], [0.0, 50.0], [0.0, 25.0], st, length_scale=1e-3)
+    ref = 10 * np.log10(an.mie_ibc_backscatter(a, [f], zs)[0])
+    assert np.allclose(r.pol_dbsm("VV"), ref, atol=0.1) and np.allclose(r.pol_dbsm("HH"), ref, atol=0.1)
+
+
+def test_mie_sheet_limits():
+    assert an.mie_sheet_backscatter(0.05, [3e9], 0.0)[0] == pytest.approx(an.mie_ibc_backscatter(0.05, [3e9])[0])
+    assert an.mie_sheet_backscatter(0.05, [3e9], 1e9)[0] < 1e-12
+
+
+def test_salisbury_and_multilayer_plate_null_frequency():
+    """Flat plate at normal incidence, frequency sweep: the PO-IBC null sits
+    at the design frequency of the Salisbury screen, and at the TMM
+    reflection minimum for a multilayer RAM."""
+    p = [flat_plate(0.2, 0.2)]
+    f = np.arange(6e9, 14.01e9, 0.25e9)
+    pec = cc.monostatic_rcs(p, f, 0.0, 90.0).sigma[:, 0, 0]
+    sal = po_ibc.monostatic_rcs(p, f, 0.0, 90.0, mt.preset("salisbury", f0_ghz=10, spacer_eps=1.0)).sigma[:, 0, 0]
+    rel = 10 * np.log10(sal / pec)
+    assert f[np.argmin(rel)] == pytest.approx(10e9)
+    assert rel.min() < -60 and rel[0] > -10 and rel[-1] > -10
+    # quarter-wave spacer in a dielectric: the null moves with sqrt(eps)
+    st = mt.Stack([mt.Layer(sheet_resistance=mt.ETA0), mt.Layer(mt.Material("d", eps_r=2.25), 5e-3)], "pec")
+    s2 = po_ibc.monostatic_rcs(p, f, 0.0, 90.0, st).sigma[:, 0, 0]
+    assert f[np.argmin(s2)] == pytest.approx(mt.C0 / (4 * 1.5 * 5e-3), abs=0.13e9)  # 9.99 GHz
+    ram = mt.preset("jaumann", f0_ghz=9, n_sheets=2)
+    s3 = po_ibc.monostatic_rcs(p, f, 0.0, 90.0, ram).sigma[:, 0, 0]
+    tmm = np.abs(np.asarray(mt.fresnel(ram, f, 0.0)[0][:, 0])) ** 2
+    assert np.argmin(s3 / pec) == np.argmin(tmm)
+    assert np.allclose(s3 / pec, tmm, rtol=1e-6, atol=1e-12)
+
+
+def test_check_grads_po_ibc_control_points_and_thickness():
+    from jax.test_util import check_grads
+
+    shell = make_default_shell(600, 300, 150)
+    x0 = jnp.asarray(pack_control_points(shell)[0])
+    q = cc.build_quadrature(shell, 3e9, length_scale=1e-3, order=4)
+    f = po_ibc.make_joint_fn(q, [2e9, 3e9], [20.0, 60.0], [0.0, 10.0], mt.preset("ram_multilayer"),
+                             shadow_width=0.05)
+    t0 = jnp.array([3e-3, 4e-3, 1.5e-3])
+    # millimetre-scaled variables so one finite-difference step suits both blocks
+    loss = lambda x, t: jnp.sum(jnp.log(f(x, t * 1e-3)[..., 0, 0] + f(x, t * 1e-3)[..., 1, 1]))
+    check_grads(loss, (x0, t0 * 1e3), order=1, modes=("rev",), eps=1e-4, rtol=2e-3, atol=1e-6)
+    check_grads(lambda t: loss(x0, t), (t0 * 1e3,), order=1, modes=("fwd", "rev"), eps=1e-5, rtol=1e-4, atol=1e-8)
+
+
+def test_check_grads_mom_ibc_control_points_and_thickness():
+    from jax.test_util import check_grads
+
+    from cem_shape_opt import mom_ibc_solver as mom
+
+    shell = make_default_shell(100, 50, 35)
+    x0 = jnp.asarray(pack_control_points(shell)[0])
+    mesh = mom.build_mesh(shell, 2.5e9, 1e-3, cells_per_wavelength=5, max_cell=0.03)
+    fn, _ = mom.make_monostatic_fn(mesh, [2.5e9], [0.0, 60.0], [0.0, 0.0], "magram", near_duffy=4)
+    loss = lambda x, t: jnp.sum(jnp.log(fn(x, t * 1e-3)[..., 1, 1]))
+    check_grads(loss, (x0, jnp.array([1.5])), order=1, modes=("rev",), eps=1e-4, rtol=2e-3, atol=1e-6)
+
+
+def test_cli_solver_names_material_config_and_validation(tmp_path):
+    import cli
+
+    from cem_shape_opt.cad_io import export_step
+
+    step = str(tmp_path / "small.step")
+    export_step(make_default_shell(100, 50, 35), step)
+    cfg = tmp_path / "stack.json"
+    cfg.write_text(json.dumps({"stack": {"layers": [{"material": "magram", "thickness_mm": 1.5}],
+                                         "backing": "pec"}}))
+    js = tmp_path / "o.json"
+    rc = cli.main(["-i", step, "--freq-ghz", "2.5", "--az-step", "30", "--solver", "po_ibc",
+                   "--material-config", str(cfg), "--validate-solver", "mom_ibc", "--max-iter", "2",
+                   "--mom-cells-per-wavelength", "5", "-o", str(tmp_path / "opt.step"), "--json", str(js), "-q"])
+    assert rc == 0
+    d = json.loads(js.read_text())
+    assert d["solver"] == "po-ibc" and d["validation"]["solver"] == "mom-ibc"
+    assert np.isfinite(d["validation"]["broadband_after"]) and len(d["validation"]["bands"]) == 1
+    assert cli.main(["-i", step, "--freq-ghz", "2.5", "--az-step", "30", "--solver", "po_pec", "--no-optimize",
+                     "--json", str(js), "-q"]) == 0
+    assert json.loads(js.read_text())["solver"] == "po"
+    args = cli.build_parser().parse_args(["--solver", "mom_ibc"])
+    assert args.solver == "mom-ibc"
