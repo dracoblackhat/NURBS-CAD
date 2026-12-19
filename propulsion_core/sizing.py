@@ -28,6 +28,10 @@ SIZING_DEFAULTS = dict(
     # user hardware choices (None = sized automatically)
     fan_stages=None, adaptive_fan_stages=None, hpc_stages=None, hpt_stages=None,
     lpt_stages=None, blisks=(),
+    _auto=(),            # internal: stage counts that were raised automatically
+    # share of each compressor's work per stage: {"fan_front": [...], "fan_rear": [...],
+    # "hpc": [...]} (fan_front = stages ahead of the third-stream splitter); None = equal
+    work_split=None,
     # guardrails
     psi_warn=0.45,
     tip_speed_limit=dict(fan=("Ti-6Al-4V", 490.0), hpc=("Ti-6Al-4V / Inconel 718", 500.0),
@@ -197,6 +201,18 @@ def size_engine(arch: Architecture, params: dict | None = None,
     dh_lpt = o["w_lpt"] / (p["eta_m"] * (1 + f))
     n_lpt = pick("lpt_stages", min(9, max(1, math.ceil(dh_lpt / (s["psi_lpt"] * (w_lp * r_ml) ** 2) - 1e-9))), 1, 12)
     blisk = blisk_rows(arch, n_f1, n_f2, dict(hpc=n_hpc, hpt=n_hpt, lpt=n_lpt), s["blisks"])
+    split = {}
+    for key, n in (("fan_front", n_f1), ("fan_rear", n_f2), ("hpc", n_hpc)):
+        w = (s["work_split"] or {}).get(key)
+        if w is None or n == 0:
+            split[key] = [1.0 / max(n, 1)] * n
+            continue
+        if len(w) != n or min(w) <= 0:
+            raise ValueError(f"work_split['{key}'] needs {n} positive values, one per stage")
+        split[key] = [float(v) / sum(w) for v in w]
+    bad = set(s["work_split"] or {}) - {"fan_front", "fan_rear", "hpc"}
+    if bad:
+        raise ValueError(f"work_split keys must be fan_front, fan_rear or hpc, not {sorted(bad)}")
     h45l = a45 / (2 * math.pi * (0.5 * (r_mt + r_ml)))
 
     # ---------------- axial layout and contours
@@ -272,7 +288,7 @@ def size_engine(arch: Architecture, params: dict | None = None,
         x = stage_rows("fan", i + 1, x,
                        r_h2 + a * (rh_end1 - r_h2), r_t2 + a * (rt_end1 - r_t2),
                        r_h2 + b * (rh_end1 - r_h2), r_t2 + b * (rt_end1 - r_t2),
-                       s["ar_fan"], s["ar_fan"] * 1.3, "lp", w_lp, dh_f1 / n_f1,
+                       s["ar_fan"], s["ar_fan"] * 1.3, "lp", w_lp, dh_f1 * split["fan_front"][i],
                        False, 0.5 * a0c)
         hub.add(x, r_h2 + b * (rh_end1 - r_h2))
         fan_tip.add(x, r_t2 + b * (rt_end1 - r_t2))
@@ -291,7 +307,7 @@ def size_engine(arch: Architecture, params: dict | None = None,
             x = stage_rows("fan", n_f1 + i + 1, x,
                            r_h12 + a * (r_h13 - r_h12), rt_a,
                            r_h12 + b * (r_h13 - r_h12), rt_b,
-                           s["ar_fan"], s["ar_fan"] * 1.3, "lp", w_lp, dh_f2 / n_f2,
+                           s["ar_fan"], s["ar_fan"] * 1.3, "lp", w_lp, dh_f2 * split["fan_rear"][i],
                            False, 0.5 * a0c)
             hub.add(x, r_h12 + b * (r_h13 - r_h12))
             mid_tip.add(x, rt_b)
@@ -313,7 +329,7 @@ def size_engine(arch: Architecture, params: dict | None = None,
         ar = s["ar_hpc"][0] + a * (s["ar_hpc"][1] - s["ar_hpc"][0])
         x = stage_rows("hpc", i + 1, x, r_mc - ha / 2, r_mc + ha / 2,
                        r_mc - hb / 2, r_mc + hb / 2, ar, ar * 1.2, "hp", w_hp,
-                       o["w_hpc"] / n_hpc, False, 0.45 * a25s)
+                       o["w_hpc"] * split["hpc"][i], False, 0.45 * a25s)
         hub.add(x, r_mc - hb / 2)
         tip_core.add(x, r_mc + hb / 2)
     x3 = x
@@ -482,11 +498,29 @@ def size_engine(arch: Architecture, params: dict | None = None,
     layout = Layout(three, n_f1, n_f2, n_hpc, n_hpt, n_lpt)
     tf_c = {**TF_CONST, **{k: s[k] for k in ("m13", "m25", "m3", "m4", "m45", "m5", "htr_hpc", "wall", "te")},
             "u_tip_fan": u_fan, "u_tip_hpc": s["u_tip_hpc"]}
+    tf_in = {k: jnp.asarray(float(v)) for k, v in tf_c.items()}
+    tf_in.update({"split_" + k: jnp.asarray(v) for k, v in split.items() if v})
     tf = throughflow_fn(layout)({k: jnp.asarray(v) for k, v in o.items() if isinstance(v, float)},
-                                {k: jnp.asarray(v) for k, v in p.items()},
-                                {k: jnp.asarray(float(v)) for k, v in tf_c.items()})
+                                {k: jnp.asarray(v) for k, v in p.items()}, tf_in)
     tf = {k: ({q: np.asarray(v).tolist() for q, v in d.items()} if isinstance(d, dict)
               else float(d)) for k, d in tf.items()}
+    # The throughflow is the reference for stage loading. If a count that was
+    # chosen automatically still leaves a stage above the limit, add one and resize.
+    auto_keys = {"fan_front": "adaptive_fan_stages" if three else "fan_stages",
+                 "fan_rear": "fan_stages", "hpc": "hpc_stages"}
+    for comp, cap in (("fan_front", 4 if three else 6), ("fan_rear", 5), ("hpc", 20)):
+        key = auto_keys[comp]
+        n = len(tf.get(comp, {}).get("psi", []))
+        was_auto = (options or {}).get(key) is None or key in s["_auto"]
+        if n and was_auto and n < cap and not s["work_split"] and max(tf[comp]["psi"]) > s["psi_warn"]:
+            return size_engine(arch, params, cycle, {**(options or {}), key: n + 1,
+                                                     "_auto": tuple(set(s["_auto"]) | {key})})
+    for q in stages:
+        key = q["component"] if q["component"] != "fan" else (
+            "fan_front" if q["stage"] <= n_f1 else "fan_rear")
+        i = q["stage"] - 1 - (n_f1 if key == "fan_rear" else 0)
+        q.update(psi=tf[key]["psi"][i], phi=tf[key]["phi"][i], u_mean=tf[key]["u_mean"][i],
+                 dh=tf[key]["dh"][i] if "dh" in tf[key] else q["dh"])
     for r in rows:
         if r["component"] == "fan":
             key, i = ("fan_front", r["stage"] - 1) if r["stage"] <= n_f1 else ("fan_rear", r["stage"] - 1 - n_f1)
@@ -576,4 +610,6 @@ def size_engine(arch: Architecture, params: dict | None = None,
         warnings.append("LPT stage count hit the limit of 9; loading is above the target.")
     return dict(summary=summary, stations=stations, rows=rows, stages=stages,
                 bodies=bodies, nozzles=nozzles, warnings=warnings, throughflow=tf,
+                throughflow_constants={k: float(v) for k, v in tf_c.items()},
+                layout=[three, n_f1, n_f2, n_hpc, n_hpt, n_lpt], work_split=split,
                 extent=dict(x_min=x_min, x_max=x_max, r_max=r_max))

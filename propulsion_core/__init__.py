@@ -16,6 +16,8 @@ from .optimize import optimize  # noqa: E402
 from .sizing import size_engine  # noqa: E402
 from .design import design_point  # noqa: E402
 from .schemas import EngineSpec, USE_CASES  # noqa: E402
+from .optimizer import auto_balance, auto_balance_engine  # noqa: E402
 
 __all__ = ["Architecture", "DEFAULTS", "PRESETS", "analyze", "cycle_fn",
-           "optimize", "size_engine", "design_point", "EngineSpec", "USE_CASES"]
+           "optimize", "size_engine", "design_point", "EngineSpec", "USE_CASES",
+           "auto_balance", "auto_balance_engine"]

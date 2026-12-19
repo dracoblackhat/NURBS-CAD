@@ -65,6 +65,24 @@ cad.export_glb(parts, "engine.glb"); cad.export_stl(parts, "engine.stl")
   layout)` is the jitted end-to-end map for gradients. Sizing attaches these angles to each blade
   row and the CAD lofts the blades from them.
 
+### Auto-balancer (`optimizer.py`)
+
+```python
+from propulsion_core import EngineSpec, auto_balance_engine
+r = auto_balance_engine(spec, objective="tsfc", method="SLSQP")   # or "frontal_area", "L-BFGS-B"
+r["spec"]                 # balanced EngineSpec (FPR, FPR3, VABI, hub/tip, stage counts, work splits)
+r["violations_before"], r["violations_after"], r["before"], r["after"]
+```
+
+One JAX function (cycle + throughflow) gives the objective and every constraint, so SciPy runs with
+`jac=True` on `jax.value_and_grad`. Constraints: psi <= 0.42 on every fan and HPC stage, VABI
+pressure match (mixer core Mach 0.15 to 0.8, no backflow, injector not choked), nozzle pressure
+ratios. Thrust is held by the thrust-sized cycle. A first pass restores feasibility with the
+smallest move; if the loading limit cannot be met with the current stage counts a stage is added
+and the pass repeats (`allow_stage_changes=False` turns that off). Work splits are per-stage shares
+of a compressor's enthalpy rise (`stage_work_split` in the spec, `work_split` in sizing options).
+`optimize.py` remains the general cycle optimiser with user-chosen variables and limits.
+
 ### EngineSpec (`schemas.py`)
 
 ```python

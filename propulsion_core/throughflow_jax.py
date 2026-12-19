@@ -110,6 +110,8 @@ def throughflow(layout: Layout, o: dict, p: dict, c: dict | None = None) -> dict
     t_w = jnp.maximum(0.004, c["wall"] * d)
     te = c["te"]
     pi = jnp.pi
+    if not layout.three:
+        a3 = 0.0 * a3
     three = layout.three
 
     # ---- radial anchors (same rules as sizing.py)
@@ -141,8 +143,8 @@ def throughflow(layout: Layout, o: dict, p: dict, c: dict | None = None) -> dict
     # ducts behind the splitters (constant area at the fan-exit Mach number)
     a_b2 = _area(alpha * mc, o["tt13"], o["pt13"] * p["pi_duct"], c["m13"], gc, rc)
 
-    def faces_compressor(n, tt_a, pt_a, tt_b, e, m_a, m_b, mdot):
-        tt = _lin(tt_a, tt_b, n)
+    def faces_compressor(n, tt_a, pt_a, tt_b, e, m_a, m_b, mdot, frac):
+        tt = tt_a + (tt_b - tt_a) * jnp.concatenate([jnp.zeros(1), jnp.cumsum(frac)])
         pt = pt_a * (tt / tt_a) ** (gc * e / (gc - 1))
         m = _lin(m_a, m_b, n)
         return tt, pt, m, _area(mdot, tt, pt, m, gc, rc)
@@ -186,7 +188,10 @@ def throughflow(layout: Layout, o: dict, p: dict, c: dict | None = None) -> dict
 
     def compressor(name, n, tt_a, pt_a, tt_b, e, m_a, m_b, mdot, omega, rt_a, rt_b,
                    mean_radius, shared, cf, bf, dh_total):
-        tt, pt, m, area = faces_compressor(n, tt_a, pt_a, tt_b, e, m_a, m_b, mdot)
+        # work split: fraction of the component's enthalpy rise done by each stage
+        frac = c.get("split_" + name)
+        frac = jnp.ones(n) / n if frac is None else jnp.asarray(frac) / jnp.sum(jnp.asarray(frac))
+        tt, pt, m, area = faces_compressor(n, tt_a, pt_a, tt_b, e, m_a, m_b, mdot, frac)
         if mean_radius is None:
             r_tip = _lin(rt_a, rt_b, n)
             r_hub = jnp.sqrt(jnp.maximum(r_tip ** 2 - area / pi, (0.05 * r_tip) ** 2))
@@ -195,14 +200,14 @@ def throughflow(layout: Layout, o: dict, p: dict, c: dict | None = None) -> dict
             r_hub, r_tip = mean_radius - h / 2, mean_radius + h / 2
         rm = stage_avg(0.5 * (r_hub + r_tip))
         um = omega * rm
-        dh = dh_total / n
+        dh = dh_total * frac
         psi = dh / um ** 2
         vx = stage_avg(vx_of(tt, m, gc, rc))
         ang = _angles(False, omega, psi, vx, stage_avg(r_hub), stage_avg(r_tip), c["reaction"])
         out[name] = dict(tt=tt, pt=pt, mach=m, area=area, r_hub=r_hub, r_tip=r_tip,
                          channels=channels(r_hub, r_tip, shared, cf, bf),
                          psi=psi, phi=vx / um, u_mean=um, u_tip=omega * stage_avg(r_tip),
-                         dh=dh * jnp.ones(n), **ang)
+                         dh=dh, work_split=frac, **ang)
 
     def turbine(name, n, tt_a, pt_a, tt_b, e, m_a, m_b, omega, rm_a, rm_b, dh_total):
         tt, pt, m, area = faces_turbine(n, tt_a, pt_a, tt_b, e, m_a, m_b)
@@ -237,6 +242,9 @@ def throughflow(layout: Layout, o: dict, p: dict, c: dict | None = None) -> dict
             w_hp, r_mt, r_mt, o["w_hpc"] / (p["eta_m"] * (1 + f)))
     turbine("lpt", layout.n_lpt, o["tt45"], o["pt45"], o["tt5"], p["e_tl"], c["m45"], c["m5"],
             w_lp, r_l0, r_ml, o["w_lpt"] / (p["eta_m"] * (1 + f)))
+    r_out = jnp.stack([jnp.max(out[k]["channels"][:, 2, 1]) for k in out] + [r_t2])
+    out["r_max"] = jnp.max(r_out)
+    out["frontal_area"] = pi * out["r_max"] ** 2      # flow-path envelope, without casing
     out["rpm_lp"] = w_lp * 30.0 / pi
     out["rpm_hp"] = w_hp * 30.0 / pi
     out["splitters"] = dict(core=r_s, third=r_s3 if three else jnp.nan * d)

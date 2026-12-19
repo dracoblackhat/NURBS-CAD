@@ -72,6 +72,8 @@ class EngineSpec(BaseModel):
     hpt_stages: int | None = Field(None, ge=1, le=4)
     lpt_stages: int | None = Field(None, ge=1, le=12)
     blisk_stages: list[str] = Field(default_factory=list)
+    stage_work_split: dict[Literal["fan", "adaptive", "hpc"], list[float]] = Field(
+        default_factory=dict, description="share of the component's work per stage; empty = equal")
     hub_tip_ratio: float = Field(0.32, ge=0.2, le=0.7, description="fan inlet hub-to-tip ratio")
     nozzle_type: NozzleType = NozzleType.CON_DI
     fan_tip_speed: float | None = Field(None, ge=200, le=650, description="[m/s]")
@@ -110,6 +112,11 @@ class EngineSpec(BaseModel):
             given = getattr(self, {"adaptive": "adaptive_fan_stages"}.get(comp, f"{comp}_stages"))
             if given is not None and int(k) > given:
                 raise ValueError(f"blisk stage '{b}' does not exist: {comp} has {given} stages")
+        if "adaptive" in self.stage_work_split and not three:
+            raise ValueError("stage_work_split['adaptive'] applies to 3STREAM_ADAPTIVE only")
+        for k, v in self.stage_work_split.items():
+            if not v or min(v) <= 0:
+                raise ValueError(f"stage_work_split['{k}'] needs positive values")
         bad = set(self.cycle_overrides) & {
             "alt", "mach", "thrust_req", "mdot", "opr", "fpr", "fpr3", "bpr", "bpr3", "tt4",
             "tt7", "vabi", "third_stream_open", "htr_fan"}
@@ -144,6 +151,10 @@ class EngineSpec(BaseModel):
         for k in ("fan_stages", "adaptive_fan_stages", "hpc_stages", "hpt_stages", "lpt_stages"):
             if getattr(self, k) is not None:
                 opts[k] = getattr(self, k)
+        if self.stage_work_split:
+            three_ = self.architecture is EngineArchitecture.THREE_STREAM
+            key = {"adaptive": "fan_front", "fan": "fan_rear" if three_ else "fan_front", "hpc": "hpc"}
+            opts["work_split"] = {key[k]: list(v) for k, v in self.stage_work_split.items()}
         if self.fan_tip_speed is not None:
             opts["u_tip_fan"] = opts["u_tip_fan_hbpr"] = self.fan_tip_speed
         if self.hpc_tip_speed is not None:

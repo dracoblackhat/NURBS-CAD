@@ -31,7 +31,7 @@ const viewer = new Viewer($('#gl'));
 let timer = null, seq = 0;
 
 function design() { return { arch: state.arch, params: state.params, options: state.options }; }
-const emptyOptions = () => ({ fan_stages: null, adaptive_fan_stages: null, hpc_stages: null, hpt_stages: null, lpt_stages: null, blisks: [] });
+const emptyOptions = () => ({ fan_stages: null, adaptive_fan_stages: null, hpc_stages: null, hpt_stages: null, lpt_stages: null, blisks: [], work_split: null });
 
 function loadPreset(key) {
   const p = state.meta.use_cases[key] || state.meta.presets[key];
@@ -41,7 +41,7 @@ function loadPreset(key) {
   state.options = { ...emptyOptions(), ...(p.options || {}) };
   state.options.blisks = [...state.options.blisks];
   state.dashFraction = p.dash_fraction ?? 0.15;
-  state.optResult = null; state.cad = null; state.opt.minFs = null;
+  state.optResult = null; state.balResult = null; state.cad = null; state.opt.minFs = null;
   viewer.fitted = false;
 }
 
@@ -212,7 +212,13 @@ const VIEWS = [
       el('label', { class: 'opt' }, 'Compressor exit Tt3 at most [K]', num('maxTt3', 'none')),
       el('label', { class: 'opt' }, 'Fan diameter at most [m]', num('maxD', 'none')),
       el('button', { class: 'primary', id: 'run-opt', onclick: runOpt }, 'Run optimisation'),
-      el('div', { id: 'opt-out' }, state.optResult ? optTable(state.optResult) : '')];
+      el('div', { id: 'opt-out' }, state.optResult ? optTable(state.optResult) : ''),
+      el('h3', {}, 'Auto-balance'),
+      el('p', { class: 'hint' }, 'Adjusts fan pressure ratio, FPR3, VABI, hub/tip ratio and stage work splits (adding stages if needed) until every compressor stage has ψ ≤ 0.42 and the mixer balances, then minimises the chosen quantity at the same thrust. Uses the method selected above.'),
+      el('div', { class: 'row2' },
+        el('button', { class: 'primary bal', onclick: () => runBalance('tsfc') }, 'Balance for TSFC'),
+        el('button', { class: 'bal', onclick: () => runBalance('frontal_area') }, 'Balance for frontal area')),
+      el('div', { id: 'bal-out' }, state.balResult ? balTable(state.balResult) : '')];
   },
   () => [el('h2', {}, 'Build and export the CAD model'),
     el('p', { class: 'hint' }, 'The server builds closed B-Rep solids with OpenCascade, checks each one, and writes a STEP assembly with named parts.'),
@@ -236,6 +242,7 @@ function hardware() {
     el('input', { type: 'number', min: 1, max: 20, placeholder: n ?? 'auto', value: o[key] ?? '',
       onchange: e => {
         o[key] = e.target.value === '' ? null : parseInt(e.target.value);
+        o.work_split = null;        // a split belongs to the stage count it was balanced for
         const lim = o[key] ?? 99;
         o.blisks = o.blisks.filter(b => !b.startsWith(comp + '_') || +b.split('_')[1] <= lim);
         state.cad = null; refresh().then(render);
@@ -295,6 +302,39 @@ function optTable(r) {
       ...Object.entries(r.variables).map(([k, v]) => el('tr', {}, el('td', {}, state.meta.params[k].label), el('td', {}, fmt(r.start_params[k], 2)), el('td', {}, fmt(v, 2)))),
       ...rows.map(([n, k, d, s = 1]) => el('tr', {}, el('td', {}, n), el('td', {}, fmt(r.start[k] * s, d)), el('td', {}, fmt(r.result[k] * s, d))))),
     el('p', {}, el('button', { class: 'primary', onclick: () => { Object.assign(state.params, r.variables); state.cad = null; schedule(); state.step = 2; render(); } }, 'Apply optimised values')));
+}
+
+function balTable(r) {
+  const b = r.before, a = r.after, mx = o => Math.max(...Object.values(o.psi_max));
+  const lbl = k => state.meta.params[k]?.label || k;
+  return el('div', {},
+    el('div', { class: r.feasible ? 'ok' : 'warn' }, `${r.method}: ${r.feasible ? 'balanced' : 'could not remove every violation'} in ${r.iterations} iterations, ${r.evaluations} evaluations, ${fmt(r.seconds, 1)} s.`
+      + (r.stage_changes.length ? ` Stages added: ${r.stage_changes.join(', ').replace(/_/g, ' ')}.` : '')),
+    ...(r.violations_before.length ? [el('div', { class: 'warn' }, 'Before: ' + r.violations_before.join('; '))] : []),
+    ...(r.violations_after.length ? [el('div', { class: 'err' }, 'Still violated: ' + r.violations_after.join('; '))] : []),
+    el('table', {}, el('tr', {}, el('th', {}, ''), el('th', {}, 'Before'), el('th', {}, 'After')),
+      ...Object.entries(r.changes).map(([k, v]) => el('tr', {}, el('td', {}, lbl(k)), el('td', {}, fmt(v.before, 3)), el('td', {}, fmt(v.after, 3)))),
+      el('tr', {}, el('td', {}, 'TSFC [mg/N·s]'), el('td', {}, fmt(b.tsfc_mg, 2)), el('td', {}, fmt(a.tsfc_mg, 2))),
+      el('tr', {}, el('td', {}, 'Frontal area [m²]'), el('td', {}, fmt(b.frontal_area, 3)), el('td', {}, fmt(a.frontal_area, 3))),
+      el('tr', {}, el('td', {}, 'Highest ψ'), el('td', {}, fmt(mx(b), 3)), el('td', {}, fmt(mx(a), 3))),
+      ...(a.m6 != null ? [el('tr', {}, el('td', {}, 'Mixer core Mach'), el('td', {}, fmt(b.m6, 2)), el('td', {}, fmt(a.m6, 2)))] : [])),
+    el('p', {}, el('button', { class: 'primary', onclick: () => {
+      Object.assign(state.params, r.variables);
+      state.options = { ...state.options, ...Object.fromEntries(Object.entries(r.options).filter(([k]) => k.endsWith('_stages') || k === 'work_split')) };
+      state.cad = null; state.balResult = null; refresh().then(render);
+    } }, 'Apply balanced design')));
+}
+
+async function runBalance(objective) {
+  const btns = document.querySelectorAll('.bal');
+  btns.forEach(b => { b.disabled = true; });
+  $('#bal-out').replaceChildren(el('p', { class: 'hint' }, 'Balancing. This takes 10 to 30 s.'));
+  try {
+    const r = await post('/balance', { ...design(), objective, method: state.opt.method });
+    state.balResult = r;
+    $('#bal-out').replaceChildren(balTable(r));
+  } catch (e) { $('#bal-out').replaceChildren(el('div', { class: 'err' }, e.message)); }
+  btns.forEach(b => { b.disabled = false; });
 }
 
 async function runOpt() {

@@ -26,6 +26,7 @@ from . import cad
 from .cycle import DEFAULTS, PRESETS, Architecture, _cycle, analyze, full_params
 from .design import design_point
 from .optimize import DEFAULT_BOUNDS, OBJECTIVES, optimize
+from .optimizer import auto_balance, auto_balance_engine
 from .schemas import USE_CASES, EngineSpec
 
 STATIC = Path(__file__).parent / "static"
@@ -96,9 +97,10 @@ class HardwareOptions(BaseModel):
     u_tip_fan: float | None = Field(None, ge=200, le=650)
     u_tip_fan_hbpr: float | None = Field(None, ge=200, le=650)
     u_tip_hpc: float | None = Field(None, ge=200, le=650)
+    work_split: dict[Literal["fan_front", "fan_rear", "hpc"], list[float]] | None = None
 
     def to_options(self) -> dict:
-        return {k: v for k, v in self.model_dump().items() if v not in (None, [])}
+        return {k: v for k, v in self.model_dump().items() if v not in (None, [], {})}
 
 
 class DesignRequest(BaseModel):
@@ -133,6 +135,21 @@ class OptimizeRequest(DesignRequest):
     constraints: list[ConstraintModel] = Field(default_factory=list)
     method: Literal["SLSQP", "L-BFGS-B"] = "SLSQP"
     maxiter: int = Field(200, ge=1, le=2000)
+
+
+class BalanceRequest(DesignRequest):
+    objective: Literal["tsfc", "frontal_area"] = "tsfc"
+    method: Literal["SLSQP", "L-BFGS-B"] = "SLSQP"
+    psi_max: float = Field(0.42, gt=0.1, le=1.0)
+    variables: list[str] | None = None
+    allow_stage_changes: bool = True
+
+
+class SpecBalanceRequest(BaseModel):
+    spec: EngineSpec
+    objective: Literal["tsfc", "frontal_area"] = "tsfc"
+    method: Literal["SLSQP", "L-BFGS-B"] = "SLSQP"
+    psi_max: float = Field(0.42, gt=0.1, le=1.0)
 
 
 class SweepRequest(DesignRequest):
@@ -233,6 +250,30 @@ def api_optimize(req: OptimizeRequest):
     except (KeyError, ValueError) as e:
         raise HTTPException(422, str(e).strip("'\""))
     return _clean(res)
+
+
+@router.post("/balance")
+def api_balance(req: BalanceRequest):
+    """Auto-balance: remove loading and VABI violations, then minimise TSFC or frontal area."""
+    try:
+        r = auto_balance(req.arch.to_arch(), req.params, req.options.to_options(), req.objective,
+                         req.method, req.psi_max, req.variables,
+                         allow_stage_changes=req.allow_stage_changes)
+    except (KeyError, ValueError) as e:
+        raise HTTPException(422, str(e).strip("'\""))
+    r["options"] = HardwareOptions(**r["options"]).model_dump()
+    return _clean(r)
+
+
+@router.post("/spec/balance")
+def api_spec_balance(req: SpecBalanceRequest):
+    try:
+        r = auto_balance_engine(req.spec, req.objective, req.method, req.psi_max)
+    except (KeyError, ValueError) as e:
+        raise HTTPException(422, str(e).strip("'\""))
+    r["spec"] = r["spec"].model_dump(mode="json")
+    r["options"] = HardwareOptions(**r["options"]).model_dump()
+    return _clean(r)
 
 
 @router.post("/geometry")
