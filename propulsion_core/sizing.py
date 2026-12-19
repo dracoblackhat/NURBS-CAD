@@ -659,7 +659,11 @@ def size_engine(arch: Architecture, params: dict | None = None,
                         "tip-clearance losses become severe. Raise mass flow or lower OPR.")
     if n_lpt >= 9:
         warnings.append("LPT stage count hit the limit of 9; loading is above the target.")
-    return dict(summary=summary, stations=stations, rows=rows, stages=stages,
+    # blade sections: family, thickness, metal angles, camber and stagger per span station
+    from .airfoils.design import design_rows, loading_warnings
+    blade_summary = design_rows(rows, tf, float(p["gamma_c"]), float(p["gamma_t"]))
+    airfoils = dict(rows=blade_summary, warnings=loading_warnings(blade_summary))
+    return dict(summary=summary, stations=stations, rows=rows, stages=stages, airfoils=airfoils,
                 bodies=bodies, nozzles=nozzles, warnings=warnings, throughflow=tf,
                 throughflow_constants={k: float(v) for k, v in tf_c.items()},
                 layout=[three, n_f1, n_f2, n_hpc, n_hpt, n_lpt], work_split=split,

@@ -10,6 +10,7 @@ and ``propulsion_core.api.mount_static(app)``, or run the module on its own:
 """
 from __future__ import annotations
 
+import math
 import hashlib
 import json
 import os
@@ -173,7 +174,7 @@ class SensitivityRequest(DesignRequest):
 
 class CadRequest(DesignRequest):
     blades: Literal["all", "faces", "none"] = "all"
-    airfoil: Literal["naca", "dca"] = "naca"
+    airfoil: Literal["auto", "naca65", "cda", "dca", "mca", "turbine", "naca4", "naca"] = "auto"
     fillets: bool = True
 
 
@@ -181,9 +182,13 @@ def _clean(o):
     """JSON-safe: non-finite floats become None."""
     if isinstance(o, dict):
         return {k: _clean(v) for k, v in o.items()}
+    if isinstance(o, np.ndarray):
+        return _clean(o.tolist())
     if isinstance(o, (list, tuple)):
         return [_clean(v) for v in o]
-    if isinstance(o, (float, np.floating)):
+    if isinstance(o, float):                       # (also np.float64)
+        return float(o) if math.isfinite(o) else None
+    if isinstance(o, np.floating):
         return float(o) if np.isfinite(o) else None
     if isinstance(o, np.integer):
         return int(o)

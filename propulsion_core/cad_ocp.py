@@ -46,10 +46,13 @@ from OCP.BRepGProp import BRepGProp
 from OCP.GProp import GProp_GProps
 from OCP.TopTools import TopTools_ListOfShape
 
+from .airfoils import sections as airfoil_sections
+
 MM = 1000.0
+BLEND = 0.25                # weight of a neighbouring station's family where families change along the span
 SPLIT = 4          # edges per aerofoil loop (tangent continuous); fillets need more than one
 EDGE_R = 0.20      # edge radius / maximum thickness
-FILLET_K = (0.30, 0.20, 0.12, 0.06)    # root fillet radius / maximum blade thickness, tried in order
+FILLET_K = (0.30, 0.20, 0.12, 0.08, 0.05, 0.03)    # root fillet radius / maximum blade thickness, tried in order
 ROW_COLORS = {"fan": "#3d6fa5", "hpc": "#5a9bd4", "hpt": "#d9622b", "lpt": "#e0a030"}
 
 
@@ -101,81 +104,85 @@ def _revolve_loop(pts, kind) -> cq.Solid:
     return cq.Solid.revolve(wire, [], 360.0, cq.Vector(0, 0, 0), cq.Vector(1, 0, 0))
 
 
-def _section(chord, stagger, camber, tc, z, x_mid, n=21, family="naca") -> cq.Wire:
+AIRFOILS = ("auto",) + airfoil_sections.FAMILIES + ("naca",)     # "naca" = the four-digit form
+
+
+def _section_points(family, params, chord, stagger, camber, tc, n, le_radius_min):
+    """Section points [mm] about the centroid, turned by the stagger, and the curve parameters."""
+    pts, par = airfoil_sections.loop(family, camber, tc, params, n, edge_ratio=EDGE_R,
+                                     le_radius_min=le_radius_min)
+    x2, y2 = np.roll(pts[:, 0], -1), np.roll(pts[:, 1], -1)
+    cr = pts[:, 0] * y2 - x2 * pts[:, 1]
+    area = 0.5 * cr.sum()
+    cen = np.array([((pts[:, 0] + x2) * cr).sum(), ((pts[:, 1] + y2) * cr).sum()]) / (6 * area)
+    pts = (pts - cen) * chord
+    c, sn = math.cos(math.radians(stagger)), math.sin(math.radians(stagger))
+    return np.c_[c * pts[:, 0] - sn * pts[:, 1], sn * pts[:, 0] + c * pts[:, 1]], par
+
+
+def _section(chord, stagger, camber, tc, z, x_mid, n=21, family="dca", params=None,
+             le_radius_min=0.0, mix=None) -> cq.Wire:
     """Closed aerofoil wire in the plane z = const (x axial, y tangential).
 
-    family "naca": NACA four-digit thickness on a parabolic-arc camber line.
-    family "dca":  double circular arc (both surfaces circular arcs, maximum
-                   thickness at mid chord), with small edge radii.
-    """
-    u = 0.5 * (1 - np.cos(np.linspace(0, math.pi, n)))     # 0..1 along the body
-    m = 0.5 * math.tan(math.radians(camber) / 4)
-    r = EDGE_R * tc                       # edge radius / chord
-    if family == "dca":
-        s = r + (1 - 2 * r) * u           # body between the two edge circles
-        yt = r + (0.5 * tc - r) * (1 - (2 * u - 1) ** 2)
-    elif family == "naca":
-        s = (1 - r) * u
-        base = 5 * tc * (0.2969 * np.sqrt(u) - 0.126 * u - 0.3516 * u ** 2
-                         + 0.2843 * u ** 3 - 0.1015 * u ** 4)
-        yt = base + (r - base[-1]) * u ** 3
-    else:
-        raise ValueError("airfoil family must be naca or dca")
-
-    def camber_line(q):
-        if family == "dca" and abs(m) > 1e-6:      # circular arc of height m
-            rad = (0.25 + m * m) / (2 * m)
-            return np.sqrt(np.maximum(rad * rad - (q - 0.5) ** 2, 0.0)) - (rad - m)
-        return 4 * m * q * (1 - q)                 # parabolic arc
-
-    # one closed smooth curve: rounded trailing edge (and leading edge for the
-    # DCA), so the lofted blade has a single side face and its root is a single
-    # closed edge that takes a fillet
-    th = np.radians([60.0, 30.0, 0.0, -30.0, -60.0])
-    te = np.c_[1 - r + r * np.cos(th), r * np.sin(th)]          # upper -> lower
-    up = np.c_[s, yt][::-1]                                     # TE -> LE, upper
-    lo = np.c_[s, -yt]
-    # the body points where the edge circles join are left out: the spline blends there
-    if family == "dca":
-        le = np.c_[r - r * np.cos(th), r * np.sin(th)]
-        loop = np.vstack([up[1:-1], le, lo[1:-1], te[::-1]])
-    else:
-        loop = np.vstack([up[1:], lo[1:-1], te[::-1]])
-    # the same curve parameters for every section of a blade (chord length of
-    # the uncambered shape), so the loft does not pile up knots
-    seg = np.linalg.norm(np.diff(np.vstack([loop, loop[:1]]), axis=0), axis=1)
-    par = np.r_[0.0, np.cumsum(seg)] / seg.sum()
-    loop[:, 1] += camber_line(np.clip(loop[:, 0], 0, 1))
-    up, lo = loop, loop[:0]
-    pts = np.vstack([up, lo]) * chord
-    pts[:, 0] -= 0.5 * chord
-    c, sn = math.cos(math.radians(stagger)), math.sin(math.radians(stagger))
-    x = c * pts[:, 0] - sn * pts[:, 1] + x_mid
-    y = sn * pts[:, 0] + c * pts[:, 1]
+    The section comes from ``propulsion_core.airfoils.sections``: one closed
+    smooth curve with round edges, so the lofted blade has a single smooth
+    side surface and its root takes a fillet. It is stacked on its centroid
+    at (x_mid, 0) and turned by the stagger angle. ``mix`` is a list of
+    (family, params, weight) blended into the section."""
+    family = "naca4" if family == "naca" else family
+    if family not in airfoil_sections.FAMILIES:
+        raise ValueError(f"airfoil family must be one of {AIRFOILS}")
+    xy, par = _section_points(family, params, chord, stagger, camber, tc, n, le_radius_min)
+    if mix:
+        # blend with the neighbouring stations' families; all loops share one
+        # point layout, and each keeps the metal inlet angle of this station
+        le = stagger + airfoil_sections.edge_angles(family, camber, params)[0]
+        w0 = 1.0 - sum(w for _, _, w in mix)
+        xy = w0 * xy
+        for fam, prm, w in mix:
+            stag = le - airfoil_sections.edge_angles(fam, camber, prm)[0]
+            xy = xy + w * _section_points(fam, prm, chord, stag, camber, tc, n, le_radius_min)[0]
+    x, y = xy[:, 0] + x_mid, xy[:, 1]
     vec = [cq.Vector(float(a), float(b), float(z)) for a, b in zip(x, y)]
     edge = cq.Edge.makeSpline(vec, periodic=True, parameters=par.tolist())
     if SPLIT < 2:
         return cq.Wire.assembleEdges([edge])
     curve = BRep_Tool.Curve_s(edge.wrapped, 0.0, 1.0)
-    # cuts on the flat mid-chord parts, never at the leading or trailing edge
+    # cuts at the edges and at mid-chord of each surface; a root loop of four
+    # tangent edges is what the fillet builder closes reliably
     cuts = 0.25 + np.linspace(0.0, 1.0, SPLIT + 1)
     return cq.Wire.assembleEdges([cq.Edge(BRepBuilderAPI_MakeEdge(curve, float(u0), float(u1)).Edge())
                                   for u0, u1 in zip(cuts[:-1], cuts[1:])])
 
 
-def _span_angles(row, z, rm, h):
-    """(stagger, camber) in degrees at radius z [mm]."""
-    if "span" in row:               # free-vortex metal angles from the throughflow
-        sp = row["span"]
-        rr = np.array(sp["r"]) * MM
-        st = float(np.interp(z, rr, sp["stagger"]))
-        cam = float(np.interp(z, rr, sp["camber"]))
-    elif row["kind"] == "rotor":
-        st = math.degrees(math.atan(math.tan(math.radians(row["stagger"])) * z / rm))
-        cam = row["camber"] * (1.0 + 0.35 * (rm - z) / (0.5 * h))
+def row_sections(row: dict, family: str = "auto") -> list[dict]:
+    """Section recipe at each span station: (r [mm], family, params, tc, camber, stagger).
+
+    With ``auto`` the auto-designer's choice is used; a family name forces that
+    family at every station and keeps the metal inlet angle."""
+    from .airfoils.design import fallback_sections
+    family = "naca4" if family == "naca" else family
+    if "sections" in row:
+        secs = row["sections"]
     else:
-        st, cam = row["stagger"], row["camber"]
-    return max(-65.0, min(65.0, st)), max(2.0, min(110.0, cam))
+        secs = fallback_sections(row, "dca" if family == "auto" else family)
+    out = []
+    for s in secs:
+        fam, prm, stag = s["family"], s.get("params") or {}, s["stagger"]
+        if family not in ("auto", fam):
+            le_old = airfoil_sections.edge_angles(fam, s["camber"], prm)[0]
+            fam, prm = family, {}
+            stag = stag + le_old - airfoil_sections.edge_angles(fam, s["camber"])[0]
+        out.append(dict(r=s["r"] * MM, family=fam, params=prm, tc=s["tc"], camber=s["camber"],
+                        stagger=max(-72.0, min(72.0, stag)), mix=[]))
+    # where the family changes along the span the stations either side are
+    # blended (weights 1/4, 1/2, 1/4): the surface then changes shape over the
+    # span as a real blade does, and the loft stays free of ripples
+    for i, o in enumerate(out):
+        for j in (i - 1, i + 1):
+            if 0 <= j < len(out) and out[j]["family"] != o["family"]:
+                o["mix"].append((out[j]["family"], out[j]["params"], BLEND))
+    return out
 
 
 def _ring(xa, xb, ra0, rb0, ra1, rb1) -> cq.Solid:
@@ -191,24 +198,28 @@ def _shroud_dims(row):
     return 0.012 * h, max(2.0, 0.03 * h)
 
 
-def _blade(row: dict, family: str = "naca") -> cq.Shape:
+def _blade(row: dict, family: str = "auto") -> cq.Shape:
     """One blade: ThruSections loft through the five span stations, trimmed to the annulus."""
     rh = [r * MM for r in row["r_hub"]]
     rt = [r * MM for r in row["r_tip"]]
     x0, cax = row["x0"] * MM, row["cax"] * MM
     h = 0.5 * (rt[0] + rt[1] - rh[0] - rh[1])
     rm = 0.25 * (rt[0] + rt[1] + rh[0] + rh[1])
-    # five stations; the end ones are pushed past hub and tip so the loft
-    # covers the whole annulus before it is trimmed to the conical walls
-    z = np.linspace(min(rh), max(rt), 5) if "span" not in row else np.array(row["span"]["r"]) * MM
-    z = z.copy()
-    z[0], z[-1] = 0.85 * min(rh), 1.08 * max(rt)
+    # the span stations of the throughflow; the end ones are pushed past hub and
+    # tip so the loft covers the whole annulus before it is trimmed to the walls
+    secs = row_sections(row, family)
+    z = np.array([q["r"] for q in secs])
+    # (by a fraction of the span: a long overhang on a short blade makes the loft
+    # overshoot where the section family changes, and the trim then fails)
+    z[0], z[-1] = max(min(rh) - 0.12 * h - 1.0, 0.5 * min(rh)), max(rt) + 0.12 * h + 1.0
     loft = BRepOffsetAPI_ThruSections(True, False, 1e-4)       # solid, smooth (not ruled)
     loft.CheckCompatibility(False)
-    for zz in z:
-        st, cam = _span_angles(row, zz, rm, h)
-        chord = cax / max(math.cos(math.radians(st)), 0.4)
-        loft.AddWire(_section(chord, st, cam, row["tc"], zz, x0 + 0.5 * cax, family=family).wrapped)
+    for zz, q in zip(z, secs):
+        chord = cax / max(math.cos(math.radians(q["stagger"])), 0.4)
+        loft.AddWire(_section(chord, q["stagger"], q["camber"], q["tc"], zz, x0 + 0.5 * cax,
+                              family=q["family"], params=q["params"], mix=q["mix"],
+                              # a blisk root needs a leading edge the fillet can roll around
+                              le_radius_min=EDGE_R * q["tc"] if row.get("blisk") else 0.0).wrapped)
     loft.Build()
     if not loft.IsDone():
         raise RuntimeError(f"blade loft failed for {row['name']}")
@@ -254,15 +265,17 @@ def part_name(row: dict) -> str:
     return n.replace("_stator_", "_vane_ring_")                         # hpc_vane_ring_3
 
 
-def build_parts(geom: dict, blades: str = "all", airfoil: str = "naca",
+def build_parts(geom: dict, blades: str = "all", airfoil: str = "auto",
                 fillets: bool = True) -> list[Part]:
     """blades: "all", "none", or "faces" (first fan stage and last turbine
     stage only: the rows seen through the inlet and the nozzle). Blisks and
-    shroud rings are built in every mode. airfoil: "naca" or "dca"."""
+    shroud rings are built in every mode. airfoil: "auto" (family chosen per
+    span station by ``airfoils.design``) or one family for every blade:
+    naca65, cda, dca, mca, turbine, naca4.""" 
     if blades not in ("all", "none", "faces"):
         raise ValueError("blades must be all, none or faces")
-    if airfoil not in ("naca", "dca"):
-        raise ValueError("airfoil must be naca or dca")
+    if airfoil not in AIRFOILS:
+        raise ValueError(f"airfoil must be one of {AIRFOILS}")
     parts = []
     for b in geom["bodies"]:
         shape = _revolve_loop(b["loop"], b["loop_kind"]) if b.get("loop") else _revolve(b["outer"], b["inner"])
@@ -290,6 +303,7 @@ def build_parts(geom: dict, blades: str = "all", airfoil: str = "naca",
         parts.append(Part(part_name(r), r["component"], _blade(r, airfoil), ROW_COLORS[r["component"]],
                           ROW_MATERIAL[r["component"]], r["spool"], r["count"],
                           dict(kind=kind, stage=r["stage"], airfoil=airfoil, chord_mm=r["chord"] * MM,
+                               families=[q["family"] for q in row_sections(r, airfoil)],
                                stagger_deg=r["stagger"], camber_deg=r["camber"],
                                tip_shroud=bool(r.get("shroud")))))
     return parts + special
@@ -341,7 +355,7 @@ def _fillet(solid, edges, radius):
     return None
 
 
-def _blisk(row: dict, hubs: list[Part], airfoil: str = "naca", fillets: bool = True) -> Part:
+def _blisk(row: dict, hubs: list[Part], airfoil: str = "auto", fillets: bool = True) -> Part:
     """Monolithic bladed disk: a turned disk taken out of the hub, the radial
     blade array fused onto it (plus the tip-shroud ring of an adaptive fan
     stage), and stress-relief fillets at the blade roots."""
@@ -409,6 +423,7 @@ def _blisk(row: dict, hubs: list[Part], airfoil: str = "naca", fillets: bool = T
     return Part(part_name(row), row["component"], solid, ROW_COLORS[row["component"]],
                 ROW_MATERIAL[row["component"]], row["spool"], 1,
                 dict(kind="blisk", stage=row["stage"], blades=row["count"], airfoil=airfoil,
+                     families=[q["family"] for q in row_sections(row, airfoil)],
                      chord_mm=row["chord"] * MM, stagger_deg=row["stagger"],
                      camber_deg=row["camber"], tip_shroud=bool(row.get("shroud")),
                      root_fillet_mm=radius, filleted_edges=done,

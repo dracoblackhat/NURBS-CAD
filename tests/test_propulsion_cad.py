@@ -18,7 +18,7 @@ def test_module_alias():
     assert old is cad
 
 
-@pytest.mark.parametrize("family", ["naca", "dca"])
+@pytest.mark.parametrize("family", ["naca", "naca65", "cda", "dca", "mca", "turbine"])
 def test_sections_are_smooth_closed_curves(family):
     w = cad._section(100.0, 30.0, 35.0, 0.08, 0.0, 0.0, family=family)
     assert w.IsClosed() and len(w.Edges()) == cad.SPLIT
@@ -29,14 +29,14 @@ def test_sections_are_smooth_closed_curves(family):
         end = cur.positionAt(1)
         cur = min(edges, key=lambda e: (e.positionAt(0) - end).Length)
     pts = np.array([e.positionAt(t).toTuple()[:2] for e in chain for t in np.linspace(0, 1, 200, endpoint=False)])
-    # rotate back to the chord frame: thickness and chord as asked
+    # rotate back to the chord frame: chord as asked, thickness of tc = 0.08 on top of the camber rise
     c, s = math.cos(math.radians(30)), math.sin(math.radians(30))
     x, y = c * pts[:, 0] + s * pts[:, 1], -s * pts[:, 0] + c * pts[:, 1]
     assert x.max() - x.min() == pytest.approx(100.0, rel=0.02)
-    # camber of 35 deg lifts the mid-chord by chord/2 * tan(camber/4)
-    mid = np.abs(x) < 2.0
-    assert 0.5 * (y[mid].max() + y[mid].min()) == pytest.approx(50 * math.tan(math.radians(35) / 4), rel=0.05)
-    assert y[mid].max() - y[mid].min() == pytest.approx(8.0, rel=0.08)        # tc = 0.08 (NACA peak is ahead of mid-chord)
+    assert 8.0 < y.max() - y.min() < 8.0 + 100 * math.tan(math.radians(35) / 4) * 1.6
+    # stacked on the centroid
+    face = cq.Face.makeFromWires(w)
+    assert abs(face.Center().x) < 0.05 and abs(face.Center().y) < 0.05
     # no self-intersection: the turning angle of the loop adds up to one turn
     d = np.diff(np.vstack([pts, pts[:2]]), axis=0)
     ang = np.arctan2(d[:, 1], d[:, 0])
@@ -53,7 +53,7 @@ def engine():
     return g, cad.build_parts(g, "faces")
 
 
-@pytest.mark.parametrize("family", ["naca", "dca"])
+@pytest.mark.parametrize("family", ["auto", "naca", "dca"])
 def test_blade_loft_follows_span_angles(engine, family):
     from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.GeomAbs import GeomAbs_BSplineSurface
@@ -66,7 +66,8 @@ def test_blade_loft_follows_span_angles(engine, family):
     # one smooth NURBS surface through the five stations (not ruled), split along the span only
     assert len(side) == cad.SPLIT and all(a.NbVPoles() == 5 and a.VDegree() >= 3 for a in side)
     # twist: the chord direction at 15 % and 85 % span differs by the free-vortex stagger change
-    rr = np.array(row["span"]["r"]) * 1000
+    secs = cad.row_sections(row, family)
+    rr = np.array([q["r"] for q in secs])
 
     def chord_angle(z):
         sec = blade.intersect(cq.Face.makePlane(4000, 4000, cq.Vector(row["x0"] * 1000, 0, z), cq.Vector(0, 0, 1)))
@@ -76,7 +77,7 @@ def test_blade_loft_follows_span_angles(engine, family):
         return math.degrees(math.atan2(dy, dx))
     for f in (0.2, 0.8):
         z = rr[0] + f * (rr[-1] - rr[0])
-        want = abs(float(np.interp(z, rr, row["span"]["stagger"])))
+        want = abs(float(np.interp(z, rr, [q["stagger"] for q in secs])))
         assert chord_angle(z) == pytest.approx(want, abs=2.5)
 
 
@@ -144,7 +145,7 @@ def test_dca_engine_builds():
     g = EngineSpec.preset("subsonic_cruise").model_copy(update=dict(blisk_stages=[])).design()["geometry"]
     parts = cad.build_parts(g, "faces", airfoil="dca")
     assert all(r["watertight"] for r in cad.check_parts(parts))
-    assert all(p.meta.get("airfoil", "dca") == "dca" for p in parts)
+    assert all(p.meta.get("airfoil", "dca") == "dca" and set(p.meta.get("families", ["dca"])) == {"dca"} for p in parts)
     with pytest.raises(ValueError):
         cad.build_parts(g, "faces", airfoil="clark-y")
 

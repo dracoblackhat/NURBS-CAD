@@ -112,3 +112,16 @@ a.dl { display:block; text-align:center; text-decoration:none; background:var(--
 a.dl.off { background:#232c3a; color:var(--dim); pointer-events:none; font-weight:500; }
 .delta td:nth-child(3) { color:var(--good); }
 svg text { font:10px system-ui, sans-serif; fill:#8a96a6; }
+
+/* ---- blade sections and catalogue */
+.hlink { color:var(--dim); text-decoration:none; border:1px solid var(--line); border-radius:6px; padding:4px 10px; }
+.hlink:hover { color:var(--text); border-color:var(--accent); }
+#sec-plot { width:100%; height:120px; background:#10151b; border:1px solid var(--line); border-radius:6px; margin:8px 0 4px; }
+.fam { display:inline-block; padding:0 6px; border-radius:4px; font-size:11px; color:#06121f; font-weight:600; }
+body.cat main { grid-template-columns:330px 1fr; }
+body.cat #detail { overflow:auto; padding:16px 22px; }
+body.cat #list { background:var(--panel); border-right:1px solid var(--line); overflow:auto; padding:14px; }
+#cat-plot { width:100%; height:300px; background:#10151b; border:1px solid var(--line); border-radius:8px; }
+.unchk { color:var(--warn); } .chk { color:var(--good); }
+.cols { display:grid; grid-template-columns:1fr 1fr; gap:22px; }
+ul.refs { color:var(--dim); padding-left:18px; }

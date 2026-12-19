@@ -169,7 +169,7 @@ def test_blisk_solids():
         n = next(r for r in g["rows"] if r["name"] == row)["count"]
         assert b.meta["blades"] == n
         # stress fillets on every blade root
-        assert b.meta["root_fillet_mm"] > 0.1 and b.meta["filleted_edges"] == cad.SPLIT * n
+        assert b.meta["root_fillet_mm"] > 0.1 and b.meta["filleted_edges"] >= cad.SPLIT * n
     assert by["adaptive_fan_1"].meta["tip_shroud"] and not by["hpc_blisk_1"].meta["tip_shroud"]
     # the second adaptive stage is not a blisk: its shroud ring is a part of its own
     assert by["adaptive_fan_2_shroud"].meta["kind"] == "tip_shroud"

@@ -13,6 +13,7 @@
 <header>
   <h1>Engine Design</h1>
   <nav id="steps"></nav>
+  <a class="hlink" href="catalogue.html" title="Benchmark rigs and cascades, section generators">Blade catalogue</a>
   <a id="studio" href="studio.html" title="Sweeps, sensitivities and the general cycle optimiser">Cycle studio</a>
   <span id="status">loading</span>
 </header>
@@ -51,6 +52,11 @@
     <table id="stations"></table>
     <h3>Turbomachinery</h3>
     <table id="machinery"></table>
+    <h3>Blade sections <small>chosen per span station</small></h3>
+    <select id="row-pick"></select>
+    <svg id="sec-plot" xmlns="http://www.w3.org/2000/svg"></svg>
+    <table id="sec-table"></table>
+    <div id="sec-warn"></div>
     <h3>Nested channel radii <small>mm, at each stage face</small></h3>
     <table id="radii"></table>
   </section>

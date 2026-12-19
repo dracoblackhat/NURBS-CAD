@@ -135,3 +135,27 @@ All four endpoints take the `EngineSpec` JSON.
 The wizard (`/`) has four steps: mission and preset, cycle / VABI / stages with the live meridional section and guardrail lights, blisks and nozzle, 3D model and export (cutaway, wireframe, stream highlighting, STEP download). The earlier five-step page with sweeps, sensitivities and the general optimiser is kept at `/studio.html`; its endpoints are in `api/__init__.py`. `api.router` serves both sets, `api.mount_static(app)` serves `frontend/`.
 
 Mass properties are those of the solids as modelled (casings solid between flow walls, hubs without bores), so they are upper bounds.
+
+### propulsion_core blade sections and benchmark catalogue (`airfoils/`)
+
+- `sections.py`: parametric section families `naca65`, `cda`, `dca`, `mca`, `turbine` (and `naca4`).
+  `loop()` gives one closed curve with round edges and the same point layout for every family, so
+  sections of different families loft into one smooth blade. `coordinates()`, `properties()`.
+- `design.py`: the auto-designer. For every row and span station it takes the relative Mach number
+  and flow angles from the throughflow, picks the family (below Mach 0.70 NACA 65, CDA when the
+  diffusion factor is above 0.5; to 0.95 CDA; to 1.20 DCA; above that MCA; turbine rows get the
+  turbine family), sets thickness, Carter deviation, metal angles, camber and stagger, and reports
+  diffusion factor, de Haller number or Zweifel coefficient. Thresholds are in `SelectionRules`.
+  `size_engine` attaches the result as `row["sections"]` and `geometry["airfoils"]`; the CAD
+  generator lofts those sections (`airfoil="auto"`, the default) and blends neighbouring families
+  where the family changes along the span.
+- `catalogue.py`: design data, validation benchmarks and references for NASA Rotor 37, Stage 35 and
+  Rotor 67, the NASA/GE E3 fan, HPC, HPT and LPT, the VKI LS89 vane and the T106A cascade. Every
+  value carries its source and a `checked` flag; values with `checked=False` were not compared with
+  the report. **The published blade coordinates are not included.** `reconstruct(id)` builds a
+  parametric stand-in from the design data (flagged `reconstructed`, with its assumptions listed);
+  `load_coordinates()` and `compare_to_coordinates()` read a published coordinate table you supply
+  and measure how far the stand-in is from it.
+- API: `GET /api/propulsion/airfoils/families`, `POST .../airfoils/section`, `POST .../airfoils/select`,
+  `GET .../airfoils/catalogue`, `GET .../airfoils/catalogue/{id}`; `/solve` returns the sections of
+  every row. The wizard shows them under "Blade sections"; `catalogue.html` browses the catalogue.

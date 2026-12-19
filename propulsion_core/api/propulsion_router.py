@@ -19,6 +19,9 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from ..optimizer import auto_balance_engine
+from ..airfoils import catalogue as af_catalogue
+from ..airfoils import design as af_design
+from ..airfoils import sections as af_sections
 from ..schemas import USE_CASES, EngineArchitecture, EngineSpec
 from ..sizing import SIZING_DEFAULTS
 
@@ -151,7 +154,7 @@ def _stream_regions(geom: dict, mixed: bool, n: int = 180) -> dict:
     for ix, x in enumerate(xs):
         cut = []
         for nme, o, inner in walls:
-            if inner is None and o.shape[0] and not np.allclose(o[0], o[-1]) and nme in HUBS:
+            if inner is None and o.shape[0] and (abs(o[0][0] - o[-1][0]) > 1e-8 or abs(o[0][1] - o[-1][1]) > 1e-8) and nme in HUBS:
                 if o[0, 0] <= x <= o[-1, 0]:
                     cut.append((0.0, float(np.interp(x, o[:, 0], o[:, 1])), nme))
             elif inner is not None:
@@ -222,6 +225,8 @@ def solve(spec: EngineSpec):
         stages=g["stages"], layout=dict(zip(("three_stream", "fan_front", "fan_rear", "hpc", "hpt", "lpt"), g["layout"])),
         summary=g["summary"], frontal_area=tf["frontal_area"],
         flowpath=flow, geometry=dict(bodies=g["bodies"], rows=g["rows"], extent=g["extent"]),
+        airfoils=dict(rows=g["airfoils"]["rows"], warnings=g["airfoils"]["warnings"],
+                      sections={r["name"]: r["sections"] for r in g["rows"]}),
         warnings=d["warnings"], badges=_badges(spec, c, g), modes=d.get("modes"),
         solve_ms=(time.perf_counter() - t0) * 1e3))
 
@@ -256,7 +261,7 @@ def auto_balance(req: AutoBalanceRequest):
 class GenerateCadRequest(BaseModel):
     spec: EngineSpec
     blades: Literal["all", "faces", "none"] = "all"
-    airfoil: Literal["naca", "dca"] = "naca"
+    airfoil: Literal["auto", "naca65", "cda", "dca", "mca", "turbine", "naca4", "naca"] = "auto"
     fillets: bool = True
 
 
@@ -272,3 +277,73 @@ def generate_cad(req: GenerateCadRequest):
                 labels=rep["labels"], mass_properties=rep["mass_properties"], warnings=rep["warnings"],
                 step_url=f["engine.step"], cem_step_url=f["engine_cem.step"], glb_url=f["engine.glb"],
                 manifest_url=f["engine.manifest.json"], files=f)
+
+
+# ------------------------------------------------------------------ airfoils
+@router.get("/airfoils/families")
+def airfoil_families():
+    """Section families, their shape parameters and the auto-selection rules."""
+    from dataclasses import asdict
+    return dict(families=[dict(id=f, label=af_sections.LABELS[f], params=af_sections.DEFAULT_PARAMS[f])
+                          for f in af_sections.FAMILIES],
+                rules=asdict(af_design.RULES))
+
+
+class SectionRequest(BaseModel):
+    family: Literal["naca65", "cda", "dca", "mca", "turbine", "naca4"] = "dca"
+    camber: float = Field(20.0, ge=-125, le=125, description="camber-line turning [deg], signed")
+    tc: float = Field(0.06, gt=0.01, le=0.35)
+    chord: float = Field(1.0, gt=0)
+    stagger: float = Field(0.0, ge=-80, le=80)
+    params: dict[str, float] = Field(default_factory=dict)
+    n: int = Field(41, ge=11, le=201)
+
+
+@router.post("/airfoils/section")
+def airfoil_section(req: SectionRequest):
+    """Coordinates and properties of one parametric section."""
+    bad = set(req.params) - set(af_sections.DEFAULT_PARAMS[req.family])
+    if bad:
+        raise HTTPException(422, f"{req.family} has no parameter {sorted(bad)}; it takes {sorted(af_sections.DEFAULT_PARAMS[req.family])}")
+    xy = af_sections.coordinates(req.family, req.camber, req.tc, req.chord, req.stagger, req.params, req.n)
+    xc, yc, _ = af_sections.camber_line(req.family, req.camber, req.params, 61)
+    return base._clean(dict(family=req.family, coordinates=xy, camber_line=np.c_[xc, yc],
+                            properties=af_sections.properties(req.family, req.camber, req.tc, req.params)))
+
+
+class SelectRequest(BaseModel):
+    flow_in: float = Field(..., ge=-80, le=80, description="inlet flow angle [deg], positive against rotation")
+    flow_out: float = Field(..., ge=-80, le=80)
+    mach: float = Field(..., ge=0.05, le=2.5, description="inlet Mach number seen by the blade")
+    solidity: float = Field(1.2, gt=0.2, le=4)
+    span: float = Field(0.5, ge=0, le=1)
+    turbine: bool = False
+    rotor: bool = True
+    family: Literal["naca65", "cda", "dca", "mca", "turbine", "naca4"] | None = None
+
+
+@router.post("/airfoils/select")
+def airfoil_select(req: SelectRequest):
+    """Auto-design one section from flow angles, Mach number and solidity."""
+    s = af_design.section_for(req.flow_in, req.flow_out, req.mach, req.solidity, req.span,
+                              req.turbine, req.rotor, req.family)
+    s["coordinates"] = af_sections.coordinates(s["family"], s["camber"], s["tc"], 1.0, s["stagger"], s["params"])
+    return base._clean(s)
+
+
+@router.get("/airfoils/catalogue")
+def airfoil_catalogue():
+    return dict(entries=af_catalogue.list_entries())
+
+
+@router.get("/airfoils/catalogue/{entry_id}")
+def airfoil_catalogue_entry(entry_id: str, reconstruct: bool = True):
+    """Design data, benchmarks and references; with a parametric reconstruction where one is defined."""
+    try:
+        e = af_catalogue.get(entry_id)
+    except KeyError as ex:
+        raise HTTPException(404, str(ex).strip("'\""))
+    out = af_catalogue.to_dict(e)
+    out.pop("recipe")
+    out["reconstruction"] = af_catalogue.reconstruct(entry_id) if (reconstruct and e.recipe) else None
+    return base._clean(out)

@@ -30,7 +30,7 @@ const ARCH = { LBP: 'Low bypass', HBP: 'High bypass', '3STREAM_ADAPTIVE': '3-str
 const NOZZLE = { convergent: 'Convergent', convergent_divergent: 'Convergent-divergent', three_stream_ejector: 'Three-stream ejector' };
 const state = { step: 0, meta: null, preset: 'adaptive_supersonic', spec: null, sol: null, error: null,
   highlight: 'all', streams3d: 'none', balance: null, balancing: false, objective: 'tsfc', titCap: '',
-  cad: null, building: false, cadSpec: null, blades: 'all', airfoil: 'naca', fillets: true };
+  cad: null, building: false, cadSpec: null, blades: 'all', airfoil: 'auto', fillets: true, row: null };
 window.__state = state;
 const viewer = new Viewer($('#gl'));
 
@@ -206,7 +206,7 @@ function stepModel() {
     el('h2', {}, '3D model and export'),
     el('p', { class: 'hint' }, 'The viewport shows a live preview. Generate the CAD model to get exact B-Rep solids from OpenCascade, the STEP files and the mass properties.'),
     el('div', { class: 'field' }, el('label', {}, 'Blade rows'), select([['all', 'All rows'], ['faces', 'Front fan and last turbine stage only'], ['none', 'None (casings, blisks and centrebody)']], state.blades, v => { state.blades = v; })),
-    el('div', { class: 'field' }, el('label', {}, 'Aerofoil sections'), select([['naca', 'NACA thickness on arc camber'], ['dca', 'Double circular arc']], state.airfoil, v => { state.airfoil = v; })),
+    el('div', { class: 'field' }, el('label', {}, 'Aerofoil sections'), select([['auto', 'Auto: matched to Mach number and loading'], ['naca65', 'NACA 65-series everywhere'], ['cda', 'Controlled diffusion everywhere'], ['dca', 'Double circular arc everywhere'], ['mca', 'Multiple circular arc everywhere'], ['naca4', 'NACA four-digit everywhere']], state.airfoil, v => { state.airfoil = v; })),
     el('div', { class: 'field' }, el('label', {}, 'Blisk root fillets'), select([['on', 'On'], ['off', 'Off (faster build)']], state.fillets ? 'on' : 'off', v => { state.fillets = v === 'on'; })),
     el('button', { class: 'primary big', id: 'run-cad', disabled: state.building ? '' : false, onclick: runCad }, state.building ? 'Building, 1 to 4 minutes…' : 'Generate CAD model'),
     el('a', { class: 'dl' + (state.cad && !stale ? '' : ' off'), id: 'download-step', href: state.cad?.step_url || '#', download: 'engine.step' }, 'Download STEP (NURBS_CAD / CAM)'),
@@ -307,6 +307,7 @@ function paint() {            // everything that follows the solution
   if (modes) $('#modes').replaceChildren(el('tr', {}, el('th', {}, ''), el('th', {}, 'Cruise'), el('th', {}, 'Dash')),
     ...[['Thrust [kN]', 'thrust', 1e-3, 1], ['TSFC [mg/N·s]', 'tsfc_mg', 1, 2], ['Third-stream BPR', 'bpr3', 1, 2]].map(([t, k, sc, d]) =>
       el('tr', {}, el('td', {}, t), el('td', {}, fmt(modes.high_efficiency_cruise[k] * sc, d)), el('td', {}, fmt(modes.high_thrust_dash[k] * sc, d)))));
+  paintSections();
   // 3D
   if (!state.cad || state.cadSpec !== JSON.stringify(state.spec)) {
     viewer.setPreview(sol.geometry);
@@ -320,6 +321,41 @@ function paint() {            // everything that follows the solution
   viewer.setStreams(sol.flowpath.streams, sel.value);
   // stage chips depend on the solved layout
   if (state.step === 2 || state.step === 1) refreshCounts();
+}
+const FAM = { naca65: ['NACA 65', '#8fd3a8'], cda: ['CDA', '#4da3ff'], dca: ['DCA', '#ffb454'], mca: ['MCA', '#ff7b72'], turbine: ['Turbine', '#e0a030'], naca4: ['NACA 4', '#c5ccd6'] };
+let secSeq = 0;
+async function paintSections() {
+  const af = state.sol.airfoils, pick = $('#row-pick');
+  const names = af.rows.map(r => r.row);
+  if (!names.includes(state.row)) state.row = names[0];
+  pick.replaceChildren(...af.rows.map(r => el('option', { value: r.row, selected: r.row === state.row ? '' : false }, r.row.replaceAll('_', ' '))));
+  const secs = af.sections[state.row], turb = secs[0].zweifel != null;
+  const lab = ['Hub', '25%', 'Mean', '75%', 'Tip'];
+  $('#sec-table').replaceChildren(el('tr', {}, el('th', {}, 'Span'), el('th', {}, 'Section'), el('th', {}, 'Mach'), el('th', {}, 't/c'), el('th', {}, 'Camber'), el('th', {}, turb ? 'Zweifel' : 'DF')),
+    ...secs.map((q, i) => el('tr', {}, el('td', {}, lab[i] || i), el('td', {}, el('span', { class: 'fam', style: `background:${FAM[q.family][1]}` }, FAM[q.family][0])),
+      el('td', {}, fmt(q.mach)), el('td', {}, fmt(q.tc, 3)), el('td', {}, fmt(q.camber, 1) + '°'),
+      el('td', { style: !turb && q.diffusion_factor > 0.6 ? 'color:var(--bad)' : '' }, fmt(turb ? q.zweifel : q.diffusion_factor)))));
+  $('#sec-warn').replaceChildren(...af.warnings.map(w => el('div', { class: 'warn' }, w)));
+  // hub, mean and tip profiles at their stagger
+  const id = ++secSeq;
+  const shapes = await Promise.all([0, 2, 4].map(i => call('/airfoils/section', { family: secs[i].family, camber: secs[i].camber, tc: secs[i].tc, stagger: secs[i].stagger, params: secs[i].params, n: 31 })));
+  if (id !== secSeq) return;
+  const svg = $('#sec-plot'), W = svg.clientWidth || 300, H = svg.clientHeight || 120, NS = 'http://www.w3.org/2000/svg';
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.replaceChildren();
+  shapes.forEach((sh, k) => {
+    const xy = sh.coordinates, xs = xy.map(p => p[0]), ys = xy.map(p => p[1]);
+    const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+    const cw = W / 3, sc = Math.min((cw - 16) / (x1 - x0), (H - 26) / (y1 - y0));
+    const ox = k * cw + cw / 2 - sc * (x0 + x1) / 2, oy = (H - 12) / 2 + sc * (y0 + y1) / 2;
+    const pg = document.createElementNS(NS, 'polygon');
+    pg.setAttribute('points', xy.map(([x, y]) => `${(ox + sc * x).toFixed(1)},${(oy - sc * y).toFixed(1)}`).join(' '));
+    pg.setAttribute('fill', FAM[sh.family][1]); pg.setAttribute('opacity', 0.85);
+    const tx = document.createElementNS(NS, 'text');
+    tx.setAttribute('x', k * cw + cw / 2); tx.setAttribute('y', H - 4); tx.setAttribute('text-anchor', 'middle');
+    tx.textContent = `${['hub', 'mean', 'tip'][k]} · ${FAM[sh.family][0]}`;
+    svg.append(pg, tx);
+  });
 }
 let lastCounts = '';
 function refreshCounts() {
@@ -352,6 +388,7 @@ $('#wire').onchange = e => viewer.setWire(e.target.checked);
 $('#blades').onchange = e => viewer.setBlades(e.target.checked);
 $('#streams').onchange = e => { state.streams3d = e.target.value; viewer.setStreams(state.sol?.flowpath.streams, e.target.value); };
 $('#fit').onclick = () => viewer.fit();
+$('#row-pick').onchange = e => { state.row = e.target.value; paintSections(); };
 new ResizeObserver(() => { if (state.sol && state.step !== 3) drawMeridional($('#meridional'), state.sol.flowpath, state.highlight); }).observe($('#plot-wrap'));
 
 state.meta = await call('/presets');
