@@ -4,7 +4,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
-const CUT = /case|cowl|nacelle/;
+const CUT = /casing|duct|shroud|lip|nozzle|vabi|liner/;
 const ROW_COLORS = { fan: 0x3d6fa5, hpc: 0x5a9bd4, hpt: 0xd9622b, lpt: 0xe0a030 };
 
 export class Viewer {
@@ -62,8 +62,9 @@ export class Viewer {
     this.clear(this.preview);
     this.clear(this.brep);
     for (const b of geom.bodies) {
-      const loop = b.outer.slice();
-      if (b.inner) loop.push(...b.inner.slice().reverse());
+      const loop = (b.loop || b.outer).slice();
+      if (b.loop) { /* closed section given directly */ }
+      else if (b.inner) loop.push(...b.inner.slice().reverse());
       else {
         const [xa] = b.outer[0], [xb] = b.outer[b.outer.length - 1];
         loop.push([xb, 0], [xa, 0]);
@@ -106,7 +107,7 @@ export class Viewer {
       let name = '';
       for (let q = o; q; q = q.parent) name += ' ' + q.name;
       const cuttable = CUT.test(name);
-      const blade = /rotor|stator/.test(name);
+      const blade = /rotor|stator|vane|blisk|adaptive_fan/.test(name);
       const color = o.material.color ? o.material.color.clone() : new THREE.Color(0x999999);
       o.material = this.material(color, cuttable, blade ? 0.7 : 0.55);
       o.userData.cuttable = cuttable;

@@ -183,13 +183,15 @@ def test_sizing(key):
     xs = [q["x"] for q in g["stations"]]
     assert xs == sorted(xs)
     for b in g["bodies"]:
-        if b["inner"]:
+        if b.get("inner"):
             d = np.array(b["outer"])[:, 1] - np.array(b["inner"])[:, 1]
             assert d.min() > 0.002, b["name"]
     for r in g["rows"]:
         assert r["r_tip"][0] > r["r_hub"][0] > 0 and r["count"] >= 9
     names = {b["name"] for b in g["bodies"]}
-    assert ("fan_duct_case" in names) == (arch.streams == 3)
+    assert ("third_stream_shroud" in names) == (arch.streams == 3)
+    assert {"intake_lip", "core_casing", "bypass_duct_2", "nozzle_exit", "combustor_liner"} <= names
+    assert ("vabi_splitter" in names) == arch.mixed
     if arch.streams == 3:
         assert g["nozzles"]["third"]["a_exit"] == pytest.approx(o["a9_39"])
     with pytest.raises(ValueError):
@@ -211,7 +213,7 @@ def test_cad_solids_are_watertight(adaptive_parts):
     from propulsion_core import cad
     g, parts = adaptive_parts
     rep = cad.check_parts(parts)
-    assert len(parts) == len(g["bodies"]) + len(g["rows"])
+    assert len(parts) == len(g["bodies"]) + len(g["rows"]) + sum(1 for r in g["rows"] if r.get("shroud"))
     assert all(r["watertight"] for r in rep), [r["name"] for r in rep if not r["watertight"]]
     # revolved volume of the tail cone matches the Pappus integral of its profile
     tail = next(p for p in parts if p.name == "tail_cone")
@@ -237,7 +239,8 @@ def test_exports(adaptive_parts, tmp_path):
     g, parts = adaptive_parts
     step = cad.export_step(parts, tmp_path / "e.step", extra={"note": "t"})
     text = step.read_text()
-    for name in ("core_cowl", "outer_case", "fan_duct_case", "fan_rotor_1", "lpt_rotor_3_b001", "fan_rotor_4"):
+    for name in ("core_casing", "intake_lip", "third_stream_shroud", "bypass_duct_2", "vabi_splitter", "nozzle_exit",
+                 "adaptive_fan_1", "adaptive_fan_2_shroud", "fan_rotor_1", "lpt_rotor_3_001", "hpc_vane_ring_1"):
         assert name in text
     man = json.loads((tmp_path / "e.manifest.json").read_text())
     assert {p["name"] for p in man["parts"]} == {p.name for p in parts}
@@ -276,7 +279,7 @@ def test_api_cycle_endpoints(client):
         "constraints": [{"key": "tt3", "upper": 950}]}).json()
     assert r["feasible"] and r["result"]["tsfc"] <= r["start"]["tsfc"]
     g = client.post("/api/propulsion/geometry", json=body).json()
-    assert g["summary"]["n_fan"] == 4 and len(g["bodies"]) == 6
+    assert g["summary"]["n_fan"] == 4 and len(g["bodies"]) == 10
 
 
 def test_api_validation(client):
@@ -292,10 +295,17 @@ def test_api_cad_and_static(client):
     pr = PRESETS["lbpr_2s"]
     r = client.post("/api/propulsion/cad", json={"arch": pr["arch"], "params": pr["params"], "blades": "none"})
     rep = r.json()
-    assert r.status_code == 200 and rep["watertight"] and rep["solids"] == 5
+    assert r.status_code == 200 and rep["watertight"] and rep["solids"] == 9
     assert client.get(rep["files"]["engine.step"]).content[:9] == b"ISO-10303"
     assert client.get(rep["files"]["engine.glb"]).content[:4] == b"glTF"
     assert len(client.get(rep["files"]["engine.stl"]).content) > 10_000
     assert client.get(rep["files"]["engine.manifest.json"]).json()["architecture"]["streams"] == 2
+    cem = client.get(rep["files"]["engine_cem.step"]).text
+    for label in ("intake_lip", "core_casing", "bypass_duct_2", "vabi_splitter", "nozzle_exit"):
+        assert f"MANIFOLD_SOLID_BREP('{label}'" in cem
+    assert "intake_lip" in client.get(rep["files"]["engine_intake.step"]).text
+    import io, zipfile
+    z = zipfile.ZipFile(io.BytesIO(client.get(rep["files"]["engine_stl_parts.zip"]).content))
+    assert sorted(z.namelist()) == sorted(f"{n}.stl" for n in rep["labels"])
     assert "Engine Design" in client.get("/").text
     assert client.get("/vendor/three.module.js").status_code == 200

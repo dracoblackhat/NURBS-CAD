@@ -162,7 +162,7 @@ def test_free_vortex_angles():
         assert np.allclose(d["psi"], d["dh"] / d["u_mean"] ** 2)
         if not turbine:
             assert d["reaction"].min() >= 0.05 - 1e-9
-    rot = next(r for r in g["rows"] if r["name"] == "fan_rotor_1")
+    rot = next(r for r in g["rows"] if r["name"] == "adaptive_fan_rotor_1")
     assert rot["span"]["inlet"] == tf["fan_front"]["beta1"][0] and len(rot["span"]["r"]) == N_SPAN
     assert rot["span"]["stagger"][0] < rot["span"]["stagger"][-1]             # twist increases to the tip
 

@@ -25,7 +25,7 @@ const STEPS = ['Architecture', 'Flight and size', 'Cycle', 'Optimise', 'Geometry
 const state = {
   step: 0, preset: 'adaptive_supersonic', arch: null, params: {}, options: {}, meta: null, data: null,
   opt: { objective: 'tsfc', method: 'SLSQP', vars: {}, minFs: null, maxTt3: 950, maxD: '' },
-  optResult: null, cad: null, blades: 'all', sweepVar: 'opr',
+  optResult: null, cad: null, blades: 'all', airfoil: 'naca', fillets: true, sweepVar: 'opr',
 };
 const viewer = new Viewer($('#gl'));
 let timer = null, seq = 0;
@@ -227,7 +227,9 @@ const VIEWS = [
     ...hardware(),
     field('htr_fan'),
     el('div', { class: 'field' }, el('label', {}, 'Blade rows'), select([['all', 'All rows'], ['faces', 'Front fan and last turbine stage only'], ['none', 'None (cases and centrebody)']], state.blades, v => { state.blades = v; state.cad = null; })),
-    state.options.blisks.length ? el('p', { class: 'hint' }, `Blisks (${state.options.blisks.join(', ')}) are fused into single solids; allow about 10 s each.`) : '',
+    state.options.blisks.length ? el('p', { class: 'hint' }, `Blisks (${state.options.blisks.join(', ')}) are fused into single solids with root fillets; a full build takes 3 to 4 minutes.`) : '',
+    el('div', { class: 'field' }, el('label', {}, 'Aerofoil sections'), select([['naca', 'NACA thickness on arc camber'], ['dca', 'Double circular arc']], state.airfoil, v => { state.airfoil = v; state.cad = null; })),
+    el('div', { class: 'field' }, el('label', {}, 'Blisk root fillets'), select([['on', 'On (adds about a minute per engine)'], ['off', 'Off']], state.fillets ? 'on' : 'off', v => { state.fillets = v === 'on'; state.cad = null; })),
     el('button', { class: 'primary', id: 'run-cad', onclick: runCad }, 'Build B-Rep model'),
     el('div', { id: 'cad-out' }, state.cad ? cadReport(state.cad) : '')],
 ];
@@ -357,7 +359,7 @@ async function runOpt() {
 
 function cadReport(r) {
   const bad = r.parts.filter(p => !p.watertight);
-  const names = { 'engine.step': 'STEP assembly with named parts', 'engine.manifest.json': 'Part manifest: materials, spools, counts', 'engine.glb': 'GLB for web viewing', 'engine.stl': 'STL (meshed on request, may take a minute)', 'report.json': 'Design report: cycle, sizing, checks' };
+  const names = { 'engine.step': 'STEP assembly with named parts', 'engine_cem.step': 'Labelled multi-body STEP for CEM (radar-facing rows)', 'engine_intake.step': 'Labelled STEP, intake cavity only', 'engine_nozzle.step': 'Labelled STEP, nozzle cavity only', 'engine_stl_parts.zip': 'One STL per part (meshed on request)', 'engine.manifest.json': 'Part manifest: materials, spools, counts', 'engine.glb': 'GLB for web viewing', 'engine.stl': 'STL (meshed on request, may take a minute)', 'report.json': 'Design report: cycle, sizing, checks' };
   return el('div', {},
     el('div', { class: bad.length ? 'err' : 'ok' }, bad.length ? `Not watertight: ${bad.map(p => p.name).join(', ')}` : `${r.parts.length} parts, ${r.solids} solids. Every solid is closed and valid.`),
     el('div', { class: 'links' }, Object.entries(r.files).map(([n, u]) => el('a', { href: u, download: n }, names[n] || n))));
@@ -367,7 +369,7 @@ async function runCad() {
   const btn = $('#run-cad');
   btn.disabled = true; btn.textContent = 'Building';
   try {
-    const r = await post('/cad', { ...design(), blades: state.blades });
+    const r = await post('/cad', { ...design(), blades: state.blades, airfoil: state.airfoil, fillets: state.fillets });
     state.cad = r;
     $('#cad-out').replaceChildren(cadReport(r));
     await viewer.setBrep(r.files['engine.glb']);

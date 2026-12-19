@@ -109,3 +109,14 @@ Model limits: design-point only (no off-design component matching, so the third 
 design choice, not a scheduled valve), constant gas properties per section, no turbine cooling
 or bleed flows (TSFC and bypass ratio come out optimistic for hot cycles), blade shapes are
 mean-line representative rather than designed aerofoils.
+
+### propulsion_core CAD generator (`cad_ocp.py`)
+
+`build_parts(geometry, blades="all"|"faces"|"none", airfoil="naca"|"dca", fillets=True)` returns closed B-Rep solids (mm, x = engine axis):
+
+- Blades: `BRepOffsetAPI_ThruSections` loft through the five throughflow span stations, each section set to the local free-vortex stagger and camber, then trimmed to the annulus. Sections are one smooth closed curve with rounded edges.
+- Adaptive (third-stream) fan rotors carry a tip-shroud ring (`adaptive_fan_k_shroud`, or part of the blisk).
+- Blisks: turned disk cut from the hub, blade array fused in one boolean, root fillets with `BRepFilletAPI_MakeFillet`. The radius used is in the manifest (`root_fillet_mm`; 0 means OpenCascade could not close a fillet).
+- Flowpath: `intake_lip`, `core_casing`, `bypass_duct_2`, `third_stream_shroud`, `vabi_splitter`, `combustor_liner`, `nozzle_exit`, centrebody parts, `<comp>_vane_ring_k`.
+
+Exports: `export_step` (instanced assembly + manifest), `export_step_labeled(parts, path, region="all"|"intake"|"nozzle", blades="faces")` (flat multi-body STEP via `STEPControl_Writer`; every solid's entity name is its label, read back with `read_step_bodies`; loads with `cem_shape_opt.cad_io.load_cad`), `export_glb`, `export_stl`, `export_stl_parts`. `cad.py` is an alias of `cad_ocp.py`.

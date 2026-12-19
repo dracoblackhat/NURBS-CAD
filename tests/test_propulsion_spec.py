@@ -137,7 +137,7 @@ def test_ejector_shroud_and_blisk_naming():
     assert plain["nozzles"]["third"]["x_exit"] == pytest.approx(plain["nozzles"]["main"]["x_throat"])
     blisk = sorted(r["name"] for r in g["rows"] if r["blisk"])
     n_front = g["summary"]["n_fan_front"]
-    assert blisk == sorted(["fan_rotor_1", f"fan_rotor_{n_front + 1}", "hpc_rotor_1"])
+    assert n_front >= 1 and blisk == sorted(["adaptive_fan_rotor_1", "fan_rotor_1", "hpc_rotor_1"])
     with pytest.raises(ValueError, match="does not exist"):
         spec.model_copy(update=dict(blisk_stages=["lpt_9"])).design()
 
@@ -155,19 +155,29 @@ cq = pytest.importorskip("cadquery")
 
 
 def test_blisk_solids():
-    from propulsion_core import cad
+    from propulsion_core import cad_ocp as cad
     spec = EngineSpec.preset("adaptive_supersonic").model_copy(update=dict(blisk_stages=["adaptive_1", "hpc_1"]))
     g = spec.design()["geometry"]
     parts = cad.build_parts(g, "faces")
     rep = {r["name"]: r for r in cad.check_parts(parts)}
     assert all(r["watertight"] for r in rep.values())
-    assert {"fan_blisk_1", "hpc_blisk_1"} <= set(rep) and "fan_rotor_1" not in rep
+    assert {"adaptive_fan_1", "hpc_blisk_1"} <= set(rep) and "adaptive_fan_rotor_1" not in rep
     by = {p.name: p for p in parts}
-    assert by["fan_blisk_1"].count == 1 and len(by["fan_blisk_1"].shape.Solids()) == 1
-    assert by["fan_blisk_1"].meta["blades"] == next(r for r in g["rows"] if r["name"] == "fan_rotor_1")["count"]
+    for name, row in (("adaptive_fan_1", "adaptive_fan_rotor_1"), ("hpc_blisk_1", "hpc_rotor_1")):
+        b = by[name]
+        assert b.count == 1 and len(b.shape.Solids()) == 1 and b.meta["kind"] == "blisk"
+        n = next(r for r in g["rows"] if r["name"] == row)["count"]
+        assert b.meta["blades"] == n
+        # stress fillets on every blade root
+        assert b.meta["root_fillet_mm"] > 0.1 and b.meta["filleted_edges"] == cad.SPLIT * n
+    assert by["adaptive_fan_1"].meta["tip_shroud"] and not by["hpc_blisk_1"].meta["tip_shroud"]
+    # the second adaptive stage is not a blisk: its shroud ring is a part of its own
+    assert by["adaptive_fan_2_shroud"].meta["kind"] == "tip_shroud"
     # the disk was taken out of the hub, so the two do not overlap
-    assert by["fan_blisk_1"].shape.intersect(by["spinner_fan_hub"].shape).Volume() < 1.0
+    assert by["adaptive_fan_1"].shape.intersect(by["spinner_fan_hub"].shape).Volume() < 1.0
     assert cad.manifest(parts)["parts"][-1]["kind"] == "blisk"
+    plain = cad.build_parts(g, "none", fillets=False)
+    assert {p.name: p for p in plain}["hpc_blisk_1"].meta["root_fillet_mm"] == 0.0
 
 
 def test_spec_api():

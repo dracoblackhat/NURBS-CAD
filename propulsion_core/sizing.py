@@ -227,7 +227,7 @@ def size_engine(arch: Architecture, params: dict | None = None,
     fan_tip.add(0.0, r_t2)
 
     def stage_rows(comp, idx, x, rh0, rt0, rh1, rt1, ar_r, ar_s, spool, omega,
-                   dh, turbine, vx):
+                   dh, turbine, vx, label=None, lidx=None):
         """Append rotor+stator (or vane+rotor) rows; returns exit x."""
         h = 0.5 * ((rt0 - rh0) + (rt1 - rh1))
         rm = 0.25 * (rt0 + rh0 + rt1 + rh1)
@@ -264,7 +264,8 @@ def size_engine(arch: Architecture, params: dict | None = None,
             if kind == "rotor":
                 n += (n % 2 == 0)          # odd rotor counts
             rows.append(dict(
-                name=f"{comp}_{kind}_{idx}", component=comp, kind=kind,
+                name=f"{label or comp}_{kind}_{lidx or idx}", component=comp, kind=kind,
+                shroud=label == "adaptive_fan" and kind == "rotor",
                 spool=spool if kind == "rotor" else None, stage=idx,
                 x0=xx, cax=cax, chord=c, count=n,
                 r_hub=(rh0 + frac0 * (rh1 - rh0), rh0 + frac1 * (rh1 - rh0)),
@@ -289,7 +290,7 @@ def size_engine(arch: Architecture, params: dict | None = None,
                        r_h2 + a * (rh_end1 - r_h2), r_t2 + a * (rt_end1 - r_t2),
                        r_h2 + b * (rh_end1 - r_h2), r_t2 + b * (rt_end1 - r_t2),
                        s["ar_fan"], s["ar_fan"] * 1.3, "lp", w_lp, dh_f1 * split["fan_front"][i],
-                       False, 0.5 * a0c)
+                       False, 0.5 * a0c, "adaptive_fan" if three else "fan", i + 1)
         hub.add(x, r_h2 + b * (rh_end1 - r_h2))
         fan_tip.add(x, r_t2 + b * (rt_end1 - r_t2))
     mid_tip = None
@@ -308,7 +309,7 @@ def size_engine(arch: Architecture, params: dict | None = None,
                            r_h12 + a * (r_h13 - r_h12), rt_a,
                            r_h12 + b * (r_h13 - r_h12), rt_b,
                            s["ar_fan"], s["ar_fan"] * 1.3, "lp", w_lp, dh_f2 * split["fan_rear"][i],
-                           False, 0.5 * a0c)
+                           False, 0.5 * a0c, "fan", i + 1)
             hub.add(x, r_h12 + b * (r_h13 - r_h12))
             mid_tip.add(x, rt_b)
     x13 = x
@@ -448,15 +449,15 @@ def size_engine(arch: Architecture, params: dict | None = None,
                                  r_outer=case_in.pts[-1][1], a_exit=a19)
     f_ci = case_in.fn()
 
-    def shell_outer(f_in, x0, x1, n=64, t=t_w):
+    def shell_outer(f_in, x0, x1, n=64, t=t_w, front_ramp=True):
         c = _Contour()
         for xq in x0 + (x1 - x0) * 0.5 * (1 - np.cos(np.linspace(0, math.pi, n))):
             tt = (xq - x0) / (x1 - x0)
-            thick = te + (t - te) * min(1.0, 6 * tt, 6 * (1 - tt)) ** 0.7
+            thick = te + (t - te) * min(1.0, 6 * tt if front_ramp else 1.0, 6 * (1 - tt)) ** 0.7
             c.add(xq, float(f_in(xq)) + thick)
         return c
 
-    case_out = shell_outer(f_ci, case_in.x0, x_exit)
+    case_out = shell_outer(f_ci, case_in.x0, x_exit, front_ramp=three)   # 2-stream: joins the intake lip
     f_co = case_out.fn()
     if three:
         third = _Contour()
@@ -471,7 +472,7 @@ def size_engine(arch: Architecture, params: dict | None = None,
             a_here = a_3 + min(1.0, tt / 0.9) ** 2 * (a39 - a_3)
             third.add(xq, math.sqrt(float(f_co(xq)) ** 2 + a_here / math.pi))
         f_3i = third.fn()
-        outer_out = shell_outer(f_3i, third.x0, x8)
+        outer_out = shell_outer(f_3i, third.x0, x8, front_ramp=False)
         nozzles["third"] = dict(x_exit=x8, r_inner=float(f_co(x8)),
                                 r_outer=third.pts[-1][1], a_exit=a39)
 
@@ -542,8 +543,8 @@ def size_engine(arch: Architecture, params: dict | None = None,
     bodies = []
 
     def body(name, group, outer, inner, color, material, moving=None):
-        bodies.append(dict(name=name, group=group, outer=outer, inner=inner,
-                           color=color, material=material, spool=moving))
+        bodies.append(dict(name=name, group=group, outer=outer, inner=inner, loop=None,
+                           color=color, material=material, spool=moving, meta={}))
 
     body("spinner_fan_hub", "lp_rotor", _sample(f_hub, hub.x0, x13, 36), None,
          "#9aa4b1", "Ti-6Al-4V", "lp")
@@ -551,21 +552,71 @@ def size_engine(arch: Architecture, params: dict | None = None,
          "#7d8794", "Inconel 718")
     body("tail_cone" if arch.mixed else "exhaust_plug", "exhaust",
          _sample(f_hub, x5, x_c, 14), None, "#6b6f75", "Inconel 625")
-    body("core_cowl", "core", _sample(f_bi, x_s, x_end_cowl, 60),
-         _sample(f_tc, x_s, x_end_cowl, 60), "#c08a3e", "Inconel 718")
-    if three:
-        body("fan_duct_case", "case", _sample(f_co, case_in.x0, x_exit, 70),
-             _sample(f_ci, case_in.x0, x_exit, 70), "#4f7fa8", "Ti-6Al-4V")
-        body("outer_case", "case", _sample(outer_out.fn(), third.x0, third.x1, 60),
-             _sample(f_3i, third.x0, third.x1, 60), "#b9c2cc", "Ti-6Al-4V / PMC")
+
+    def shell(name, group, f_out, f_in, xa, xb, color, material, n=50):
+        body(name, group, _sample(f_out, xa, xb, n), _sample(f_in, xa, xb, n), color, material)
+
+    # inner core casing, with the VABI ring (mixed) or the core nozzle (separate) at its aft end
+    shell("core_casing", "core", f_bi, f_tc, x_s, x5, "#c08a3e", "Inconel 718", 60)
+    if arch.mixed:
+        shell("vabi_splitter", "mixer", f_bi, f_tc, x5, x_end_cowl, "#e0c060", "Inconel 625", 16)
+        bodies[-1]["meta"] = dict(vabi_open=p["vabi"] if arch.bpr_input else None,
+                                  bypass_area_m2=o["a16"], core_area_m2=o["a6"])
     else:
-        body("outer_case" if arch.mixed else "fan_nacelle", "case",
-             _sample(f_co, case_in.x0, x_exit, 70), _sample(f_ci, case_in.x0, x_exit, 70),
-             "#b9c2cc", "Ti-6Al-4V / PMC")
+        shell("nozzle_exit", "exhaust", f_bi, f_tc, x5, x_end_cowl, "#8a8f96", "Inconel 625", 20)
+        bodies[-1]["meta"] = dict(stream="core", exit_area_m2=o["a9_9"])
+
+    # outermost wall: intake lip, then the duct / shroud
+    x_in, xf = fan_tip.x0, 0.1 * fan_tip.x0
+    f_oi, f_oo = (f_3i, outer_out.fn()) if three else (f_ci, f_co)
+    t_f, t_lip, a_n = float(f_oo(xf) - f_oi(xf)), 2.2 * t_w, 0.3
+    xi = 0.5 * (1 - np.cos(np.linspace(0, math.pi, 44)))
+    xs_l = x_in + xi * (xf - x_in)
+    thick_l = np.where(xi < a_n, t_lip * np.sqrt(np.clip(1 - (1 - xi / a_n) ** 2, 0, 1)),
+                       t_lip + (t_f - t_lip) * (xi - a_n) / (1 - a_n))
+    lip = [[float(x), float(f_oi(x))] for x in xs_l[::-1]] + [
+        [float(x), float(f_oi(x) + t)] for x, t in zip(xs_l[1:], thick_l[1:])]
+    bodies.append(dict(name="intake_lip", group="intake", outer=None, inner=None, loop=lip,
+                       loop_kind="spline", color="#d7dde4", material="Ti-6Al-4V / PMC", spool=None,
+                       meta=dict(highlight_radius_m=float(f_oi(x_in)), throat_radius_m=r_t2)))
+    if three:
+        shell("bypass_duct_2", "case", f_co, f_ci, case_in.x0, x7, "#4f7fa8", "Ti-6Al-4V", 60)
+        shell("nozzle_exit", "exhaust", f_co, f_ci, x7, x_exit, "#8a8f96", "Inconel 625 / CMC", 24)
+        shell("third_stream_shroud", "case", f_oo, f_oi, xf, third.x1, "#b9c2cc", "Ti-6Al-4V / PMC", 60)
+        bodies[-1]["meta"] = dict(exit_area_m2=o["a9_39"], ejector=arch.nozzle == "ejector")
+    elif arch.mixed:
+        shell("bypass_duct_2", "case", f_co, f_ci, xf, x7, "#b9c2cc", "Ti-6Al-4V / PMC", 60)
+        shell("nozzle_exit", "exhaust", f_co, f_ci, x7, x_exit, "#8a8f96", "Inconel 625 / CMC", 24)
+    else:
+        shell("bypass_duct_2", "case", f_co, f_ci, xf, x_exit, "#b9c2cc", "Ti-6Al-4V / PMC", 60)
+        bodies[-1]["meta"] = dict(exit_area_m2=o["a9_19"])
+    for b in bodies:
+        if b["name"] == "nozzle_exit" and arch.mixed:
+            b["meta"] = dict(stream="core + bypass 2", throat_area_m2=o["a8_9"],
+                             exit_area_m2=o["a9_9"], type=arch.nozzle)
+
+    # annular combustor liner: U-section (dome forward, open to the turbine)
+    xl0, xl1 = x3 + 0.18 * L_b, x3 + 0.93 * L_b
+    xq = np.linspace(xl0, xl1, 15)
+    gap_c = 0.5 * (f_tc(xq) + f_hub_pre(xq))
+    rc_l = float(np.mean(gap_c))
+    h_l = 2 * 0.72 * float(np.min(np.minimum(f_tc(xq) - rc_l, rc_l - f_hub_pre(xq))))
+    t_l = max(0.0012, 0.05 * h_l)
+    if h_l > 4 * t_l:
+        def arc(r, a0, a1):
+            return [[xl0 + h_l / 2 + r * math.cos(a), rc_l + r * math.sin(a)]
+                    for a in np.linspace(a0, a1, 13)]
+        liner = ([[xl1, rc_l + h_l / 2]] + arc(h_l / 2, math.pi / 2, 3 * math.pi / 2)
+                 + [[xl1, rc_l - h_l / 2], [xl1, rc_l - h_l / 2 + t_l]]
+                 + arc(h_l / 2 - t_l, 3 * math.pi / 2, math.pi / 2) + [[xl1, rc_l + h_l / 2 - t_l]])
+        bodies.append(dict(name="combustor_liner", group="core", outer=None, inner=None,
+                           loop=[[float(a), float(b)] for a, b in liner], loop_kind="polygon",
+                           color="#b5532a", material="Hastelloy X / CMC", spool=None,
+                           meta=dict(height_m=h_l, wall_m=t_l, length_m=xl1 - xl0)))
 
     x_min = fan_tip.x0
     x_max = max(x_exit, x_c if not arch.mixed else x_exit)
-    r_max = max(max(q[1] for q in b["outer"]) for b in bodies)
+    r_max = max(max(q[1] for q in (b["outer"] or b["loop"])) for b in bodies)
     summary = dict(
         n_fan=n_fan, n_fan_front=n_f1, n_fan_rear=n_f2, n_hpc=n_hpc, n_hpt=n_hpt,
         n_lpt=n_lpt, rpm_lp=w_lp * 30 / math.pi, rpm_hp=w_hp * 30 / math.pi,

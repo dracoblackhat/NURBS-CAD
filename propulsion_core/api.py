@@ -11,6 +11,7 @@ import json
 import os
 import tempfile
 import threading
+import zipfile
 from pathlib import Path
 from typing import Literal
 
@@ -22,7 +23,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from . import cad
+from . import cad_ocp as cad
 from .cycle import DEFAULTS, PRESETS, Architecture, _cycle, analyze, full_params
 from .design import design_point
 from .optimize import DEFAULT_BOUNDS, OBJECTIVES, optimize
@@ -168,6 +169,8 @@ class SensitivityRequest(DesignRequest):
 
 class CadRequest(DesignRequest):
     blades: Literal["all", "faces", "none"] = "all"
+    airfoil: Literal["naca", "dca"] = "naca"
+    fillets: bool = True
 
 
 def _clean(o):
@@ -307,9 +310,12 @@ def api_spec_resolve(spec: EngineSpec):
 # ---- CAD builds are cached on disk by a hash of the request
 _CACHE = Path(os.environ.get("PROPULSION_CACHE", Path(tempfile.gettempdir()) / "propulsion_core"))
 _LOCK = threading.Lock()
-_FILES = {"engine.step": "application/step", "engine.glb": "model/gltf-binary",
-          "engine.stl": "model/stl", "engine.manifest.json": "application/json",
-          "report.json": "application/json"}
+_FILES = {"engine.step": "application/step", "engine_cem.step": "application/step",
+          "engine_intake.step": "application/step", "engine_nozzle.step": "application/step",
+          "engine.glb": "model/gltf-binary", "engine.stl": "model/stl",
+          "engine_stl_parts.zip": "application/zip",
+          "engine.manifest.json": "application/json", "report.json": "application/json"}
+_LAZY = ("engine.stl", "engine_stl_parts.zip")
 
 
 @router.post("/cad")
@@ -317,7 +323,8 @@ def api_cad(req: CadRequest):
     """Build the B-Rep model; returns the watertightness report and file URLs."""
     arch = req.arch.to_arch()
     key = hashlib.sha256(json.dumps(
-        [req.arch.model_dump(), full_params(req.params), req.options.model_dump(), req.blades],
+        [req.arch.model_dump(), full_params(req.params), req.options.model_dump(), req.blades,
+         req.airfoil, req.fillets],
         sort_keys=True).encode()).hexdigest()[:20]
     d = _CACHE / key
     with _LOCK:
@@ -325,7 +332,7 @@ def api_cad(req: CadRequest):
             try:
                 dp = design_point(arch, req.params, req.options.to_options())
                 cyc, geom = dp["cycle"], dp["geometry"]
-                parts = cad.build_parts(geom, req.blades)
+                parts = cad.build_parts(geom, req.blades, req.airfoil, req.fillets)
             except (ValueError, RuntimeError) as e:
                 raise HTTPException(422, str(e))
             d.mkdir(parents=True, exist_ok=True)
@@ -333,12 +340,20 @@ def api_cad(req: CadRequest):
                          summary=_clean(geom["summary"]))
             cad.export_step(parts, d / "engine.step", extra=extra)
             cad.export_glb(parts, d / "engine.glb")
+            # flat labelled files for the CEM importer: whole engine (radar-facing
+            # blade rows only), intake cavity, nozzle cavity
+            cad.export_step_labeled(parts, d / "engine_cem.step")
+            cad.export_step_labeled(parts, d / "engine_intake.step", region="intake")
+            cad.export_step_labeled(parts, d / "engine_nozzle.step", region="nozzle")
+            cad.save_parts(parts, d / "parts")
             checks = cad.check_parts(parts)
             (d / "report.json").write_text(json.dumps(_clean(dict(
                 id=key, parts=checks, watertight=all(c["watertight"] for c in checks),
                 solids=sum(c["count"] for c in checks), summary=geom["summary"],
                 cycle=cyc, params=full_params(req.params),
                 architecture=req.arch.model_dump(), blades=req.blades,
+                airfoil=req.airfoil, fillets=req.fillets,
+                labels=[c["name"] for c in checks],
                 options=req.options.to_options(), warnings=dp["warnings"])), indent=1))
     rep = json.loads((d / "report.json").read_text())
     rep["files"] = {n: f"/api/propulsion/cad/{key}/{n}" for n in _FILES}
@@ -352,13 +367,16 @@ def api_cad_file(key: str, name: str):
     d = _CACHE / key
     if not (d / "report.json").exists():
         raise HTTPException(404, "build this design first with POST /api/propulsion/cad")
-    if name == "engine.stl" and not (d / name).exists():
+    if name in _LAZY and not (d / name).exists():
         with _LOCK:
-            rep = json.loads((d / "report.json").read_text())
-            arch = Architecture(**rep["architecture"])
-            geom = design_point(arch, rep["params"], rep["options"])["geometry"]
-            parts = cad.build_parts(geom, rep["blades"])
-            cad.export_stl(parts, d / name)
+            parts = cad.load_parts(d / "parts")
+            if name == "engine.stl":
+                cad.export_stl(parts, d / name)
+            else:
+                files = cad.export_stl_parts(parts, d / "stl_parts")
+                with zipfile.ZipFile(d / name, "w", zipfile.ZIP_DEFLATED) as z:
+                    for f in files:
+                        z.write(f, f.name)
     return FileResponse(d / name, media_type=_FILES[name], filename=name)
 
 
