@@ -475,6 +475,35 @@ def size_engine(arch: Architecture, params: dict | None = None,
         r["r_hub"] = [float(f_hub(xa)), float(f_hub(xb))]
         r["r_tip"] = [float(f_t(xa)), float(f_t(xb))]
 
+    # ---------------- throughflow: nested channel radii and spanwise blade angles
+    import jax.numpy as jnp
+
+    from .throughflow_jax import CONSTANTS as TF_CONST, Layout, throughflow_fn
+    layout = Layout(three, n_f1, n_f2, n_hpc, n_hpt, n_lpt)
+    tf_c = {**TF_CONST, **{k: s[k] for k in ("m13", "m25", "m3", "m4", "m45", "m5", "htr_hpc", "wall", "te")},
+            "u_tip_fan": u_fan, "u_tip_hpc": s["u_tip_hpc"]}
+    tf = throughflow_fn(layout)({k: jnp.asarray(v) for k, v in o.items() if isinstance(v, float)},
+                                {k: jnp.asarray(v) for k, v in p.items()},
+                                {k: jnp.asarray(float(v)) for k, v in tf_c.items()})
+    tf = {k: ({q: np.asarray(v).tolist() for q, v in d.items()} if isinstance(d, dict)
+              else float(d)) for k, d in tf.items()}
+    for r in rows:
+        if r["component"] == "fan":
+            key, i = ("fan_front", r["stage"] - 1) if r["stage"] <= n_f1 else ("fan_rear", r["stage"] - 1 - n_f1)
+        else:
+            key, i = r["component"], r["stage"] - 1
+        d = tf[key]
+        b1, b2 = np.array(d["beta1"][i]), np.array(d["beta2"][i])
+        a1, a2 = np.array(d["alpha1"][i]), np.array(d["alpha2"][i])
+        turb = r["component"] in ("hpt", "lpt")
+        if r["kind"] == "rotor":
+            stag, cam = (b1 + b2) / 2 * (-1 if turb else 1), b1 - b2
+        else:                       # stator turns alpha2 -> alpha1; turbine vane alpha1 -> alpha2
+            stag, cam = -(a1 + a2) / 2, (a2 - a1)
+        r["span"] = dict(r=d["r"][i], stagger=stag.tolist(), camber=np.abs(cam).tolist(),
+                         inlet=(b1 if r["kind"] == "rotor" else (a1 if turb else a2)).tolist(),
+                         outlet=(b2 if r["kind"] == "rotor" else (a2 if turb else a1)).tolist())
+
     # ---------------- bodies (closed r-x profiles: outer contour, inner contour)
     bodies = []
 
@@ -546,5 +575,5 @@ def size_engine(arch: Architecture, params: dict | None = None,
     if n_lpt >= 9:
         warnings.append("LPT stage count hit the limit of 9; loading is above the target.")
     return dict(summary=summary, stations=stations, rows=rows, stages=stages,
-                bodies=bodies, nozzles=nozzles, warnings=warnings,
+                bodies=bodies, nozzles=nozzles, warnings=warnings, throughflow=tf,
                 extent=dict(x_min=x_min, x_max=x_max, r_max=r_max))

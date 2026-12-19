@@ -98,6 +98,7 @@ function renderResults(c, g, err) {
     ...st.map(([n, t, p]) => el('tr', {}, el('td', {}, n), el('td', {}, fmt(c[t], 0)), el('td', {}, fmt(c[p] / 1000, 1)))));
   const m = $('#machinery');
   if (!g) { m.replaceChildren(); return; }
+  renderAngles();
   const s = g.summary;
   m.replaceChildren(
     el('tr', {}, el('th', {}, ''), el('th', {}, 'Stages'), el('th', {}, 'ψ mean'), el('th', {}, 'rpm')),
@@ -111,6 +112,20 @@ function renderResults(c, g, err) {
     el('tr', {}, el('td', {}, 'Tip speed fan / HPC'), el('td', { colspan: 3 }, `${fmt(s.tip_speeds.fan, 0)} / ${fmt(s.tip_speeds.hpc, 0)} m/s`)),
     el('tr', {}, el('td', {}, 'Max diameter'), el('td', { colspan: 3 }, fmt(s.max_diameter, 3) + ' m')),
     el('tr', {}, el('td', {}, 'Throat / exit area'), el('td', { colspan: 3 }, `${fmt(s.nozzle_throat_area, 3)} / ${fmt(s.nozzle_exit_area, 3)} m²`)));
+}
+
+function renderAngles() {
+  const g = state.data, pick = $('#row-pick');
+  if (!g) return;
+  const names = g.rows.map(r => r.name);
+  const cur = names.includes(state.row) ? state.row : names[0];
+  state.row = cur;
+  pick.replaceChildren(...names.map(n => el('option', { value: n, selected: n === cur ? '' : false }, n.replace(/_/g, ' '))));
+  const r = g.rows.find(q => q.name === cur), sp = r.span, rotor = r.kind === 'rotor';
+  $('#angles').replaceChildren(
+    el('tr', {}, el('th', {}, 'Span'), el('th', {}, 'r [mm]'), el('th', {}, rotor ? 'β1 [°]' : 'α in [°]'), el('th', {}, rotor ? 'β2 [°]' : 'α out [°]'), el('th', {}, 'Camber')),
+    ...sp.r.map((rr, i) => el('tr', {}, el('td', {}, ['Hub', '25%', 'Mean', '75%', 'Tip'][i]), el('td', {}, fmt(rr * 1000, 1)),
+      el('td', {}, fmt(sp.inlet[i], 1)), el('td', {}, fmt(sp.outlet[i], 1)), el('td', {}, fmt(sp.camber[i], 1)))));
 }
 
 function renderSens(r) {
@@ -326,6 +341,7 @@ $('#next').onclick = () => { state.step = Math.min(STEPS.length - 1, state.step 
 $('#cut').onchange = e => viewer.setCut(e.target.checked);
 $('#blades').onchange = e => viewer.setBlades(e.target.checked);
 $('#fit').onclick = () => viewer.fit();
+$('#row-pick').onchange = e => { state.row = e.target.value; renderAngles(); };
 
 state.meta = await (await fetch(API + '/meta')).json();
 loadPreset(state.preset);

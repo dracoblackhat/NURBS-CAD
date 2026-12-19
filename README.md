@@ -51,6 +51,20 @@ cad.export_glb(parts, "engine.glb"); cad.export_stl(parts, "engine.stl")
 | CAD | `cad.py` | Revolved B-spline bodies and lofted blades trimmed to the annulus; blade rows are instanced. STEP assembly keeps part names; the manifest adds material, spool and counts. Units mm, axis x. |
 | API / UI | `api.py`, `static/` | `/api/propulsion/{meta,analyze,sensitivity,sweep,optimize,geometry,cad}`; `router` and `mount_static(app)` plug into a host FastAPI app. three.js is vendored, so the page works offline. |
 
+### Physics modules
+
+- `atmosphere.py`: `isa(alt, dtisa)` returns `(T0, P0, rho0)`. Layers are blended over 100 m so the
+  lapse rate has no kink at 11 and 20 km.
+- `cycle_jax.py` (`cycle.py` is an alias): the cycle above. Per-stream exits `mdot<k>, v<k>, pe<k>,
+  a9_<k>` (k = 9 core, 19 second bypass, 39 third stream) satisfy
+  `Fn = sum(mdot_e*V_e + (P_e - P0)*A_e) - mdot_0*V0`; `mdot_core`, `mdot_byp2`, `mdot_byp3` are
+  scaled to the thrust target. `third_stream_open` modulates the third stream continuously.
+- `throughflow_jax.py`: `throughflow(Layout, cycle_out, params)` gives hub/tip radii of the three
+  nested channels at every stage face (`channels[face, stream, hub|tip]`), spool rpm, `psi`, `phi`
+  and free-vortex `beta1, beta2, alpha1, alpha2` at 5 span stations. `cycle_throughflow_fn(arch,
+  layout)` is the jitted end-to-end map for gradients. Sizing attaches these angles to each blade
+  row and the CAD lofts the blades from them.
+
 ### EngineSpec (`schemas.py`)
 
 ```python

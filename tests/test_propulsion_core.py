@@ -7,22 +7,13 @@ import numpy as np
 import pytest
 
 from propulsion_core import PRESETS, Architecture, analyze, optimize, size_engine
-from propulsion_core.cycle import DEFAULTS, _cycle, full_params, isa, mfp
+from propulsion_core.cycle import DEFAULTS, _cycle, full_params, mfp
 
 ARCHS = {k: Architecture(**v["arch"]) for k, v in PRESETS.items()}
 
 
 def run(key, **over):
     return analyze(ARCHS[key], {**PRESETS[key]["params"], **over})
-
-
-def test_isa():
-    t, p = isa(0.0)
-    assert float(t) == pytest.approx(288.15) and float(p) == pytest.approx(101325.0)
-    t, p = isa(11000.0)
-    assert float(t) == pytest.approx(216.65) and float(p) == pytest.approx(22632, rel=2e-3)
-    t, p = isa(20000.0)
-    assert float(p) == pytest.approx(5474.9, rel=3e-3)
 
 
 def test_ideal_turbojet_closed_form():

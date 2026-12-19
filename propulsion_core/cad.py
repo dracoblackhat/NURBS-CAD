@@ -92,7 +92,12 @@ def _blade(row: dict) -> cq.Shape:
     z0, z1 = 0.85 * min(rh), 1.08 * max(rt)
     wires = []
     for z in (z0, 0.5 * (z0 + z1), z1):
-        if row["kind"] == "rotor":
+        if "span" in row:           # free-vortex metal angles from the throughflow
+            sp = row["span"]
+            rr_mm = np.array(sp["r"]) * MM
+            st = float(np.interp(z, rr_mm, sp["stagger"]))
+            cam = float(np.interp(z, rr_mm, sp["camber"]))
+        elif row["kind"] == "rotor":
             st = math.degrees(math.atan(math.tan(math.radians(row["stagger"])) * z / rm))
             cam = row["camber"] * (1.0 + 0.35 * (rm - z) / (0.5 * h))
         else:
