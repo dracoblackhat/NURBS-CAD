@@ -358,9 +358,10 @@ class SurfaceGeometry:
     dS: jnp.ndarray  # (P,) area weights [m^2] (Jacobian * Gauss weight * trim mask)
     Su: Optional[jnp.ndarray] = None
     Sv: Optional[jnp.ndarray] = None
+    pid: Optional[jnp.ndarray] = None  # (P,) patch index of every node (per-patch materials)
 
 
-jax.tree_util.register_dataclass(SurfaceGeometry, data_fields=["r", "n", "dS", "Su", "Sv"], meta_fields=[])
+jax.tree_util.register_dataclass(SurfaceGeometry, data_fields=["r", "n", "dS", "Su", "Sv", "pid"], meta_fields=[])
 
 
 def _ctrl_from(x, pq: PatchQuad):
@@ -401,6 +402,7 @@ def surface_geometry(x, quad: Quadrature, return_tangents: bool = False) -> Surf
             sus.append((Su * L).reshape(-1, 3))
             svs.append((Sv * L).reshape(-1, 3))
     g = SurfaceGeometry(jnp.concatenate(rs), jnp.concatenate(ns), jnp.concatenate(dss))
+    g.pid = jnp.asarray(np.concatenate([np.full(pq.wq.size, i, np.int32) for i, pq in enumerate(quad.patches)]))
     if return_tangents:
         g.Su, g.Sv = jnp.concatenate(sus), jnp.concatenate(svs)
     return g
