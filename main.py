@@ -104,6 +104,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "coated_metal)")
     m.add_argument("--list-materials", action="store_true", help="print material presets and exit")
     m.add_argument("--mom-cells-per-wavelength", type=float, default=10.0, help="MoM-IBC mesh density")
+    m.add_argument("--mom-formulation", choices=["cfie", "efie"], default="cfie",
+                   help="MoM-IBC integral equation (cfie has no interior resonances)")
     m.add_argument("--mom-max-unknowns", type=int, default=8000, help="refuse MoM-IBC problems larger than this")
 
     p.add_argument("--json", default=None, help="also write the summary as JSON to this path")
@@ -284,7 +286,7 @@ def run(args, log=print) -> RunSummary:
     sig_kw = dict(length_scale=args.length_scale, quad_order=args.quad_order, cell_size=args.cell_size,
                   solver=solver, material=material, log=log,
                   mom_kw=dict(cells_per_wavelength=args.mom_cells_per_wavelength,
-                              solver_kw=dict(max_unknowns=args.mom_max_unknowns)))
+                              solver_kw=dict(max_unknowns=args.mom_max_unknowns, formulation=args.mom_formulation)))
     sig0 = _sector_sigma(patches, freqs, az, el, pols, **sig_kw)
 
     keep, keep_desc = _keep_ins_from_args(args, x0, log)

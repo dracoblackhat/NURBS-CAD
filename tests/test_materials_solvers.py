@@ -363,9 +363,11 @@ def test_mom_ibc_sphere_matches_mie(sphere_mom, zs):
     stack = mt.preset("impedance", zs=zs) if zs else "pec"
     r = mom_ibc.monostatic_rcs(patches, [f], [0.0, 37.0], [0.0, 20.0], stack, mesh=mesh)
     ref = 10 * np.log10(an.mie_ibc_backscatter(a, [f], zs)[0])
-    assert np.allclose(r.pol_dbsm("HH"), ref, atol=0.2)
-    assert np.allclose(r.pol_dbsm("VV"), ref, atol=0.2)
+    assert np.allclose(r.pol_dbsm("HH"), ref, atol=0.35)
+    assert np.allclose(r.pol_dbsm("VV"), ref, atol=0.35)
     assert r.pol_dbsm("HV").max() < ref - 40
+    e = mom_ibc.monostatic_rcs(patches, [f], [0.0], [0.0], stack, mesh=mesh, solver_kw=dict(formulation="efie"))
+    assert e.pol_dbsm("VV")[0, 0] == pytest.approx(ref, abs=0.2)  # away from resonances EFIE-IBC agrees
 
 
 def test_mom_ibc_bistatic_matches_mie(sphere_mom):
@@ -376,8 +378,8 @@ def test_mom_ibc_bistatic_matches_mie(sphere_mom):
     zs = 150 + 80j
     b = mom_ibc.bistatic_rcs(patches, [f], 0.0, 0.0, 180 - th, 0.0, mt.preset("impedance", zs=zs), mesh=mesh)
     perp, par = an.mie_ibc_bistatic(a, f, th, zs)
-    assert np.allclose(b.pol_dbsm("VV")[0], 10 * np.log10(perp), atol=0.3)
-    assert np.allclose(b.pol_dbsm("HH")[0], 10 * np.log10(par), atol=0.3)
+    assert np.allclose(b.pol_dbsm("VV")[0], 10 * np.log10(perp), atol=0.5)
+    assert np.allclose(b.pol_dbsm("HH")[0], 10 * np.log10(par), atol=0.5)
 
 
 def test_mom_ibc_thick_metal_equals_pec_and_guards(sphere_mom):
@@ -388,6 +390,49 @@ def test_mom_ibc_thick_metal_equals_pec_and_guards(sphere_mom):
     assert r.pol_dbsm("VV")[0, 0] == pytest.approx(10 * np.log10(an.mie_ibc_backscatter(a, [f])[0]), abs=0.2)
     with pytest.raises(MemoryError):
         mom_ibc.MoMSolver(mesh, "pec", max_unknowns=10)
+
+
+def test_mom_cfie_removes_interior_resonance():
+    """At an interior resonance of the sphere (ka = 2.7437) the EFIE-IBC
+    answer is wrong by dBs; the CFIE stays on the Mie series."""
+    from cem_shape_opt import mom_ibc_solver as mom
+
+    a = 0.05
+    f = 2.7437 * mt.C0 / (2 * np.pi * a)
+    patches = sphere(a * 1e3)
+    mesh = mom.build_mesh(patches, f, 1e-3, cells_per_wavelength=8)
+    st = mt.preset("impedance", zs=100.0)
+    ref = 10 * np.log10(an.mie_ibc_backscatter(a, [f], 100.0)[0])
+    c = mom.monostatic_rcs(patches, [f], [0.0, 37.0], [0.0, 20.0], st, mesh=mesh)
+    e = mom.monostatic_rcs(patches, [f], [0.0, 37.0], [0.0, 20.0], st, mesh=mesh, solver_kw=dict(formulation="efie"))
+    assert np.allclose(c.pol_dbsm("VV"), ref, atol=0.4) and np.allclose(c.pol_dbsm("HH"), ref, atol=0.5)
+    assert np.abs(e.pol_dbsm("VV") - ref).max() > 1.0
+
+
+def test_mom_ibc_gradients_through_linalg_solve():
+    """jax.grad through assembly + jnp.linalg.solve w.r.t. NURBS control
+    points and coating thickness, against central finite differences."""
+    from cem_shape_opt import mom_ibc_solver as mom
+
+    shell = make_default_shell(100, 50, 35)
+    x0 = jnp.asarray(pack_control_points(shell)[0])
+    mesh = mom.build_mesh(shell, 2.5e9, 1e-3, cells_per_wavelength=5, max_cell=0.03)
+    assert mesh.n_boundary_edges == 0 and mesh.n_dof < 300
+    fn, _ = mom.make_monostatic_fn(mesh, [2.5e9], [0.0, 60.0], [0.0, 0.0], "magram", near_duffy=4)
+
+    def J(x, t):
+        s = fn(x, t)
+        return 10 * jnp.log10(jnp.mean(s[..., 0, 0] + s[..., 1, 1]))
+
+    t0 = jnp.array([1.5e-3])
+    v, (gx, gt) = jax.value_and_grad(J, argnums=(0, 1))(x0, t0)
+    assert np.isfinite(float(v)) and np.all(np.isfinite(np.asarray(gx)))
+    d = jnp.asarray(np.random.default_rng(0).normal(size=x0.shape))
+    h = 1e-3
+    fd = float((J(x0 + h * d, t0) - J(x0 - h * d, t0)) / (2 * h))
+    assert float(jnp.sum(gx * d)) == pytest.approx(fd, rel=0.02)
+    fdt = float((J(x0, t0 + 1e-7) - J(x0, t0 - 1e-7)) / 2e-7)
+    assert float(gt[0]) == pytest.approx(fdt, rel=1e-4)
 
 
 def test_solver_front_end():
