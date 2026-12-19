@@ -160,6 +160,11 @@ class Ctx:
         raise FeatureError(f"bad profile {ref!r}")
 
     def path(self, ref):
+        if isinstance(ref, str) and ref in self.state.bodies and ref not in self.state.sketches:
+            try:
+                return connect_wire(k.edges(self.state.bodies[ref]))
+            except k.KernelError as e:
+                raise FeatureError(str(e)) from e
         if isinstance(ref, str):
             ref = {"sketch": ref}
         if isinstance(ref, dict) and "sketch" in ref:

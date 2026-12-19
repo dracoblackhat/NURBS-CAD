@@ -34,9 +34,17 @@ class History:
 
     def modified(self, s):
         try:
-            return list(self.o.Modified(s))
+            out = list(self.o.Modified(s))
         except Exception:
-            return []
+            out = []
+        if not out and hasattr(self.o, "ModifiedShape"):
+            try:
+                m = self.o.ModifiedShape(s)
+                if m is not None and not m.IsNull() and not m.IsSame(s):
+                    out = [m]
+            except Exception:
+                pass
+        return out
 
     def deleted(self, s):
         try:
@@ -65,10 +73,13 @@ class State:
     sketches: dict = field(default_factory=dict)      # feature id -> SketchGeometry
     planes: dict = field(default_factory=dict)        # feature id -> Plane
     tools: dict = field(default_factory=dict)         # feature id -> [ToolRecord]
+    sheets: dict = field(default_factory=dict)        # sheet-metal model id -> SheetModel
+    frames: dict = field(default_factory=dict)        # feature id -> [member / plate records]
 
     def copy(self) -> "State":
         return State(dict(self.variables), dict(self.bodies), dict(self.body_names), dict(self.names),
-                     dict(self.sketches), dict(self.planes), {a: list(b) for a, b in self.tools.items()})
+                     dict(self.sketches), dict(self.planes), {a: list(b) for a, b in self.tools.items()},
+                     dict(self.sheets), {a: list(b) for a, b in self.frames.items()})
 
     # ------------------------------------------------------------------ bodies
     def is_solid(self, bid) -> bool:

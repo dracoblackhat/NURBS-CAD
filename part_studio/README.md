@@ -44,6 +44,10 @@ ps.save("bracket.partstudio.json")
 | `features.py` | All feature implementations. |
 | `studio.py` | Document, regeneration (incremental cache, rollback, per-feature errors), configurations, JSON. |
 | `kernel.py` | OpenCascade helpers, tessellation, STEP/IGES/BREP I/O. |
+| `surfacing.py` | Surface and 3D-curve features. |
+| `analysis.py` | Surface diagnostics (curvature, zebra, dihedral, draft). |
+| `sheetmetal.py` | Sheet-metal model, folded solid, flat pattern, DXF. |
+| `frames.py` | Structural frames, gussets, end caps, cut list. |
 
 ## What is in
 
@@ -69,7 +73,46 @@ ps.save("bracket.partstudio.json")
   separate (`plate.end|plate.side.L2`). Geometric queries (`{"type": "edge", "parallel": "z"}`) are also
   stored as-is and re-evaluated on every regeneration.
 
+## Surfacing, diagnostics, sheet metal, frames
+
+- **Surfaces and curves are bodies** like any other: `surface_extrude`, `surface_loft`, `boundary_surface`
+  (two curves, or a four-sided patch with cross curves), `fill_surface` (N-sided, G0/G1/G2 to neighbours,
+  through points), `ruled_surface`, `offset_surface`, `thicken`, `trim`, `mutual_trim`, `knit` (to a solid
+  when watertight), `projected_curve` (onto faces, or from two sketches), `bridging_curve` (G0/G1/G2).
+- **Diagnostics** on a regeneration result: `res.curvature(kind="gaussian"|"mean"|"max"|"min")`,
+  `res.zebra()`, `res.dihedral()` (per-edge angle and G0/G1/G2 class), `res.draft_analysis(pull, min_angle)`.
+  Each returns mesh arrays with per-vertex values and colours plus numeric summaries.
+- **Sheet metal**: `sheet_metal` (base wall, thickness, bend radius, K-factor), `flange`, `hem`,
+  `sheet_metal_cut`. Walls and bends are stored once in flat coordinates; the folded solid and
+  `res.flat_pattern()` (outline, bend table with allowance / deduction, area) are both generated from
+  that on every regeneration. Bend reliefs on partial flanges and corner reliefs where two bends meet
+  are added automatically. `res.export_flat_dxf(path)` writes outline and bend-line layers.
+- **Frames**: `frame` routes a library profile (square / rectangular / round tube, angle, channel,
+  I-beam, flat, bar) or a custom sketch profile along sketch lines and arcs, 3D polylines or model
+  edges, one body per member, with mitred or butt (coped) corners. `gusset`, `end_cap`, and
+  `res.cut_list()` (grouped members with cut length, end angles and totals, plus plates).
+
+```python
+ps.add("sheet_metal", id="sm", profile=sk, thickness=2, bend_radius=3, k_factor=0.4)
+ps.add("flange", id="fl", edges={"wall": "sm", "flat_point": [50, 0]}, length=20)
+res = ps.regenerate()
+res.flat_pattern()["bend_lines"]; res.export_flat_dxf("flat.dxf")
+
+ps.add("frame", id="fr", profile={"type": "square_tube", "size": 40, "wall": 3}, path=layout_sketch)
+ps.regenerate().cut_list()
+```
+
 ## Known limits
+
+- Boundary surfaces take two curves, or two plus two cross curves (no general curve networks).
+  Mutual trim works on two surfaces at a time.
+- Zebra values are computed per vertex for one view direction; a live viewer should run the same
+  formula in a shader from the returned normals.
+- Sheet metal: flanges go on straight edges and start at the edge (no inside/outside alignment options
+  or mitred flange ends); reliefs cut the parent wall only; cuts across a bend are not supported; a
+  closed hem is modelled with a 0.02 x thickness gap; no convert-solid-to-sheet-metal yet.
+- Frames: there is no 3D sketch entity yet, so 3D routes are given as point lists or picked edges;
+  joints of three or more members are coped in path order; no trim-to-face or weld beads.
 
 - No browser UI yet; this is the engine and document format the UI will drive.
 - Guide-curve lofts: two profiles; spans between guides are bilinear Coons patches (exact on the guides,

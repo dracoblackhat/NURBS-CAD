@@ -107,6 +107,53 @@ class Result:
                            "faces": ranges, "edges": lines})
         return {"bodies": bodies}
 
+    # ---- surface diagnostics (see analysis.py); arrays are numpy, ready for vertex colours
+    def _analysis_shape(self, bodies):
+        ids = [bodies] if isinstance(bodies, str) else (bodies or list(self.state.bodies))
+        shapes = [self.state.bodies[b] for b in ids if k.faces(self.state.bodies[b])]
+        if not shapes:
+            raise StudioError("no surfaces to analyse")
+        return shapes[0] if len(shapes) == 1 else k.compound(shapes)
+
+    def curvature(self, bodies=None, kind="gaussian", **kw):
+        from . import analysis
+        return analysis.curvature(self._analysis_shape(bodies), kind, face_names=self.state.names, **kw)
+
+    def zebra(self, bodies=None, view_direction=(0, 0, 1), stripes=12, **kw):
+        from . import analysis
+        return analysis.zebra(self._analysis_shape(bodies), view_direction, stripes, **kw)
+
+    def draft_analysis(self, bodies=None, pull_direction=(0, 0, 1), min_angle_deg=3.0, **kw):
+        from . import analysis
+        return analysis.draft(self._analysis_shape(bodies), pull_direction, min_angle_deg,
+                              face_names=self.state.names, **kw)
+
+    def dihedral(self, bodies=None, **kw):
+        from . import analysis
+        return analysis.dihedral(self._analysis_shape(bodies), face_names=self.state.names, **kw)
+
+    # ---- sheet metal
+    def flat_pattern(self, model: str | None = None) -> dict:
+        """Flat pattern of a sheet-metal model: outline loops, bend table, area, size, kernel face."""
+        from . import sheetmetal
+        sheets = self.state.sheets
+        if model is None:
+            if len(sheets) != 1:
+                raise StudioError("say which sheet-metal model")
+            model = next(iter(sheets))
+        if model not in sheets:
+            raise StudioError(f"no sheet-metal model '{model}'")
+        return sheetmetal.build_flat(sheets[model])
+
+    def export_flat_dxf(self, path, model: str | None = None):
+        from . import sheetmetal
+        return sheetmetal.write_dxf(self.flat_pattern(model), str(path))
+
+    # ---- frames
+    def cut_list(self) -> list:
+        from . import frames
+        return frames.cut_list(self.state)
+
     def export_step(self, path, bodies=None):
         ids = bodies or list(self.state.bodies)
         if not ids:
