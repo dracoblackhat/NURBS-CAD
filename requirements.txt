@@ -6,3 +6,7 @@ mcp                  # optional: MCP server for scripted features (python -m par
 starlette            # optional: collaboration WebSocket server (uvicorn "pdm.server:create_app" --factory)
 uvicorn              # optional: as above
 websockets           # optional: as above
+scipy                # optional: simulation (FEA)
+gmsh                 # optional: simulation meshing (needs libGLU: apt install libglu1-mesa)
+rhino3dm             # optional: Rhino 3DM import / export
+pillow               # optional: Render Studio image output

@@ -425,7 +425,11 @@ def feat_import(ctx, p):
             if shape.IsNull():
                 raise FeatureError("embedded geometry is unreadable")
         elif p.get("path"):
-            shape = k.read_cad(p["path"])
+            from . import exchange
+            try:
+                shape = exchange.load_shape(p["path"])
+            except exchange.ExchangeError as e:
+                raise FeatureError(str(e)) from e
         else:
             raise FeatureError("import needs a path or embedded geometry")
     except k.KernelError as e:

@@ -747,6 +747,16 @@ class Assembly:
                         "triangles": tris})
         return {"instances": out}
 
+    def export(self, path, format: str | None = None, **options) -> str:
+        """Write the assembled instances to STEP, IGES, BREP, STL, OBJ, glTF / GLB or 3DM (by file extension)."""
+        from . import exchange
+        insts = self._active()
+        try:
+            return exchange.export_shapes([self.world_shape(i["id"]) for i in insts], path, format,
+                                          names=[i.get("name") or i["id"] for i in insts], **options)
+        except exchange.ExchangeError as e:
+            raise AssemblyError(str(e)) from e
+
     def export_step(self, path):
         k.write_step([self.world_shape(i["id"]) for i in self._active()], str(path))
         return str(path)

@@ -193,6 +193,26 @@ Tools: `language_reference`, `list_features`, `validate_script` (errors with lin
 STEP export), `save_script`, `list_scripts`, `get_script`, `add_feature_to_studio`. The server only
 writes inside the script library and the workspace folder (`--library`, `--workspace`).
 
+## Import and export
+
+`part_studio.exchange` reads and writes by file extension; `studio.import_cad(path)`, `studio.import_dxf(path)`,
+`result.export(path)` and `assembly.export(path)` use it.
+
+| Format | Import | Export | How |
+|---|---|---|---|
+| STEP, IGES, BREP | yes | yes | OpenCascade, exact geometry |
+| STL, OBJ, glTF / GLB | yes | yes | built in; imports are sewn into a solid when the mesh is closed |
+| DXF | yes (2D, into a sketch) | yes (sketches, flat patterns, drawings) | built in |
+| Rhino 3DM | meshes, NURBS curves and surfaces | meshes | `rhino3dm`; trimmed faces come in untrimmed |
+| DWG | with the ODA File Converter | with the ODA File Converter | free converter, set `NURBS_CAD_ODA` |
+| Parasolid X_T, ACIS SAT, SolidWorks, Creo, NX, CATIA, Inventor | through a translator | through a translator | see below |
+
+The last row are closed formats: reading them needs the vendor's kernel or a licensed translator (Datakit, CAD
+Exchanger, HOOPS Exchange, or the CAD system itself). `exchange.register_translator(extensions, importer, exporter)`
+or `exchange.command_translator(extensions, "converter {input} {output}")` plugs one in and the files then import
+like any other. Without one, the import fails with a message that says so. `exchange.formats()` lists what the
+running installation can do.
+
 ## Known limits
 
 - PartScript: names, calls and argument counts are checked at compile time, types and units at run

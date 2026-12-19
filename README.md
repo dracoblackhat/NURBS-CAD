@@ -33,3 +33,12 @@ See [part_studio/README.md](part_studio/README.md). Tests: `pytest tests/test_pa
 branches, feature and geometry compare, three-way merge, a real-time collaboration hub (concurrent edits,
 live cursors, comments, tasks, WebSocket server) and release management (revision schemes, approvals,
 audit trail, automatic BOM). See [pdm/README.md](pdm/README.md). Tests: `pytest tests/test_pdm.py`.
+
+## Drawings, simulation, rendering, data exchange
+
+- [`drawing/`](drawing/README.md): associative 2D drawings (orthographic, section, detail and isometric views,
+  dimensions, GD&T, surface finish, hole tables, BOM balloons) to SVG, PDF and DXF.
+- [`simulation/`](simulation/README.md): linear static stress / displacement and modal frequency analysis.
+- [`render/`](render/README.md): Render Studio, a physically based path tracer.
+- [`part_studio/exchange.py`](part_studio/README.md#import-and-export): STEP, IGES, BREP, STL, OBJ, glTF / GLB, DXF,
+  3DM; DWG through the ODA converter; proprietary formats through a pluggable translator.

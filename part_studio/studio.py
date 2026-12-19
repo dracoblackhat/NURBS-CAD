@@ -161,6 +161,18 @@ class Result:
         from . import frames
         return frames.cut_list(self.state)
 
+    def export(self, path, bodies=None, format: str | None = None, **options) -> str:
+        """Write bodies to STEP, IGES, BREP, STL, OBJ, glTF / GLB or 3DM (by file extension)."""
+        from . import exchange
+        ids = bodies or self.bodies
+        if not ids:
+            raise StudioError("nothing to export")
+        try:
+            return exchange.export_shapes([self.state.bodies[b] for b in ids], path, format,
+                                          names=[self.state.body_names.get(b, b) for b in ids], **options)
+        except exchange.ExchangeError as e:
+            raise StudioError(str(e)) from e
+
     def export_step(self, path, bodies=None):
         ids = bodies or self.bodies
         if not ids:
@@ -282,6 +294,18 @@ class PartStudio:
                         out.append({**entry, "kind": "custom", "script": name, "origin": origin})
         return out
 
+    def import_dxf(self, path, plane="top", layers: list | None = None, **kw) -> str:
+        """Bring a 2D DXF (or DWG, with the ODA converter) in as a sketch."""
+        from . import exchange
+        try:
+            r = exchange.import_file(path)
+            if r["kind"] != "sketch":
+                raise StudioError("not a 2D drawing file")
+            sk = r["sketch"] if not layers else exchange.sketch_from_dxf(path, layers)
+        except exchange.ExchangeError as e:
+            raise StudioError(str(e)) from e
+        return self.add_sketch(plane, sk, **kw)
+
     def add_sketch(self, plane, sketch: Sketch, **kw) -> str:
         return self.add("sketch", {"plane": plane, **sketch.to_dict()}, **kw)
 
@@ -297,7 +321,11 @@ class PartStudio:
             return self.add("import", {"path": str(path)}, **kw)
         import io
         from OCP.BRepTools import BRepTools
-        shape = k.read_cad(str(path))
+        from . import exchange
+        try:
+            shape = exchange.load_shape(str(path))      # STEP, IGES, BREP, STL, OBJ, glTF, 3DM, translators
+        except exchange.ExchangeError as e:
+            raise StudioError(str(e)) from e
         buf = io.BytesIO()
         BRepTools.Write_s(shape, buf)
         return self.add("import", {"brep": buf.getvalue().decode(), "source": os.path.basename(str(path))}, **kw)
