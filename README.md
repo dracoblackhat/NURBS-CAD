@@ -18,3 +18,105 @@ check_continuity(read_shape("part_opt.step")) # G0/G1/G2 metrics across edges an
 * Continuity: G2 inside each patch comes from the B-spline itself (degree 3, simple knots). Across separate patches, only G0 is kept automatically (shared boundary control points); `check_continuity` measures G1/G2 so the optimiser can penalise it.
 
 Run tests: `pip install -r requirements.txt && pytest -q tests`
+
+## propulsion_core: jet engine design module
+
+Differentiable design-point cycle for 2-stream and 3-stream (adaptive) turbofans, cycle
+optimisation with exact JAX gradients, flowpath sizing, an OpenCascade CAD generator and a
+browser wizard.
+
+```bash
+python -m propulsion_core --port 8010      # wizard at http://127.0.0.1:8010
+pytest tests/test_propulsion_core.py
+```
+
+```python
+from propulsion_core import Architecture, PRESETS, analyze, optimize, size_engine, cad
+
+arch = Architecture(streams=3, sizing="thrust")
+params = {**PRESETS["adaptive_3s"]["params"], "thrust_req": 90e3}
+res = optimize(arch, params, objective="tsfc", method="SLSQP",
+               constraints=[("specific_thrust", 600, None), ("tt3", None, 950)])
+geom = size_engine(arch, res["params"])
+parts = cad.build_parts(geom)                       # closed, valid solids
+cad.export_step(parts, "engine.step")               # named parts + engine.manifest.json
+cad.export_glb(parts, "engine.glb"); cad.export_stl(parts, "engine.stl")
+```
+
+| Layer | File | What it does |
+|---|---|---|
+| Cycle | `cycle.py` | ISA, inlet recovery, two spools, polytropic efficiencies, constant-area mixer with static-pressure match, optional afterburner, convergent or con-di nozzles. `cycle_fn(arch)` is jitted; every output is differentiable in every parameter. |
+| Optimiser | `optimize.py` | SLSQP (constraints and Jacobian from JAX) and L-BFGS-B (penalty). Physical limits (mixer Mach range, nozzle pressure ratios, positive bypass) are always enforced. |
+| Sizing | `sizing.py` | Annulus radii from continuity, stage counts from loading limits, spool speeds, mean-line blade angles, axisymmetric contours. |
+| CAD | `cad.py` | Revolved B-spline bodies and lofted blades trimmed to the annulus; blade rows are instanced. STEP assembly keeps part names; the manifest adds material, spool and counts. Units mm, axis x. |
+| API / UI | `api.py`, `static/` | `/api/propulsion/{meta,analyze,sensitivity,sweep,optimize,geometry,cad}`; `router` and `mount_static(app)` plug into a host FastAPI app. three.js is vendored, so the page works offline. |
+
+### Physics modules
+
+- `atmosphere.py`: `isa(alt, dtisa)` returns `(T0, P0, rho0)`. Layers are blended over 100 m so the
+  lapse rate has no kink at 11 and 20 km.
+- `cycle_jax.py` (`cycle.py` is an alias): the cycle above. Per-stream exits `mdot<k>, v<k>, pe<k>,
+  a9_<k>` (k = 9 core, 19 second bypass, 39 third stream) satisfy
+  `Fn = sum(mdot_e*V_e + (P_e - P0)*A_e) - mdot_0*V0`; `mdot_core`, `mdot_byp2`, `mdot_byp3` are
+  scaled to the thrust target. `third_stream_open` modulates the third stream continuously.
+- `throughflow_jax.py`: `throughflow(Layout, cycle_out, params)` gives hub/tip radii of the three
+  nested channels at every stage face (`channels[face, stream, hub|tip]`), spool rpm, `psi`, `phi`
+  and free-vortex `beta1, beta2, alpha1, alpha2` at 5 span stations. `cycle_throughflow_fn(arch,
+  layout)` is the jitted end-to-end map for gradients. Sizing attaches these angles to each blade
+  row and the CAD lofts the blades from them.
+
+### Auto-balancer (`optimizer.py`)
+
+```python
+from propulsion_core import EngineSpec, auto_balance_engine
+r = auto_balance_engine(spec, objective="tsfc", method="SLSQP")   # or "frontal_area", "L-BFGS-B"
+r["spec"]                 # balanced EngineSpec (FPR, FPR3, VABI, hub/tip, stage counts, work splits)
+r["violations_before"], r["violations_after"], r["before"], r["after"]
+```
+
+One JAX function (cycle + throughflow) gives the objective and every constraint, so SciPy runs with
+`jac=True` on `jax.value_and_grad`. Constraints: psi <= 0.42 on every fan and HPC stage, VABI
+pressure match (mixer core Mach 0.15 to 0.8, no backflow, injector not choked), nozzle pressure
+ratios. Thrust is held by the thrust-sized cycle. A first pass restores feasibility with the
+smallest move; if the loading limit cannot be met with the current stage counts a stage is added
+and the pass repeats (`allow_stage_changes=False` turns that off). Work splits are per-stage shares
+of a compressor's enthalpy rise (`stage_work_split` in the spec, `work_split` in sizing options).
+`optimize.py` remains the general cycle optimiser with user-chosen variables and limits.
+
+### EngineSpec (`schemas.py`)
+
+```python
+from propulsion_core import EngineSpec
+spec = EngineSpec.preset("adaptive_supersonic")     # also supersonic_dash, subsonic_cruise, high_altitude_uav
+spec = spec.model_copy(update={"vabi_open": 0.8, "hpc_stages": 9})
+out = spec.design()      # cycle, geometry, warnings, and both operating modes for 3-stream
+```
+
+`architecture` is `LBP`, `HBP` or `3STREAM_ADAPTIVE`. Inputs: target thrust, altitude, Mach, OPR,
+FPR, TIT, afterburner + temperature, `bpr1`, `bpr3`, `fpr3`, `vabi_open`, `operating_mode`, stage
+counts (empty = automatic, sized to keep stage loading at or below 0.45), `blisk_stages`
+(`fan_1`, `adaptive_1`, `hpc_1`, ...; built as single solids), `hub_tip_ratio`, `nozzle_type`.
+
+- BPR1 is an input for LBP and 3-stream. The VABI open fraction scales the bypass injector area
+  (full open passes the bypass flow at `m16_open`); that sets the bypass Mach number and the
+  static pressure the core stream must match at the mixer.
+- `high_thrust_dash` throttles the third stream to `dash_third_stream_fraction` of BPR3 at the
+  same inlet air flow; the ducts are always sized for the open third stream.
+- Guardrail warnings: compressor stage loading above 0.45, tip speed above the alloy limit,
+  VABI backflow / over-pressure / choking, TIT above the uncooled and film-cooling thresholds.
+
+Model limits: design-point only (no off-design component matching, so the third stream is a
+design choice, not a scheduled valve), constant gas properties per section, no turbine cooling
+or bleed flows (TSFC and bypass ratio come out optimistic for hot cycles), blade shapes are
+mean-line representative rather than designed aerofoils.
+
+### propulsion_core CAD generator (`cad_ocp.py`)
+
+`build_parts(geometry, blades="all"|"faces"|"none", airfoil="naca"|"dca", fillets=True)` returns closed B-Rep solids (mm, x = engine axis):
+
+- Blades: `BRepOffsetAPI_ThruSections` loft through the five throughflow span stations, each section set to the local free-vortex stagger and camber, then trimmed to the annulus. Sections are one smooth closed curve with rounded edges.
+- Adaptive (third-stream) fan rotors carry a tip-shroud ring (`adaptive_fan_k_shroud`, or part of the blisk).
+- Blisks: turned disk cut from the hub, blade array fused in one boolean, root fillets with `BRepFilletAPI_MakeFillet`. The radius used is in the manifest (`root_fillet_mm`; 0 means OpenCascade could not close a fillet).
+- Flowpath: `intake_lip`, `core_casing`, `bypass_duct_2`, `third_stream_shroud`, `vabi_splitter`, `combustor_liner`, `nozzle_exit`, centrebody parts, `<comp>_vane_ring_k`.
+
+Exports: `export_step` (instanced assembly + manifest), `export_step_labeled(parts, path, region="all"|"intake"|"nozzle", blades="faces")` (flat multi-body STEP via `STEPControl_Writer`; every solid's entity name is its label, read back with `read_step_bodies`; loads with `cem_shape_opt.cad_io.load_cad`), `export_glb`, `export_stl`, `export_stl_parts`. `cad.py` is an alias of `cad_ocp.py`.
