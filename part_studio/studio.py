@@ -175,6 +175,8 @@ class PartStudio:
         self.features: list[dict] = []
         self.configuration: dict = {"inputs": [], "rows": []}
         self.rollback: int | None = None      # number of features to regenerate (None = all)
+        self.scripts: dict[str, str] = {}     # script name -> PartScript source (custom features)
+        self.library_dir: str | None = None   # saved-script folder (None = the user's default)
         self._cache: dict = {}
 
     # ------------------------------------------------------------------ feature list editing
@@ -188,7 +190,13 @@ class PartStudio:
     def add(self, type: str, params: dict | None = None, *, id: str | None = None, name: str | None = None,
             index: int | None = None, suppressed: Any = False, **kw) -> str:
         if type not in REGISTRY:
-            raise StudioError(f"unknown feature type '{type}'")
+            if type not in self.custom_features():
+                self._install_from_library(type)
+            if type in self.custom_features():
+                type, params, kw = "custom", {"feature": type, "args": {**(params or {}), **kw}}, {}
+                id = id or self._new_id(params["feature"])
+            else:
+                raise StudioError(f"unknown feature type '{type}'")
         fid = id or self._new_id(type)
         if any(f["id"] == fid for f in self.features):
             raise StudioError(f"feature id '{fid}' already exists")
@@ -198,6 +206,81 @@ class PartStudio:
                 "params": {**(params or {}), **kw}}
         self.features.insert(len(self.features) if index is None else index, feat)
         return fid
+
+    # ------------------------------------------------------------------ custom features (PartScript)
+    def add_script(self, source: str, name: str | None = None) -> list:
+        """Add (or replace) a PartScript source.  Its features become available to ``add`` and
+        appear in ``toolbar()``.  Returns the feature names it defines."""
+        from . import script as ps
+        try:
+            mod = ps.compile_script(source)
+            mod.require_ok()
+        except ps.ScriptError as e:
+            raise StudioError(f"script error: {e}") from e
+        name = name or mod.features[0]
+        for other, src in self.scripts.items():
+            if other != name:
+                clash = set(ps.compile_script(src).features) & set(mod.features)
+                if clash:
+                    raise StudioError(f"feature '{sorted(clash)[0]}' is already defined by script '{other}'")
+        bad = [f for f in mod.features if f in REGISTRY]
+        if bad:
+            raise StudioError(f"feature name '{bad[0]}' is taken by a native feature")
+        self.scripts[name] = source
+        return mod.features
+
+    def add_library_script(self, name: str) -> list:
+        """Add one of the bundled example scripts (see ``part_studio.script.library()``)."""
+        from . import script as ps
+        lib = ps.library()
+        if name not in lib:
+            raise StudioError(f"no library script '{name}' (available: {', '.join(lib)})")
+        return self.add_script(lib[name], name)
+
+    def _install_from_library(self, feature: str):
+        """Embed the library script that defines `feature`, if there is one."""
+        from . import script as ps
+        for name, (src, _) in ps.all_scripts(self.library_dir).items():
+            if feature in {e["type"] for e in ps.features_of(src)} and name not in self.scripts:
+                self.add_script(src, name)
+                return
+
+    def remove_script(self, name: str):
+        self.scripts.pop(name)
+
+    def custom_features(self) -> dict:
+        """Custom feature name -> name of the script that defines it."""
+        from . import script as ps
+        out = {}
+        for name, src in self.scripts.items():
+            try:
+                for f in ps.compile_script(src).features:
+                    out.setdefault(f, name)
+            except ps.ScriptError:
+                pass
+        return out
+
+    def toolbar(self, library: bool = True) -> list:
+        """Every feature the user can insert: the native ones, then the custom features of this
+        document and of the script library, with their typed parameter forms.  Adding a library
+        feature embeds its script in the document."""
+        from . import script as ps
+        from .script.docs import NATIVE
+        out = [{"type": t, "kind": "native", "label": t.replace("_", " ").title(),
+                "category": NATIVE.get(t, ("Other", ""))[0], "description": NATIVE.get(t, ("", ""))[1]}
+               for t in REGISTRY if t != "custom"]
+        seen = set()
+        for name, src in self.scripts.items():
+            for entry in ps.features_of(src):
+                seen.add(entry["type"])
+                out.append({**entry, "kind": "custom", "script": name, "origin": "document"})
+        if library:      # bundled and saved scripts not yet used by this document
+            for name, (src, origin) in ps.all_scripts(self.library_dir).items():
+                for entry in ps.features_of(src):
+                    if entry["type"] not in seen and entry["type"] not in REGISTRY:
+                        seen.add(entry["type"])
+                        out.append({**entry, "kind": "custom", "script": name, "origin": origin})
+        return out
 
     def add_sketch(self, plane, sketch: Sketch, **kw) -> str:
         return self.add("sketch", {"plane": plane, **sketch.to_dict()}, **kw)
@@ -358,6 +441,7 @@ class PartStudio:
         state = State(variables=dict(variables))
         key = hashlib.sha1(json.dumps(desc["values"], sort_keys=True, default=str).encode()).hexdigest()
         status = []
+        customs = self.custom_features() if self.scripts else {}
         if len(self._cache) > 2000:
             self._cache.clear()
         for i, f in enumerate(feats):
@@ -379,7 +463,11 @@ class PartStudio:
                     extra = str(os.path.getmtime(f["params"]["path"]))
                 except OSError:
                     extra = "missing"
-            key = hashlib.sha1((key + json.dumps([f["type"], f["id"], f["params"], sup], sort_keys=True,
+            params = f["params"]
+            if f["type"] == "custom":
+                owner = customs.get(params.get("feature"))
+                params = {**params, "__source__": self.scripts.get(owner)}
+            key = hashlib.sha1((key + json.dumps([f["type"], f["id"], params, sup], sort_keys=True,
                                                  default=str) + extra).encode()).hexdigest()
             if sup:
                 entry["status"] = "suppressed"
@@ -393,7 +481,7 @@ class PartStudio:
                 continue
             work = state.copy()
             try:
-                info = REGISTRY[f["type"]](Ctx(work, f["id"]), f["params"])
+                info = REGISTRY[f["type"]](Ctx(work, f["id"]), params)
                 state = work
                 entry["info"] = info
             except (FeatureError, k.KernelError, ex.ExpressionError) as e:
@@ -428,7 +516,7 @@ class PartStudio:
     def to_dict(self) -> dict:
         return {"format": "nurbs-cad.part-studio", "version": FORMAT_VERSION, "name": self.name, "units": "mm",
                 "features": copy.deepcopy(self.features), "configuration": copy.deepcopy(self.configuration),
-                "rollback": self.rollback}
+                "rollback": self.rollback, "scripts": dict(self.scripts)}
 
     @classmethod
     def from_dict(cls, d: dict) -> "PartStudio":
@@ -437,6 +525,7 @@ class PartStudio:
         if d.get("version", 1) > FORMAT_VERSION:
             raise StudioError("document was written by a newer version")
         ps = cls(d.get("name", "Part Studio 1"))
+        ps.scripts = {str(a): str(b) for a, b in (d.get("scripts") or {}).items()}
         for f in d.get("features", []):
             if f.get("type") not in REGISTRY:
                 raise StudioError(f"unknown feature type '{f.get('type')}'")

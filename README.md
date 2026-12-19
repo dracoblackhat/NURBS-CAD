@@ -23,4 +23,6 @@ Run tests: `pip install -r requirements.txt && pytest -q tests`
 
 `part_studio/` is the modelling core of the platform: multi-body Part Studios with a 2D constraint
 solver, history-based features, direct editing of imports, variables and configurations.
-See [part_studio/README.md](part_studio/README.md). Tests: `pytest tests/test_part_studio.py`.
+Custom features are written in PartScript, a typed, unit-aware, sandboxed scripting language, and an MCP
+server (`python -m part_studio.mcp_server`) lets Claude write, test and save them.
+See [part_studio/README.md](part_studio/README.md). Tests: `pytest tests/test_part_studio*.py tests/test_assembly.py tests/test_script.py`.

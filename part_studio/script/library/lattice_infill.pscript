@@ -1,0 +1,94 @@
+// Cubic lattice infill: replaces the inside of a body (or of a new block) with a strut lattice.
+feature LatticeInfill {
+    name: "Lattice infill";
+    description: "Fills a body, or a new block, with a cubic strut lattice and an optional solid skin";
+    category: "Generators";
+    icon: "lattice";
+    param query  target = undefined { label: "Body to fill (empty = new block)" };
+    param length sizeX = 40 mm { min: 1 mm, label: "Block X" };
+    param length sizeY = 40 mm { min: 1 mm, label: "Block Y" };
+    param length sizeZ = 40 mm { min: 1 mm, label: "Block Z" };
+    param length cell = 10 mm { min: 0.5 mm, label: "Cell size" };
+    param length strut = 2 mm { min: 0.1 mm, label: "Strut thickness" };
+    param enum   strutShape = "round" { options: ["round", "square"], label: "Strut section" };
+    param length skin = 0 mm { min: 0 mm, label: "Skin thickness (0 = none)" };
+    body {
+        assert(strut < cell, "struts must be thinner than the cell size");
+        var solid = "";
+        if (isUndefined(target)) {
+            var base = sketch({ plane: "top", id: "blockSketch" });
+            base.rectangle(0 mm, 0 mm, sizeX, sizeY);
+            solid = extrude({ id: "block", profile: base, depth: sizeZ }).bodies[0];
+        } else {
+            assert(evCount(target, "body") == 1, "pick exactly one body to fill");
+            solid = evCenterBody(target);
+        }
+        const existing = bodies();
+        const box = evBox(solid);
+        const lo = box.min;
+        const ext = box.max - box.min;
+        const cells = (floor(ext[0] / cell) + 1) * (floor(ext[1] / cell) + 1) * (floor(ext[2] / cell) + 1);
+        assert(cells <= 4000, str("lattice is too dense (", cells, " nodes): increase the cell size"));
+
+        // one sketch and one extrude per direction: axes [normal, sketch x, sketch y]
+        const axes = [[2, 0, 1], [0, 1, 2], [1, 2, 0]];
+        var parts = [];
+        for (var a in axes) {
+            var s = sketch({ origin: lo, normal: unit(a[0]), x: unit(a[1]) });
+            const us = positions(ext[a[1]], cell);
+            const vs = positions(ext[a[2]], cell);
+            for (var u in us) {
+                for (var v in vs) {
+                    if (strutShape == "round") {
+                        s.circle(u, v, strut / 2);
+                    } else {
+                        s.rectangle(u - strut / 2, v - strut / 2, u + strut / 2, v + strut / 2);
+                    }
+                }
+            }
+            parts = concat(parts, extrude({ profile: s, depth: ext[a[0]] }).bodies);
+        }
+        var lattice = boolean({ id: "lattice", operation: "union", tools: parts }).bodies[0];
+        // keep only the lattice inside the body
+        boolean({ operation: "intersect", tools: [solid], targets: [lattice], keep_tools: true });
+        var pieces = [];                             // trimming can leave more than one piece
+        for (var b in bodies()) {
+            if (!has(existing, b)) {
+                pieces = append(pieces, b);
+            }
+        }
+        assert(size(pieces) > 0, "the lattice does not reach inside the body: reduce the cell size");
+        if (skin > 0 mm) {
+            shell({ id: "skin", thickness: skin, scope: [solid] });
+            boolean({ id: "merge", operation: "union", tools: concat([solid], pieces) });
+        } else {
+            delete_body({ bodies: [solid] });
+        }
+        print("lattice nodes:", cells);
+    }
+}
+
+// the single body id behind a selection
+function evCenterBody(query sel) returns string {
+    for (var b in bodies()) {
+        if (evCount([sel, b], "body") == 1) {
+            return b;
+        }
+    }
+    error("the target is not a solid body");
+}
+
+function unit(int axis) returns vector {
+    return [axis == 0 ? 1 : 0, axis == 1 ? 1 : 0, axis == 2 ? 1 : 0];
+}
+
+// evenly spaced strut positions, centred in the extent
+function positions(length extent, length pitch) returns array {
+    const n = floor(extent / pitch) + 1;
+    const first = (extent - (n - 1) * pitch) / 2;
+    var out = [];
+    for (var i = 0; i < n; i += 1) {
+        out = append(out, first + i * pitch);
+    }
+    return out;
+}

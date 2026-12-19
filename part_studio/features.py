@@ -97,8 +97,8 @@ class Ctx:
                 return st.sketches[ref].plane
         if isinstance(ref, dict) and "normal" in ref and "origin" in ref:
             pl = Plane.from_normal(self.vec(ref["origin"]), ref["normal"])
-            if "x" in ref:
-                pl = Plane(pl.origin, np.asarray(ref["x"], float), pl.normal)
+            if "x" in ref:      # explicit frame: sketch origin at the given point
+                pl = Plane(self.vec(ref["origin"]), np.asarray(ref["x"], float), pl.normal)
             return pl
         fs = st.select(ref, "face", allow_empty=True) if isinstance(ref, (str, dict, list)) else []
         if len(fs) == 1:
@@ -1037,10 +1037,20 @@ def feat_shell(ctx, p):
         mk.MakeThickSolidByJoin(st.bodies[bid], k.tlist(fs), off, 1e-6, BRepOffset_Skin, False, False,
                                 GeomAbs_Intersection)
         shape = _build(mk, "shell")
+        hist = [mk]
+        if not fs:
+            # no face removed: the kernel returns the offset solid, the closed hollow part is
+            # the difference between it and the original
+            other = k.solids(shape)
+            if not other:
+                raise FeatureError("shell failed (thickness too large?)")
+            pair = ([st.bodies[bid]], other) if off < 0 else (other, [st.bodies[bid]])
+            cut = _boolean(BRepAlgoAPI_Cut, *pair)
+            shape, hist = cut.Shape(), [cut]
         sol = k.solids(shape)
         if not sol or not k.is_valid(shape):
             raise FeatureError("shell failed (thickness too large?)")
-        st.rebuild([bid], [(bid, sol[0] if len(sol) == 1 else shape)], ctx.fid, [mk])
+        st.rebuild([bid], [(bid, sol[0] if len(sol) == 1 else shape)], ctx.fid, hist)
     return {"bodies": list(groups)}
 
 

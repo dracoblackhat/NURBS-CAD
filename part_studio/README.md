@@ -50,6 +50,8 @@ ps.save("bracket.partstudio.json")
 | `frames.py` | Structural frames, gussets, end caps, cut list. |
 | `assembly.py` | Assembly document, mate connectors, mates, relations, solver, interference, mass, in-context. |
 | `standard_content.py` | Bolts, screws, nuts, washers, ball bearings with ready-made connectors. |
+| `script/` | PartScript: parser, checker, sandboxed interpreter, reference, bundled generators. |
+| `mcp_server.py` | MCP server for writing, testing and saving custom features. |
 
 ## What is in
 
@@ -141,8 +143,61 @@ asm.sweep(hinge, "rz", "-90 deg", "90 deg", steps=36)["first_collision"]
   their edges (`projections={...}`), features can pick their faces or use them as boolean tools. They
   are never part of the studio's output. Call it again after the assembly changes to refresh.
 
+## Custom features (PartScript) and the MCP server
+
+PartScript is the built-in language for custom features: C-like, typed, unit-checked
+(`5 mm + 2` and `sin(5 mm)` are errors), and sandboxed (its own interpreter, no files, network
+or imports, with step, time and size budgets). A script declares features with typed parameters;
+inside the body every native feature is a function, sketches are objects, and the model can be
+queried and measured. Full reference: `python -c "from part_studio.script.docs import reference; print(reference())"`.
+
+```
+feature Plate {
+    name: "Plate";
+    param length width = 40 mm { min: 1 mm };
+    param length thickness = 5 mm;
+    body {
+        var s = sketch("top");
+        s.rectangle(0 mm, 0 mm, width, width);
+        var e = extrude({ profile: s, depth: thickness });
+        fillet({ edges: { type: "edge", parallel: "z", body: e.bodies[0] }, radius: 3 mm });
+    }
+}
+```
+
+```python
+ps.add_script(source)                          # stored in the document, shown in ps.toolbar()
+ps.add("Plate", width="#w / 2", thickness=6)   # used like a native feature; arguments are expressions
+ps.add("SpurGear", teeth=24, module="2.5 mm")  # bundled generators are embedded on first use
+ps.toolbar()                                   # native features + custom ones with their parameter forms
+```
+
+- A custom feature is one entry of the feature tree. It regenerates with the rest, is cached, reports
+  script errors with line and column, and on failure leaves the model untouched.
+- Faces made inside a script keep stable names (`<instance>_<sub-feature id>.end`), so later features
+  can refer to them.
+- Bundled generators in `script/library/`: `spur_gear` (involute), `lattice_infill` (cubic lattice in a
+  block or an existing body, optional skin), `airfoil_wing` (NACA 4-digit loft with taper, sweep,
+  dihedral, twist).
+- Saved scripts live in `$NURBS_CAD_SCRIPTS`, `$NURBS_CAD_DATA/scripts` or `~/.nurbs-cad/scripts` as
+  `<name>.pscript` and appear in every toolbar.
+
+**MCP server**, so Claude can write the features a user asks for (`pip install mcp`):
+
+```
+claude mcp add partscript -- /path/to/python -m part_studio.mcp_server
+```
+
+Tools: `language_reference`, `list_features`, `validate_script` (errors with line and column),
+`run_script` (runs a feature and returns volume, area, bounding box, face and edge counts, log, optional
+STEP export), `save_script`, `list_scripts`, `get_script`, `add_feature_to_studio`. The server only
+writes inside the script library and the workspace folder (`--library`, `--workspace`).
+
 ## Known limits
 
+- PartScript: names, calls and argument counts are checked at compile time, types and units at run
+  time; no user-defined types, closures or try/catch; a script cannot call another custom feature;
+  reference geometry it selects must exist before the feature in the tree.
 - Assemblies: no sub-assemblies, no tangent or width mates, ball mates cannot be driven; collision
   detection samples the motion at the steps you ask for; library parts have nominal dimensions and no
   modelled threads; an in-context snapshot is refreshed on request, not live.
