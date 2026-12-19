@@ -14,6 +14,8 @@ jax.config.update("jax_enable_x64", True)
 from .cycle import Architecture, DEFAULTS, PRESETS, analyze, cycle_fn  # noqa: E402
 from .optimize import optimize  # noqa: E402
 from .sizing import size_engine  # noqa: E402
+from .design import design_point  # noqa: E402
+from .schemas import EngineSpec, USE_CASES  # noqa: E402
 
 __all__ = ["Architecture", "DEFAULTS", "PRESETS", "analyze", "cycle_fn",
-           "optimize", "size_engine"]
+           "optimize", "size_engine", "design_point", "EngineSpec", "USE_CASES"]

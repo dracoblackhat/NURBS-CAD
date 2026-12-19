@@ -51,6 +51,28 @@ cad.export_glb(parts, "engine.glb"); cad.export_stl(parts, "engine.stl")
 | CAD | `cad.py` | Revolved B-spline bodies and lofted blades trimmed to the annulus; blade rows are instanced. STEP assembly keeps part names; the manifest adds material, spool and counts. Units mm, axis x. |
 | API / UI | `api.py`, `static/` | `/api/propulsion/{meta,analyze,sensitivity,sweep,optimize,geometry,cad}`; `router` and `mount_static(app)` plug into a host FastAPI app. three.js is vendored, so the page works offline. |
 
+### EngineSpec (`schemas.py`)
+
+```python
+from propulsion_core import EngineSpec
+spec = EngineSpec.preset("adaptive_supersonic")     # also supersonic_dash, subsonic_cruise, high_altitude_uav
+spec = spec.model_copy(update={"vabi_open": 0.8, "hpc_stages": 9})
+out = spec.design()      # cycle, geometry, warnings, and both operating modes for 3-stream
+```
+
+`architecture` is `LBP`, `HBP` or `3STREAM_ADAPTIVE`. Inputs: target thrust, altitude, Mach, OPR,
+FPR, TIT, afterburner + temperature, `bpr1`, `bpr3`, `fpr3`, `vabi_open`, `operating_mode`, stage
+counts (empty = automatic, sized to keep stage loading at or below 0.45), `blisk_stages`
+(`fan_1`, `adaptive_1`, `hpc_1`, ...; built as single solids), `hub_tip_ratio`, `nozzle_type`.
+
+- BPR1 is an input for LBP and 3-stream. The VABI open fraction scales the bypass injector area
+  (full open passes the bypass flow at `m16_open`); that sets the bypass Mach number and the
+  static pressure the core stream must match at the mixer.
+- `high_thrust_dash` throttles the third stream to `dash_third_stream_fraction` of BPR3 at the
+  same inlet air flow; the ducts are always sized for the open third stream.
+- Guardrail warnings: compressor stage loading above 0.45, tip speed above the alloy limit,
+  VABI backflow / over-pressure / choking, TIT above the uncooled and film-cooling thresholds.
+
 Model limits: design-point only (no off-design component matching, so the third stream is a
 design choice, not a scheduled valve), constant gas properties per section, no turbine cooling
 or bleed flows (TSFC and bypass ratio come out optimistic for hot cycles), blade shapes are

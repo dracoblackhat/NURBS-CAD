@@ -67,7 +67,7 @@ def test_energy_balance(key):
     else:
         h_out = (1 + f) * cpt * o["tt5"] + a * cpc * o["tt13"]
     assert h_out == pytest.approx(h_in + q, rel=1e-10)
-    assert not o["warnings"]
+    assert all("Turbine inlet temperature" in w for w in o["warnings"])
 
 
 @pytest.mark.parametrize("key", ["lbpr_2s", "adaptive_3s"])
@@ -246,7 +246,7 @@ def test_exports(adaptive_parts, tmp_path):
     g, parts = adaptive_parts
     step = cad.export_step(parts, tmp_path / "e.step", extra={"note": "t"})
     text = step.read_text()
-    for name in ("core_cowl", "outer_case", "fan_duct_case", "fan_rotor_1", "lpt_rotor_3_b001"):
+    for name in ("core_cowl", "outer_case", "fan_duct_case", "fan_rotor_1", "lpt_rotor_3_b001", "fan_rotor_4"):
         assert name in text
     man = json.loads((tmp_path / "e.manifest.json").read_text())
     assert {p["name"] for p in man["parts"]} == {p.name for p in parts}
@@ -285,7 +285,7 @@ def test_api_cycle_endpoints(client):
         "constraints": [{"key": "tt3", "upper": 950}]}).json()
     assert r["feasible"] and r["result"]["tsfc"] <= r["start"]["tsfc"]
     g = client.post("/api/propulsion/geometry", json=body).json()
-    assert g["summary"]["n_fan"] == 3 and len(g["bodies"]) == 6
+    assert g["summary"]["n_fan"] == 4 and len(g["bodies"]) == 6
 
 
 def test_api_validation(client):

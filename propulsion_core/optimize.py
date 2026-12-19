@@ -24,14 +24,16 @@ DEFAULT_BOUNDS = {
     "opr": (8.0, 60.0), "fpr": (1.2, 6.0), "fpr3": (1.1, 3.0),
     "bpr": (0.1, 15.0), "bpr3": (0.0, 1.5), "tt4": (1200.0, 2100.0),
     "tt7": (1500.0, 2300.0), "mixer_pt_ratio": (0.9, 1.1), "m6": (0.2, 0.6),
-    "mdot": (5.0, 1000.0),
+    "mdot": (5.0, 1000.0), "vabi": (0.3, 1.0),
 }
 
 
 def implicit_constraints(arch: Architecture) -> list[tuple[str, float | None, float | None]]:
     """Limits that keep the cycle physical; always applied."""
     c = [("f", 0.005, None), ("npr9", 1.1, None)]
-    if arch.mixed:
+    if arch.bpr_input:
+        c += [("m6", 0.15, 0.8), ("vabi_choke", None, 0.98)]
+    elif arch.mixed:
         c += [("bpr", 0.05, None), ("m16", 0.15, 0.85)]
     else:
         c += [("npr19", 1.1, None)]
@@ -60,7 +62,7 @@ def optimize(arch: Architecture, params: dict | None = None,
         raise ValueError("method must be SLSQP or L-BFGS-B")
     p0 = full_params(params)
     if variables is None:
-        variables = ["opr", "fpr", "tt4"] + ([] if arch.mixed else ["bpr"]) + (
+        variables = ["opr", "fpr", "tt4"] + (["bpr"] if arch.bpr_input or not arch.mixed else []) + (
             ["fpr3", "bpr3"] if arch.streams == 3 else [])
     if not isinstance(variables, dict):
         variables = {n: DEFAULT_BOUNDS[n] for n in variables}

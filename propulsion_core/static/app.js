@@ -23,20 +23,24 @@ async function post(path, body) {
 
 const STEPS = ['Architecture', 'Flight and size', 'Cycle', 'Optimise', 'Geometry and export'];
 const state = {
-  step: 0, preset: 'adaptive_3s', arch: null, params: {}, meta: null, data: null,
+  step: 0, preset: 'adaptive_supersonic', arch: null, params: {}, options: {}, meta: null, data: null,
   opt: { objective: 'tsfc', method: 'SLSQP', vars: {}, minFs: null, maxTt3: 950, maxD: '' },
   optResult: null, cad: null, blades: 'all', sweepVar: 'opr',
 };
 const viewer = new Viewer($('#gl'));
 let timer = null, seq = 0;
 
-function design() { return { arch: state.arch, params: state.params }; }
+function design() { return { arch: state.arch, params: state.params, options: state.options }; }
+const emptyOptions = () => ({ fan_stages: null, adaptive_fan_stages: null, hpc_stages: null, hpt_stages: null, lpt_stages: null, blisks: [] });
 
 function loadPreset(key) {
-  const p = state.meta.presets[key];
+  const p = state.meta.use_cases[key] || state.meta.presets[key];
   state.preset = key;
   state.arch = { sizing: 'mdot', ...p.arch };
   state.params = { ...p.params };
+  state.options = { ...emptyOptions(), ...(p.options || {}) };
+  state.options.blisks = [...state.options.blisks];
+  state.dashFraction = p.dash_fraction ?? 0.15;
   state.optResult = null; state.cad = null; state.opt.minFs = null;
   viewer.fitted = false;
 }
@@ -82,7 +86,7 @@ function renderResults(c, g, err) {
     kpi('Thermal eff.', fmt(c.eta_thermal * 100, 1), '%'),
     ...(g ? [kpi('Length', fmt(g.summary.length, 2), 'm')] : []),
   );
-  const w = [...(c.warnings || []), ...(g?.warnings || [])];
+  const w = g ? g.warnings : (c.warnings || []);
   $('#warnings').replaceChildren(
     ...(err ? [el('div', { class: 'err' }, err)] : []),
     ...(w.length ? w.map(t => el('div', { class: 'warn' }, t)) : err ? [] : [el('div', { class: 'ok' }, 'Cycle closes with no warnings.')]));
@@ -103,6 +107,8 @@ function renderResults(c, g, err) {
         return el('tr', {}, el('td', {}, n), el('td', {}, cnt), el('td', {}, fmt(ps.reduce((a, b) => a + b, 0) / ps.length, 2)), el('td', {}, fmt(rpm, 0)));
       }),
     el('tr', {}, el('td', {}, 'Blades'), el('td', { colspan: 3 }, `${s.blades} in ${s.blade_rows} rows`)),
+    el('tr', {}, el('td', {}, 'Blisks'), el('td', { colspan: 3 }, s.blisk_stages.length ? s.blisk_stages.join(', ') : 'none')),
+    el('tr', {}, el('td', {}, 'Tip speed fan / HPC'), el('td', { colspan: 3 }, `${fmt(s.tip_speeds.fan, 0)} / ${fmt(s.tip_speeds.hpc, 0)} m/s`)),
     el('tr', {}, el('td', {}, 'Max diameter'), el('td', { colspan: 3 }, fmt(s.max_diameter, 3) + ' m')),
     el('tr', {}, el('td', {}, 'Throat / exit area'), el('td', { colspan: 3 }, `${fmt(s.nozzle_throat_area, 3)} / ${fmt(s.nozzle_exit_area, 3)} m²`)));
 }
@@ -139,25 +145,35 @@ const select = (opts, cur, fn) => el('select', { onchange: e => fn(e.target.valu
 
 function cycleVars() {
   const a = state.arch;
-  return ['opr', 'fpr', 'tt4', ...(a.mixed ? [] : ['bpr']), ...(a.streams === 3 ? ['fpr3', 'bpr3'] : []), ...(a.afterburner ? ['tt7'] : [])];
+  return ['opr', 'fpr', 'tt4', ...(!a.mixed || a.bpr_input ? ['bpr'] : []), ...(a.streams === 3 ? ['fpr3', 'bpr3'] : []),
+    ...(a.bpr_input && a.streams === 3 ? ['vabi'] : []), ...(a.afterburner ? ['tt7'] : [])];
 }
 
 const VIEWS = [
   () => [el('h2', {}, 'Choose the engine architecture'),
     el('p', { class: 'hint' }, 'Each starting point loads a consistent set of cycle values that you can change in the next steps.'),
-    el('div', { class: 'cards' }, Object.entries(state.meta.presets).map(([k, p]) =>
+    el('div', { class: 'cards' }, Object.entries(state.meta.use_cases).map(([k, p]) =>
       el('div', { class: 'card' + (k === state.preset ? ' on' : ''), onclick: () => { loadPreset(k); render(); schedule(); } },
-        el('b', {}, p.label), el('small', {}, `${p.arch.streams} streams · ${p.arch.mixed ? 'mixed exhaust' : 'separate exhausts'} · ${p.arch.nozzle === 'cd' ? 'convergent-divergent' : 'convergent'} nozzle`)))),
+        el('b', {}, p.label), el('small', {}, `${p.spec.architecture.replace('3STREAM_ADAPTIVE', '3-stream adaptive')} · ${p.note}`)))),
+    el('details', {}, el('summary', {}, 'Generic starting points (bypass ratio solved from the mixer balance)'),
+      el('div', { class: 'cards' }, Object.entries(state.meta.presets).map(([k, p]) =>
+        el('div', { class: 'card' + (k === state.preset ? ' on' : ''), onclick: () => { loadPreset(k); render(); schedule(); } },
+          el('b', {}, p.label), el('small', {}, `${p.arch.streams} streams · ${p.arch.mixed ? 'mixed exhaust' : 'separate exhausts'}`))))),
     el('h3', {}, 'Options'),
     state.arch.mixed ? check('Afterburner', state.arch.afterburner, v => { state.arch.afterburner = v; if (v) state.params.tt7 ??= 2100; render(); schedule(); }) : '',
-    el('div', { class: 'field' }, el('label', {}, 'Nozzle'), select([['cd', 'Convergent-divergent, fully expanded'], ['conv', 'Convergent']], state.arch.nozzle, v => { state.arch.nozzle = v; schedule(); }))],
+    el('div', { class: 'field' }, el('label', {}, 'Nozzle'), select([['cd', 'Convergent-divergent, fully expanded'], ['conv', 'Convergent'], ...(state.arch.streams === 3 ? [['ejector', 'Three-stream ejector']] : [])], state.arch.nozzle, v => { state.arch.nozzle = v; state.cad = null; schedule(); }))],
   () => [el('h2', {}, 'Design point and size'),
     el('p', { class: 'hint' }, 'The cycle is solved at this flight condition. Size the engine by air flow or by the thrust it must deliver there.'),
     ...fields('flight'),
     el('div', { class: 'field' }, el('label', {}, 'Size by'), select([['mdot', 'Inlet air mass flow'], ['thrust', 'Required net thrust']], state.arch.sizing, v => { state.arch.sizing = v; render(); schedule(); })),
     field(state.arch.sizing === 'thrust' ? 'thrust_req' : 'mdot')],
   () => [el('h2', {}, 'Cycle parameters'),
-    el('p', { class: 'hint' }, state.arch.mixed ? 'With a mixed exhaust the inner bypass ratio follows from the pressure balance at the mixer, so it is a result.' : 'Move a slider and the cycle, flowpath and 3D preview update.'),
+    el('p', { class: 'hint' }, state.arch.bpr_input ? 'Bypass ratio is an input here. The mixer has to balance: the warnings tell you when the core and bypass pressures do not match.'
+      : state.arch.mixed ? 'With a mixed exhaust the inner bypass ratio follows from the pressure balance at the mixer, so it is a result.' : 'Move a slider and the cycle, flowpath and 3D preview update.'),
+    state.arch.streams === 3 ? el('div', { class: 'field' }, el('label', {}, 'Operating mode'),
+      select([['cruise', 'High-efficiency cruise (third stream open)'], ['dash', 'High-thrust dash (third stream throttled)']],
+        (state.params.third_stream_open ?? 1) < 1 ? 'dash' : 'cruise',
+        v => { state.params.third_stream_open = v === 'dash' ? state.dashFraction : 1; state.cad = null; schedule(); })) : '',
     ...cycleVars().map(field),
     el('h3', {}, 'Sweep'),
     select(cycleVars().map(k => [k, 'TSFC and specific thrust against ' + state.meta.params[k].label.toLowerCase()]), state.sweepVar, v => { state.sweepVar = v; drawSweep(); }),
@@ -166,7 +182,7 @@ const VIEWS = [
     el('details', {}, el('summary', {}, 'Component efficiencies and losses'), ...fields('adv'))],
   () => {
     const o = state.opt;
-    for (const k of cycleVars()) o.vars[k] ??= k !== 'tt7';
+    for (const k of cycleVars()) o.vars[k] ??= k !== 'tt7' && k !== 'vabi';
     // default: do not let the search trade away more than 10% of specific thrust
     if (o.minFs === null) o.minFs = state.data ? Math.round(state.data.cycle.specific_thrust * 0.9) : '';
     const num = (key, ph) => el('input', { type: 'number', value: o[key], placeholder: ph, onchange: e => { o[key] = e.target.value; } });
@@ -185,10 +201,38 @@ const VIEWS = [
   },
   () => [el('h2', {}, 'Build and export the CAD model'),
     el('p', { class: 'hint' }, 'The server builds closed B-Rep solids with OpenCascade, checks each one, and writes a STEP assembly with named parts.'),
+    el('h3', {}, 'Stages and blisks'),
+    el('p', { class: 'hint' }, 'Leave a count empty to size it automatically. Click a stage to make it a one-piece blisk.'),
+    ...hardware(),
+    field('htr_fan'),
     el('div', { class: 'field' }, el('label', {}, 'Blade rows'), select([['all', 'All rows'], ['faces', 'Front fan and last turbine stage only'], ['none', 'None (cases and centrebody)']], state.blades, v => { state.blades = v; state.cad = null; })),
+    state.options.blisks.length ? el('p', { class: 'hint' }, `Blisks (${state.options.blisks.join(', ')}) are fused into single solids; allow about 10 s each.`) : '',
     el('button', { class: 'primary', id: 'run-cad', onclick: runCad }, 'Build B-Rep model'),
     el('div', { id: 'cad-out' }, state.cad ? cadReport(state.cad) : '')],
 ];
+
+function hardware() {
+  const s = state.data?.summary, o = state.options, three = state.arch.streams === 3;
+  const rows = [...(three ? [['adaptive', 'adaptive_fan_stages', 'Adaptive fan', s?.n_fan_front]] : []),
+    ['fan', 'fan_stages', 'Fan', three ? s?.n_fan_rear : s?.n_fan], ['hpc', 'hpc_stages', 'HPC', s?.n_hpc],
+    ['hpt', 'hpt_stages', 'HPT', s?.n_hpt], ['lpt', 'lpt_stages', 'LPT', s?.n_lpt]];
+  return rows.map(([comp, key, label, n]) => el('div', { class: 'hw' },
+    el('span', {}, label),
+    el('input', { type: 'number', min: 1, max: 20, placeholder: n ?? 'auto', value: o[key] ?? '',
+      onchange: e => {
+        o[key] = e.target.value === '' ? null : parseInt(e.target.value);
+        const lim = o[key] ?? 99;
+        o.blisks = o.blisks.filter(b => !b.startsWith(comp + '_') || +b.split('_')[1] <= lim);
+        state.cad = null; refresh().then(render);
+      } }),
+    el('div', { class: 'chips' }, Array.from({ length: n || 0 }, (_, i) => {
+      const name = `${comp}_${i + 1}`, on = o.blisks.includes(name);
+      return el('button', { class: on ? 'on' : '', title: on ? 'Blisk' : 'Separate blades', onclick: () => {
+        o.blisks = on ? o.blisks.filter(b => b !== name) : [...o.blisks, name];
+        state.cad = null; refresh().then(render);
+      } }, i + 1);
+    }))));
+}
 
 function render() {
   $('#steps').replaceChildren(...STEPS.map((s, i) => el('button', { class: i === state.step ? 'on' : '', onclick: () => { state.step = i; render(); } }, el('b', {}, i + 1), s)));

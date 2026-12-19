@@ -17,7 +17,7 @@ from .cycle import Architecture, analyze, full_params
 
 SIZING_DEFAULTS = dict(
     fan_spr_max=1.9, hpc_spr_max=1.38, psi_hpt=1.9, psi_lpt=2.4,
-    u_tip_fan=470.0, u_tip_fan_hbpr=400.0, u_tip_hpc=470.0,
+    u_tip_fan=470.0, u_tip_fan_hbpr=430.0, u_tip_hpc=470.0,
     m13=0.45, m25=0.45, m3=0.28, m4=0.25, m45=0.40, m5=0.45,
     htr_hpc=0.55, phi_c=0.5, phi_t=0.6,
     ar_fan=2.3, ar_hpc=(2.2, 1.2), ar_hpt=1.4, ar_lpt=(2.2, 4.0),
@@ -25,7 +25,39 @@ SIZING_DEFAULTS = dict(
     te=0.003,            # trailing edge thickness [m]
     inlet_length=0.30,   # inlet duct length / fan diameter
     ab_length=1.3,       # afterburner length / tailpipe diameter
+    # user hardware choices (None = sized automatically)
+    fan_stages=None, adaptive_fan_stages=None, hpc_stages=None, hpt_stages=None,
+    lpt_stages=None, blisks=(),
+    # guardrails
+    psi_warn=0.45,
+    tip_speed_limit=dict(fan=("Ti-6Al-4V", 490.0), hpc=("Ti-6Al-4V / Inconel 718", 500.0),
+                         hpt=("CMSX-4", 520.0), lpt=("Inconel 718", 430.0)),
 )
+
+
+def blisk_rows(arch, n_front, n_rear, counts, blisks) -> set[tuple[str, int]]:
+    """Translate names like fan_1 / adaptive_1 / hpc_2 to (component, stage).
+    In a 3-stream engine adaptive_k is the k-th front (third-stream) fan stage
+    and fan_k the k-th stage behind the third-stream splitter."""
+    out = set()
+    for name in blisks or ():
+        comp, _, k = str(name).rpartition("_")
+        if not k.isdigit() or comp not in ("fan", "adaptive", "hpc", "hpt", "lpt"):
+            raise ValueError(f"blisk stage '{name}' is not of the form fan_1, adaptive_1, hpc_1, hpt_1, lpt_1")
+        k = int(k)
+        if comp == "adaptive":
+            if arch.streams != 3:
+                raise ValueError(f"blisk stage '{name}': only a 3-stream engine has adaptive fan stages")
+            lim, key = n_front, ("fan", k)
+        elif comp == "fan":
+            lim = n_rear if arch.streams == 3 else n_front
+            key = ("fan", k + (n_front if arch.streams == 3 else 0))
+        else:
+            lim, key = counts[comp], (comp, k)
+        if not 1 <= k <= lim:
+            raise ValueError(f"blisk stage '{name}' does not exist: there are {lim} such stages")
+        out.add(key)
+    return out
 
 
 def _area(mdot, tt, pt, m, gam, r):
@@ -67,7 +99,18 @@ def size_engine(arch: Architecture, params: dict | None = None,
     p = full_params(params)
     o = cycle or analyze(arch, p)
     s = dict(SIZING_DEFAULTS)
-    s.update(options or {})
+    s.update({k: v for k, v in (options or {}).items() if k in s})
+    unknown = set(options or {}) - set(s)
+    if unknown:
+        raise ValueError(f"unknown sizing options: {sorted(unknown)}")
+
+    def pick(key, auto, lo=1, hi=20):
+        v = s[key]
+        if v is None:
+            return auto
+        if not lo <= int(v) <= hi:
+            raise ValueError(f"{key} must be between {lo} and {hi}")
+        return int(v)
     if o["thrust"] <= 0 or o["bpr"] <= 0 or o["f"] <= 0 or not all(
             math.isfinite(v) for v in o.values() if isinstance(v, float)):
         raise ValueError("the cycle is not physical, so no geometry can be sized: "
@@ -88,15 +131,28 @@ def size_engine(arch: Architecture, params: dict | None = None,
     u_fan = s["u_tip_fan_hbpr"] if hbpr else s["u_tip_fan"]
     w_lp = u_fan / r_t2
     if three:
-        n_f1 = max(1, math.ceil(math.log(p["fpr3"]) / math.log(s["fan_spr_max"]) - 1e-9))
-        n_f2 = max(1, math.ceil(math.log(p["fpr"] / p["fpr3"]) / math.log(s["fan_spr_max"]) - 1e-9))
+        if p["fpr3"] >= p["fpr"]:
+            raise ValueError("the adaptive fan pressure ratio FPR3 must be below the fan pressure ratio")
+        n_f1 = pick("adaptive_fan_stages", max(1, math.ceil(math.log(p["fpr3"]) / math.log(s["fan_spr_max"]) - 1e-9)), 1, 4)
+        n_f2 = pick("fan_stages", max(1, math.ceil(math.log(p["fpr"] / p["fpr3"]) / math.log(s["fan_spr_max"]) - 1e-9)), 1, 5)
     else:
-        n_f1 = max(1, math.ceil(math.log(p["fpr"]) / math.log(s["fan_spr_max"]) - 1e-9))
+        n_f1 = pick("fan_stages", max(1, math.ceil(math.log(p["fpr"]) / math.log(s["fan_spr_max"]) - 1e-9)), 1, 6)
         n_f2 = 0
+
+    def n_loaded(n0, dh, omega, rm_in, rm_out, cap):
+        """Smallest stage count >= n0 that keeps every stage at or below psi_warn."""
+        n = n0
+        while n < cap:
+            rm = [rm_in + (i + 0.5) / n * (rm_out - rm_in) for i in range(n)]
+            if max(dh / n / (omega * r) ** 2 for r in rm) <= s["psi_warn"]:
+                break
+            n += 1
+        return n
+
     # station 12 (3-stream): all flow, then the outer part leaves
     if three:
         r_t12 = 0.98 * r_t2
-        a12 = _area(o["mdot"], o["tt12"], o["pt12"], 0.48, gc, rc)
+        a12 = _area((1 + alpha + a3) * mc, o["tt12"], o["pt12"], 0.48, gc, rc)
         r_h12 = math.sqrt(max(r_t12 ** 2 - a12 / math.pi, (1.05 * r_h2) ** 2))
         a_3 = _area(a3 * mc, o["tt12"], o["pt12"], s["m13"], gc, rc)
         r_s3 = math.sqrt(r_t12 ** 2 - a_3 / math.pi)       # third-stream inner wall
@@ -105,6 +161,15 @@ def size_engine(arch: Architecture, params: dict | None = None,
         r_t13 = 0.97 * r_t2
     a13 = _area((1 + alpha) * mc, o["tt13"], o["pt13"], s["m13"], gc, rc)
     r_h13 = math.sqrt(max(r_t13 ** 2 - a13 / math.pi, (1.08 * r_h2) ** 2))
+    rm2 = 0.5 * (r_t2 + r_h2)
+    if three:
+        rm12 = 0.5 * (r_t12 + r_h12)
+        if s["adaptive_fan_stages"] is None:
+            n_f1 = n_loaded(n_f1, cpc * (o["tt12"] - o["tt2"]), w_lp, rm2, rm12, 4)
+        if s["fan_stages"] is None:
+            n_f2 = n_loaded(n_f2, cpc * (o["tt13"] - o["tt12"]), w_lp, rm12, 0.5 * (r_t13 + r_h13), 5)
+    elif s["fan_stages"] is None:
+        n_f1 = n_loaded(n_f1, cpc * (o["tt13"] - o["tt2"]), w_lp, rm2, 0.5 * (r_t13 + r_h13), 6)
     a21 = _area(mc, o["tt13"], o["pt13"], s["m25"], gc, rc)
     r_s = math.sqrt(r_h13 ** 2 + a21 / math.pi)             # core splitter
     r_s = min(r_s, r_t13 - 2.5 * t_w)
@@ -114,8 +179,10 @@ def size_engine(arch: Architecture, params: dict | None = None,
     r_mc = 0.5 * (r_t25 + r_h25)
     a_3x = _area(mc, o["tt3"], o["pt3"], s["m3"], gc, rc)
     h3 = a_3x / (2 * math.pi * r_mc)
-    n_hpc = max(1, math.ceil(math.log(o["pi_c"]) / math.log(s["hpc_spr_max"]) - 1e-9))
+    n_hpc = pick("hpc_stages", max(1, math.ceil(math.log(o["pi_c"]) / math.log(s["hpc_spr_max"]) - 1e-9)), 1, 20)
     w_hp = s["u_tip_hpc"] / r_t25
+    if s["hpc_stages"] is None:
+        n_hpc = n_loaded(n_hpc, o["w_hpc"], w_hp, r_mc, r_mc, 20)
     # turbines
     mg = (1 + f) * mc
     r_mt = 1.06 * r_mc
@@ -123,12 +190,13 @@ def size_engine(arch: Architecture, params: dict | None = None,
     a45 = _area(mg, o["tt45"], o["pt45"], s["m45"], gt, rt)
     h45 = a45 / (2 * math.pi * r_mt)
     dh_hpt = o["w_hpc"] / (p["eta_m"] * (1 + f))
-    n_hpt = min(3, max(1, math.ceil(dh_hpt / (s["psi_hpt"] * (w_hp * r_mt) ** 2) - 1e-9)))
+    n_hpt = pick("hpt_stages", min(3, max(1, math.ceil(dh_hpt / (s["psi_hpt"] * (w_hp * r_mt) ** 2) - 1e-9))), 1, 4)
     a5 = _area(mg, o["tt5"], o["pt5"], s["m5"], gt, rt)
     r_ml = max(1.1 * r_mt, 0.5 * r_t2, 0.775 * math.sqrt(a5 / (math.pi * (1 - 0.55 ** 2))))
     h5 = a5 / (2 * math.pi * r_ml)
     dh_lpt = o["w_lpt"] / (p["eta_m"] * (1 + f))
-    n_lpt = min(9, max(1, math.ceil(dh_lpt / (s["psi_lpt"] * (w_lp * r_ml) ** 2) - 1e-9)))
+    n_lpt = pick("lpt_stages", min(9, max(1, math.ceil(dh_lpt / (s["psi_lpt"] * (w_lp * r_ml) ** 2) - 1e-9))), 1, 12)
+    blisk = blisk_rows(arch, n_f1, n_f2, dict(hpc=n_hpc, hpt=n_hpt, lpt=n_lpt), s["blisks"])
     h45l = a45 / (2 * math.pi * (0.5 * (r_mt + r_ml)))
 
     # ---------------- axial layout and contours
@@ -310,7 +378,7 @@ def size_engine(arch: Architecture, params: dict | None = None,
         r_tp = max(math.sqrt(a6a / math.pi), 1.08 * r8)
         x7 = max(x_c, x6 + 1.2 * r_tp) + (s["ab_length"] * 2 * r_tp if arch.afterburner else 0.1 * r_tp)
         x8 = x7 + max((r_tp - r8) / math.tan(math.radians(22.0)), 0.25 * r8)
-        x9 = x8 + (max((r9 - r8) / math.tan(math.radians(10.0)), 0.3 * r8) if arch.nozzle == "cd" else 0.0)
+        x9 = x8 + (max((r9 - r8) / math.tan(math.radians(10.0)), 0.3 * r8) if arch.nozzle != "conv" else 0.0)
         x_end_cowl = x6
         nozzles["main"] = dict(x_throat=x8, x_exit=x9, r_throat=r8, r_exit=max(r9, r8),
                                a_throat=o["a8_9"], a_exit=o["a9_9"])
@@ -378,7 +446,9 @@ def size_engine(arch: Architecture, params: dict | None = None,
         third = _Contour()
         for cp_ in fan_tip.pts:
             third.add(*cp_)
-        x8 = nozzles["main"]["x_throat"]
+        # third stream leaves at the main throat plane; with the ejector nozzle
+        # its outer wall carries on as a shroud around the divergent section
+        x8 = nozzles["main"]["x_exit" if arch.nozzle == "ejector" else "x_throat"]
         a39 = o["a9_39"]
         for xq in np.linspace(x_s3, x8, 14)[1:]:
             tt = (xq - x_s3) / (x8 - x_s3)
@@ -396,6 +466,7 @@ def size_engine(arch: Architecture, params: dict | None = None,
 
     # attach final radii to blade rows from the true contours
     for r in rows:
+        r["blisk"] = r["kind"] == "rotor" and (r["component"], r["stage"]) in blisk
         xa, xb = r["x0"], r["x0"] + r["cax"]
         if r["component"] == "fan":
             f_t = fan_tip.fn() if (not three or r["stage"] <= n_f1) else mid_tip.fn()
@@ -440,6 +511,7 @@ def size_engine(arch: Architecture, params: dict | None = None,
         blades=sum(r["count"] for r in rows),
         an2_lpt=a5 * (w_lp * 30 / math.pi) ** 2,
         hpc_exit_height=h3, wall_thickness=t_w,
+        blisk_stages=sorted(str(b) for b in s["blisks"]),
         nozzle_throat_area=o["a8_9"], nozzle_exit_area=o["a9_9"],
     )
     st = [("2", 0.0, r_h2, r_t2), ("13", x13, r_h13, r_t13), ("25", x25, r_h25, r_t25),
@@ -450,6 +522,24 @@ def size_engine(arch: Architecture, params: dict | None = None,
     stations = [dict(name=n, x=xx, r_hub=a, r_tip=b, area=math.pi * (b * b - a * a))
                 for n, xx, a, b in st]
     warnings = []
+    # with the third stream throttled the flow it would carry is not swallowed here
+    tips = dict(fan=w_lp * r_t2, hpc=w_hp * r_t25, hpt=w_hp * (r_mt + h45 / 2), lpt=w_lp * r_t5)
+    summary["tip_speeds"] = tips
+    label = dict(fan="Fan", hpc="HPC", hpt="HPT", lpt="LPT")
+    for comp in ("fan", "hpc"):
+        hot = [q for q in stages if q["component"] == comp and q["psi"] > s["psi_warn"]]
+        if hot:
+            worst = max(hot, key=lambda q: q["psi"])
+            warnings.append(
+                f"{label[comp]} stage loading is above {s['psi_warn']:.2f} on "
+                f"{len(hot)} of {sum(q['component'] == comp for q in stages)} stages "
+                f"(highest {worst['psi']:.2f} at stage {worst['stage']}): surge and stall risk. "
+                "Add stages or lower the pressure ratio.")
+    for comp, u in tips.items():
+        alloy, lim = s["tip_speed_limit"][comp]
+        if u > lim:
+            warnings.append(f"{label[comp]} tip speed {u:.0f} m/s is above the {lim:.0f} m/s "
+                            f"limit used for {alloy}.")
     if h3 < 0.012:
         warnings.append(f"HPC exit blade height is {h3 * 1000:.1f} mm; below about 12 mm "
                         "tip-clearance losses become severe. Raise mass flow or lower OPR.")

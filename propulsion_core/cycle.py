@@ -31,8 +31,9 @@ class Architecture:
     streams: int = 2            # 2 or 3
     mixed: bool = True          # core + inner bypass mixed (always True for 3)
     afterburner: bool = False
-    nozzle: str = "cd"          # "cd" (fully expanded) or "conv"
+    nozzle: str = "cd"          # "cd" (fully expanded), "conv", or "ejector"
     sizing: str = "mdot"        # "mdot" or "thrust" (uses thrust_req)
+    bpr_input: bool = False     # mixed only: bpr is given and the VABI sets the mixer
 
     def __post_init__(self):
         if self.streams not in (2, 3):
@@ -41,8 +42,12 @@ class Architecture:
             raise ValueError("the 3-stream model mixes core and inner bypass")
         if self.afterburner and not self.mixed:
             raise ValueError("afterburner needs a mixed exhaust")
-        if self.nozzle not in ("cd", "conv"):
-            raise ValueError("nozzle must be 'cd' or 'conv'")
+        if self.nozzle not in ("cd", "conv", "ejector"):
+            raise ValueError("nozzle must be 'cd', 'conv' or 'ejector'")
+        if self.nozzle == "ejector" and self.streams != 3:
+            raise ValueError("the ejector nozzle needs a third stream")
+        if self.bpr_input and not self.mixed:
+            raise ValueError("bpr_input applies to mixed exhausts")
         if self.sizing not in ("mdot", "thrust"):
             raise ValueError("sizing must be 'mdot' or 'thrust'")
 
@@ -57,6 +62,7 @@ DEFAULTS: dict[str, float] = dict(
     pi_d=0.97, pi_b=0.95, pi_duct=0.98, pi_duct3=0.97, pi_mix=0.97,
     pi_ab=0.95, pi_ab_dry=0.98, pi_n=0.98, cv=0.985,
     m6=0.4, mixer_pt_ratio=1.0, m2=0.55, htr_fan=0.32,
+    vabi=1.0, m16_open=0.3, third_stream_open=1.0,
     hpr=42.8e6,
     gamma_c=1.4, cp_c=1004.7, gamma_t=1.3, cp_t=1239.0,
     gamma_ab=1.3, cp_ab=1243.0,
@@ -110,6 +116,18 @@ def mfp(m, gam, r):
         -(gam + 1.0) / (2.0 * (gam - 1.0)))
 
 
+def mach_from_mfp(target, gam, r):
+    """Subsonic Mach number for a mass flow parameter (fixed Newton steps,
+    differentiable). The target is capped just below the choking value."""
+    target = jnp.minimum(target, 0.9995 * mfp(1.0, gam, r))
+    m = 0.6 * target / mfp(1.0, gam, r)
+    for _ in range(30):
+        f = mfp(m, gam, r)
+        df = f / m * (1.0 - m * m) / (1.0 + 0.5 * (gam - 1.0) * m * m)
+        m = jnp.clip(m - (f - target) / df, 1e-4, 0.9999)
+    return m
+
+
 def _phi(m, gam):
     return m * m * (1.0 + 0.5 * (gam - 1.0) * m * m) / (1.0 + gam * m * m) ** 2
 
@@ -137,6 +155,7 @@ def _cycle(arch: Architecture, p: dict):
     rt = cpt * (gt - 1.0) / gt
     three = arch.streams == 3
     conv = arch.nozzle == "conv"
+    conv3 = arch.nozzle in ("conv", "ejector")     # third stream: plain convergent exit
     o = {}
 
     # --- free stream and inlet
@@ -155,7 +174,7 @@ def _cycle(arch: Architecture, p: dict):
     ex_f = (gc - 1.0) / (gc * p["e_f"])
     tau_f = p["fpr"] ** ex_f
     tt13, pt13 = tt2 * tau_f, pt2 * p["fpr"]
-    a3 = p["bpr3"] if three else 0.0
+    a3 = p["bpr3"] * p["third_stream_open"] if three else 0.0
     if three:
         tau_f1 = p["fpr3"] ** ex_f
         tt12, pt12 = tt2 * tau_f1, pt2 * p["fpr3"]
@@ -175,7 +194,8 @@ def _cycle(arch: Architecture, p: dict):
     pt45 = pt4 * (tt45 / tt4) ** (gt / ((gt - 1.0) * p["e_th"]))
 
     # --- LPT and bypass ratio
-    if arch.mixed:
+    solve_bpr = arch.mixed and not arch.bpr_input
+    if solve_bpr:
         pt16 = pt13 * p["pi_duct"]
         pt5 = pt16 / p["mixer_pt_ratio"]
         tau_tl = (pt5 / pt45) ** ((gt - 1.0) * p["e_tl"] / gt)
@@ -185,7 +205,7 @@ def _cycle(arch: Architecture, p: dict):
         alpha = (w_lpt / (cpc * tt2) - (tau_f1 - 1.0) * a3) / (tau_f - 1.0) - 1.0
     else:
         alpha = p["bpr"]
-        w_lpt = cpc * tt2 * (tau_f - 1.0) * (1.0 + alpha)
+        w_lpt = cpc * tt2 * ((tau_f1 - 1.0) * a3 + (tau_f - 1.0) * (1.0 + alpha))
         tt5 = tt45 - w_lpt / (p["eta_m"] * (1.0 + f) * cpt)
         pt5 = pt45 * (tt5 / tt45) ** (gt / ((gt - 1.0) * p["e_tl"]))
 
@@ -195,11 +215,24 @@ def _cycle(arch: Architecture, p: dict):
 
     if arch.mixed:
         # --- constant-area mixer, static pressure matched at entry
-        m6 = p["m6"]
         ap = alpha / (1.0 + f)
-        p6_ratio = (1.0 + 0.5 * (gt - 1.0) * m6 * m6) ** (gt / (gt - 1.0))
-        x = jnp.maximum(pt16 / pt5 * p6_ratio, 1.0 + 1e-9)
-        m16 = jnp.sqrt((x ** ((gc - 1.0) / gc) - 1.0) / (0.5 * (gc - 1.0)))
+        if arch.bpr_input:
+            # VABI: the injector area is `vabi` times its full-open value,
+            # which passes the bypass flow at m16_open. That fixes M16 and
+            # the static pressure the core stream has to match.
+            pt16 = pt13 * p["pi_duct"]
+            want = mfp(p["m16_open"], gc, rc) / jnp.maximum(p["vabi"], 1e-3)
+            o["vabi_choke"] = want / mfp(1.0, gc, rc)        # >= 1: injector choked
+            m16 = mach_from_mfp(want, gc, rc)
+            p16 = pt16 / (1.0 + 0.5 * (gc - 1.0) * m16 * m16) ** (gc / (gc - 1.0))
+            o["vabi_backflow"] = p16 / pt5                   # >= 1: bypass air enters the core
+            x6 = jnp.maximum(pt5 / p16, 1.0 + 1e-9)
+            m6 = jnp.sqrt((x6 ** ((gt - 1.0) / gt) - 1.0) / (0.5 * (gt - 1.0)))
+        else:
+            m6 = p["m6"]
+            p6_ratio = (1.0 + 0.5 * (gt - 1.0) * m6 * m6) ** (gt / (gt - 1.0))
+            x = jnp.maximum(pt16 / pt5 * p6_ratio, 1.0 + 1e-9)
+            m16 = jnp.sqrt((x ** ((gc - 1.0) / gc) - 1.0) / (0.5 * (gc - 1.0)))
         cp6a = (cpt + ap * cpc) / (1.0 + ap)
         r6a = (rt + ap * rc) / (1.0 + ap)
         g6a = cp6a / (cp6a - r6a)
@@ -215,7 +248,7 @@ def _cycle(arch: Architecture, p: dict):
         a6a = a6 + a16
         pt6a_ideal = (1.0 + f + alpha) * jnp.sqrt(tt6a) / (a6a * mfp(m6a, g6a, r6a))
         pt6a = pt6a_ideal * p["pi_mix"]
-        o.update(m16=m16, m6a=m6a, tt6a=tt6a, pt6a=pt6a, a6=a6, a16=a16,
+        o.update(m6=m6, mixer_pt=pt16 / pt5, m16=m16, m6a=m6a, tt6a=tt6a, pt6a=pt6a, a6=a6, a16=a16,
                  pi_mixer=pt6a / pt5)
         m_gas = 1.0 + f + alpha
         if arch.afterburner:
@@ -241,7 +274,8 @@ def _cycle(arch: Architecture, p: dict):
     ke = 0.0
     names = ["9", "19" if not arch.mixed else "39", "39"]
     for name, (mm, pt, tt, gam, r) in zip(names, nozzles):
-        fs, v9, m9, p9, a8, a9 = _nozzle(pt, tt, gam, r, p0, conv, p["cv"])
+        fs, v9, m9, p9, a8, a9 = _nozzle(pt, tt, gam, r, p0,
+                                         conv3 if name == "39" else conv, p["cv"])
         gross = gross + mm * fs
         ke = ke + 0.5 * mm * fs * fs
         o.update({f"npr{name}": pt / p0, f"v{name}": v9, f"m{name}": m9,
@@ -322,8 +356,29 @@ def check(arch: Architecture, p: dict, o: dict) -> list[str]:
                  "Lower the fan pressure ratio or raise turbine inlet temperature.")
     if o["f"] <= 0:
         w.append("Compressor exit is hotter than the turbine inlet temperature.")
-    if arch.mixed and not (0.1 < o["m16"] < 0.9):
+    if arch.bpr_input:
+        if o["vabi_backflow"] >= 0.995:
+            w.append("VABI mismatch: bypass static pressure is at or above the core total "
+                     "pressure at the mixer, so bypass air would flow back into the turbine "
+                     "exit. Open the VABI, lower the fan pressure ratio or lower the bypass ratio.")
+        elif o["m6"] > 0.8:
+            w.append(f"VABI mismatch: core-side mixer Mach number is {o['m6']:.2f}. The core "
+                     "pressure is far above the bypass pressure; close the VABI or raise the "
+                     "bypass ratio.")
+        elif o["m6"] < 0.12:
+            w.append(f"VABI mismatch: core-side mixer Mach number is only {o['m6']:.2f}, "
+                     "close to backflow.")
+        if o["vabi_choke"] >= 1.0:
+            w.append("VABI is choked at this open fraction; the bypass flow cannot pass. Open it further.")
+    elif arch.mixed and not (0.1 < o["m16"] < 0.9):
         w.append(f"Mixer bypass-side Mach number {o['m16']:.2f} is outside 0.1 to 0.9.")
+    if p["tt4"] > 1600.0:
+        w.append(f"Turbine inlet temperature {p['tt4']:.0f} K needs active film cooling "
+                 "(above about 1600 K for cast nickel blades). Cooling air is not in the cycle, "
+                 "so thrust and fuel burn are optimistic.")
+    elif p["tt4"] > 1300.0:
+        w.append(f"Turbine inlet temperature {p['tt4']:.0f} K is above the uncooled limit "
+                 "(about 1300 K); internal blade cooling is needed.")
     if o["thrust"] <= 0:
         w.append("Net thrust is not positive.")
     for k in ("npr9", "npr19", "npr39"):

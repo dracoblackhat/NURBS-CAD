@@ -16,9 +16,11 @@ from pathlib import Path
 
 import cadquery as cq
 import numpy as np
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
 from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepGProp import BRepGProp
 from OCP.GProp import GProp_GProps
+from OCP.TopTools import TopTools_ListOfShape
 
 MM = 1000.0
 ROW_COLORS = {"fan": "#3d6fa5", "hpc": "#5a9bd4", "hpt": "#d9622b", "lpt": "#e0a030"}
@@ -128,7 +130,12 @@ def build_parts(geom: dict, blades: str = "all") -> list[Part]:
         raise ValueError("blades must be all, none or faces")
     parts = [Part(b["name"], b["group"], _revolve(b["outer"], b["inner"]),
                   b["color"], b["material"], b["spool"]) for b in geom["bodies"]]
-    rows = geom["rows"]
+    # blisks are always built: each is one solid (disk ring cut from the hub + all blades)
+    hubs = [p for p in parts if p.name in ("spinner_fan_hub", "core_centerbody")]
+    blisk_parts = []
+    for r in (q for q in geom["rows"] if q.get("blisk")):
+        blisk_parts.append(_blisk(r, hubs))
+    rows = [q for q in geom["rows"] if not q.get("blisk")]
     if blades == "none":
         rows = []
     elif blades == "faces":
@@ -142,7 +149,60 @@ def build_parts(geom: dict, blades: str = "all") -> list[Part]:
                           mat, r["spool"], r["count"],
                           dict(kind=r["kind"], stage=r["stage"], chord_mm=r["chord"] * MM,
                                stagger_deg=r["stagger"], camber_deg=r["camber"])))
-    return parts
+    return parts + blisk_parts
+
+
+def _blisk(row: dict, hubs: list[Part]) -> Part:
+    """Monolithic bladed disk: the hub slice under the row, fused with every blade."""
+    x0, cax = row["x0"] * MM, row["cax"] * MM
+    rh, rt = min(row["r_hub"]) * MM, max(row["r_tip"]) * MM
+    xa, xb = x0 - 0.12 * cax, x0 + 1.12 * cax
+    quad = [cq.Vector(xa, 0.62 * rh, 0), cq.Vector(xb, 0.62 * rh, 0),
+            cq.Vector(xb, 1.5 * rt, 0), cq.Vector(xa, 1.5 * rt, 0)]
+    slab = cq.Solid.revolve(cq.Wire.makePolygon(quad, close=True), [], 360.0,
+                            cq.Vector(0, 0, 0), cq.Vector(1, 0, 0))
+    mid = x0 + 0.5 * cax
+    hub = next(h for h in hubs if h.shape.BoundingBox().xmin <= mid <= h.shape.BoundingBox().xmax)
+    rest = hub.shape.cut(slab).Solids()
+    if not rest:
+        raise RuntimeError(f"blisk disk split failed for {row['name']}")
+    hub.shape = rest[0] if len(rest) == 1 else cq.Compound.makeCompound(rest)
+    # the disk rim is a cone through the hub radii at the slab faces: flush with
+    # the hub there, and cheap to intersect with the blade surfaces
+    sl = (row["r_hub"][1] - row["r_hub"][0]) * MM / cax
+    ra, rb = row["r_hub"][0] * MM + sl * (xa - x0), row["r_hub"][0] * MM + sl * (xb - x0)
+    ring = [cq.Vector(xa, 0.62 * rh, 0), cq.Vector(xb, 0.62 * rh, 0),
+            cq.Vector(xb, rb, 0), cq.Vector(xa, ra, 0)]
+    disk = cq.Solid.revolve(cq.Wire.makePolygon(ring, close=True), [], 360.0,
+                            cq.Vector(0, 0, 0), cq.Vector(1, 0, 0))
+    blade = _blade(row)
+    blades = [blade.moved(cq.Location(cq.Vector(0, 0, 0), cq.Vector(1, 0, 0), 360.0 * i / row["count"]))
+              for i in range(row["count"])]
+    # one general fuse; oriented boxes stop neighbouring blades being tested
+    # against each other, which otherwise dominates the run time
+    fuse = BRepAlgoAPI_Fuse()
+    args, tools = TopTools_ListOfShape(), TopTools_ListOfShape()
+    args.Append(disk.wrapped)
+    for b in blades:
+        tools.Append(b.wrapped)
+    fuse.SetArguments(args)
+    fuse.SetTools(tools)
+    fuse.SetRunParallel(True)
+    fuse.SetUseOBB(True)
+    fuse.Build()
+    if not fuse.IsDone():
+        raise RuntimeError(f"blisk fuse failed for {row['name']}")
+    solid = cq.Shape.cast(fuse.Shape())
+    solids = solid.Solids()
+    if len(solids) != 1:
+        raise RuntimeError(f"blisk fuse failed for {row['name']}: {len(solids)} solids")
+    mat = {"fan": "Ti-6Al-4V", "hpc": "Ti-6Al-4V / Inconel 718", "hpt": "CMSX-4",
+           "lpt": "Inconel 718"}[row["component"]]
+    return Part(row["name"].replace("_rotor_", "_blisk_"), row["component"], solids[0],
+                ROW_COLORS[row["component"]], mat, row["spool"], 1,
+                dict(kind="blisk", stage=row["stage"], blades=row["count"],
+                     chord_mm=row["chord"] * MM, stagger_deg=row["stagger"],
+                     camber_deg=row["camber"], manufacturing="monolithic, 5-axis milled or printed"))
 
 
 def _volume(shape) -> float:

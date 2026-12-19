@@ -24,8 +24,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from . import cad
 from .cycle import DEFAULTS, PRESETS, Architecture, _cycle, analyze, full_params
+from .design import design_point
 from .optimize import DEFAULT_BOUNDS, OBJECTIVES, optimize
-from .sizing import size_engine
+from .schemas import USE_CASES, EngineSpec
 
 STATIC = Path(__file__).parent / "static"
 router = APIRouter(prefix="/api/propulsion", tags=["propulsion"])
@@ -41,7 +42,10 @@ PARAM_META = {
     "fpr": ("Fan pressure ratio", "", 1.2, 6, 0.02, "cycle"),
     "fpr3": ("Front fan pressure ratio (third stream)", "", 1.1, 3, 0.02, "cycle3"),
     "bpr3": ("Third-stream bypass ratio", "", 0, 1.5, 0.01, "cycle3"),
-    "bpr": ("Bypass ratio", "", 0.1, 15, 0.05, "cycle_sep"),
+    "bpr": ("Bypass ratio BPR1", "", 0.05, 15, 0.05, "cycle_sep"),
+    "vabi": ("VABI open fraction", "", 0.2, 1, 0.01, "cycle_vabi"),
+    "third_stream_open": ("Third-stream flow fraction", "", 0, 1, 0.05, "mode"),
+    "m16_open": ("Bypass Mach number, VABI fully open", "", 0.15, 0.6, 0.01, "cycle_vabi_adv"),
     "tt4": ("Turbine inlet temperature", "K", 1200, 2100, 10, "cycle"),
     "tt7": ("Afterburner exit temperature", "K", 1500, 2300, 10, "cycle_ab"),
     "mixer_pt_ratio": ("Mixer Pt16/Pt6", "", 0.9, 1.1, 0.005, "cycle_mix"),
@@ -67,8 +71,9 @@ class ArchModel(BaseModel):
     streams: Literal[2, 3] = 2
     mixed: bool = True
     afterburner: bool = False
-    nozzle: Literal["cd", "conv"] = "cd"
+    nozzle: Literal["cd", "conv", "ejector"] = "cd"
     sizing: Literal["mdot", "thrust"] = "mdot"
+    bpr_input: bool = False
 
     @model_validator(mode="after")
     def _consistent(self):
@@ -79,10 +84,28 @@ class ArchModel(BaseModel):
         return Architecture(**self.model_dump())
 
 
+class HardwareOptions(BaseModel):
+    """Stage counts (None = automatic), blisk stages and design tip speeds."""
+    model_config = ConfigDict(extra="forbid")
+    fan_stages: int | None = Field(None, ge=1, le=6)
+    adaptive_fan_stages: int | None = Field(None, ge=1, le=4)
+    hpc_stages: int | None = Field(None, ge=1, le=20)
+    hpt_stages: int | None = Field(None, ge=1, le=4)
+    lpt_stages: int | None = Field(None, ge=1, le=12)
+    blisks: list[str] = Field(default_factory=list)
+    u_tip_fan: float | None = Field(None, ge=200, le=650)
+    u_tip_fan_hbpr: float | None = Field(None, ge=200, le=650)
+    u_tip_hpc: float | None = Field(None, ge=200, le=650)
+
+    def to_options(self) -> dict:
+        return {k: v for k, v in self.model_dump().items() if v not in (None, [])}
+
+
 class DesignRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     arch: ArchModel = Field(default_factory=ArchModel)
     params: dict[str, float] = Field(default_factory=dict)
+    options: HardwareOptions = Field(default_factory=HardwareOptions)
 
     @field_validator("params")
     @classmethod
@@ -145,8 +168,16 @@ def _clean(o):
 
 @router.get("/meta")
 def meta():
+    cases = {}
+    for k, u in USE_CASES.items():
+        spec = EngineSpec.preset(k)
+        arch, p, opts = spec.to_cycle()
+        cases[k] = dict(label=u["label"], note=u["note"], spec=spec.model_dump(mode="json"),
+                        arch=ArchModel(**arch.__dict__).model_dump(), params=p,
+                        options=HardwareOptions(**opts).model_dump(),
+                        dash_fraction=spec.dash_third_stream_fraction)
     return dict(
-        presets=PRESETS, defaults=DEFAULTS, bounds=DEFAULT_BOUNDS,
+        use_cases=cases, presets=PRESETS, defaults=DEFAULTS, bounds=DEFAULT_BOUNDS,
         objectives={k: ("min" if v > 0 else "max") for k, v in OBJECTIVES.items()},
         params={k: dict(label=v[0], unit=v[1], min=v[2], max=v[3], step=v[4], group=v[5])
                 for k, v in PARAM_META.items()})
@@ -206,13 +237,30 @@ def api_optimize(req: OptimizeRequest):
 
 @router.post("/geometry")
 def api_geometry(req: DesignRequest):
-    arch = req.arch.to_arch()
-    cyc = analyze(arch, req.params)
     try:
-        geom = size_engine(arch, req.params, cyc)
+        d = design_point(req.arch.to_arch(), req.params, req.options.to_options())
     except ValueError as e:
         raise HTTPException(422, str(e))
-    return _clean(dict(cycle=cyc, **geom))
+    geom = dict(d["geometry"])
+    geom["warnings"] = d["warnings"]        # cycle and hardware guardrails together
+    return _clean(dict(cycle=d["cycle"], **geom))
+
+
+@router.post("/spec/design")
+def api_spec_design(spec: EngineSpec):
+    """Design from an EngineSpec: cycle, geometry, guardrail warnings, operating modes."""
+    try:
+        return _clean(spec.design())
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+
+@router.post("/spec/resolve")
+def api_spec_resolve(spec: EngineSpec):
+    """Translate an EngineSpec to the arch / params / options the other endpoints take."""
+    arch, p, opts = spec.to_cycle()
+    return dict(arch=ArchModel(**arch.__dict__).model_dump(), params=p,
+                options=HardwareOptions(**opts).model_dump())
 
 
 # ---- CAD builds are cached on disk by a hash of the request
@@ -228,14 +276,14 @@ def api_cad(req: CadRequest):
     """Build the B-Rep model; returns the watertightness report and file URLs."""
     arch = req.arch.to_arch()
     key = hashlib.sha256(json.dumps(
-        [req.arch.model_dump(), full_params(req.params), req.blades],
+        [req.arch.model_dump(), full_params(req.params), req.options.model_dump(), req.blades],
         sort_keys=True).encode()).hexdigest()[:20]
     d = _CACHE / key
     with _LOCK:
         if not (d / "report.json").exists():
-            cyc = analyze(arch, req.params)
             try:
-                geom = size_engine(arch, req.params, cyc)
+                dp = design_point(arch, req.params, req.options.to_options())
+                cyc, geom = dp["cycle"], dp["geometry"]
                 parts = cad.build_parts(geom, req.blades)
             except (ValueError, RuntimeError) as e:
                 raise HTTPException(422, str(e))
@@ -249,7 +297,8 @@ def api_cad(req: CadRequest):
                 id=key, parts=checks, watertight=all(c["watertight"] for c in checks),
                 solids=sum(c["count"] for c in checks), summary=geom["summary"],
                 cycle=cyc, params=full_params(req.params),
-                architecture=req.arch.model_dump(), blades=req.blades)), indent=1))
+                architecture=req.arch.model_dump(), blades=req.blades,
+                options=req.options.to_options(), warnings=dp["warnings"])), indent=1))
     rep = json.loads((d / "report.json").read_text())
     rep["files"] = {n: f"/api/propulsion/cad/{key}/{n}" for n in _FILES}
     return rep
@@ -266,7 +315,8 @@ def api_cad_file(key: str, name: str):
         with _LOCK:
             rep = json.loads((d / "report.json").read_text())
             arch = Architecture(**rep["architecture"])
-            parts = cad.build_parts(size_engine(arch, rep["params"]), rep["blades"])
+            geom = design_point(arch, rep["params"], rep["options"])["geometry"]
+            parts = cad.build_parts(geom, rep["blades"])
             cad.export_stl(parts, d / name)
     return FileResponse(d / name, media_type=_FILES[name], filename=name)
 
