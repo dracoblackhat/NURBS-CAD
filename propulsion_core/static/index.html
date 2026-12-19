@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Engine Design · propulsion_core</title>
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{"imports": {"three": "./vendor/three.module.js", "three/addons/": "./vendor/addons/"}}
+</script>
+</head>
+<body>
+<header>
+  <h1>Engine Design</h1>
+  <nav id="steps"></nav>
+  <span id="status">loading</span>
+</header>
+<main>
+  <section id="wizard">
+    <div id="step-body"></div>
+    <footer>
+      <button id="back">Back</button>
+      <button id="next" class="primary">Next</button>
+    </footer>
+  </section>
+  <section id="view">
+    <canvas id="gl"></canvas>
+    <div id="view-tools">
+      <label><input type="checkbox" id="cut" checked> Cutaway</label>
+      <label><input type="checkbox" id="blades" checked> Blades</label>
+      <button id="fit">Fit</button>
+      <span id="view-mode">Live preview</span>
+    </div>
+    <div id="kpis"></div>
+  </section>
+  <section id="results">
+    <div id="warnings"></div>
+    <h3>Cycle stations</h3>
+    <table id="stations"></table>
+    <h3>Turbomachinery</h3>
+    <table id="machinery"></table>
+    <h3>TSFC sensitivity <small>% change per 1% change, exact gradient</small></h3>
+    <div id="sens"></div>
+  </section>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

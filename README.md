@@ -18,3 +18,40 @@ check_continuity(read_shape("part_opt.step")) # G0/G1/G2 metrics across edges an
 * Continuity: G2 inside each patch comes from the B-spline itself (degree 3, simple knots). Across separate patches, only G0 is kept automatically (shared boundary control points); `check_continuity` measures G1/G2 so the optimiser can penalise it.
 
 Run tests: `pip install -r requirements.txt && pytest -q tests`
+
+## propulsion_core: jet engine design module
+
+Differentiable design-point cycle for 2-stream and 3-stream (adaptive) turbofans, cycle
+optimisation with exact JAX gradients, flowpath sizing, an OpenCascade CAD generator and a
+browser wizard.
+
+```bash
+python -m propulsion_core --port 8010      # wizard at http://127.0.0.1:8010
+pytest tests/test_propulsion_core.py
+```
+
+```python
+from propulsion_core import Architecture, PRESETS, analyze, optimize, size_engine, cad
+
+arch = Architecture(streams=3, sizing="thrust")
+params = {**PRESETS["adaptive_3s"]["params"], "thrust_req": 90e3}
+res = optimize(arch, params, objective="tsfc", method="SLSQP",
+               constraints=[("specific_thrust", 600, None), ("tt3", None, 950)])
+geom = size_engine(arch, res["params"])
+parts = cad.build_parts(geom)                       # closed, valid solids
+cad.export_step(parts, "engine.step")               # named parts + engine.manifest.json
+cad.export_glb(parts, "engine.glb"); cad.export_stl(parts, "engine.stl")
+```
+
+| Layer | File | What it does |
+|---|---|---|
+| Cycle | `cycle.py` | ISA, inlet recovery, two spools, polytropic efficiencies, constant-area mixer with static-pressure match, optional afterburner, convergent or con-di nozzles. `cycle_fn(arch)` is jitted; every output is differentiable in every parameter. |
+| Optimiser | `optimize.py` | SLSQP (constraints and Jacobian from JAX) and L-BFGS-B (penalty). Physical limits (mixer Mach range, nozzle pressure ratios, positive bypass) are always enforced. |
+| Sizing | `sizing.py` | Annulus radii from continuity, stage counts from loading limits, spool speeds, mean-line blade angles, axisymmetric contours. |
+| CAD | `cad.py` | Revolved B-spline bodies and lofted blades trimmed to the annulus; blade rows are instanced. STEP assembly keeps part names; the manifest adds material, spool and counts. Units mm, axis x. |
+| API / UI | `api.py`, `static/` | `/api/propulsion/{meta,analyze,sensitivity,sweep,optimize,geometry,cad}`; `router` and `mount_static(app)` plug into a host FastAPI app. three.js is vendored, so the page works offline. |
+
+Model limits: design-point only (no off-design component matching, so the third stream is a
+design choice, not a scheduled valve), constant gas properties per section, no turbine cooling
+or bleed flows (TSFC and bypass ratio come out optimistic for hot cycles), blade shapes are
+mean-line representative rather than designed aerofoils.
