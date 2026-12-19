@@ -49,7 +49,7 @@ cad.export_glb(parts, "engine.glb"); cad.export_stl(parts, "engine.stl")
 | Optimiser | `optimize.py` | SLSQP (constraints and Jacobian from JAX) and L-BFGS-B (penalty). Physical limits (mixer Mach range, nozzle pressure ratios, positive bypass) are always enforced. |
 | Sizing | `sizing.py` | Annulus radii from continuity, stage counts from loading limits, spool speeds, mean-line blade angles, axisymmetric contours. |
 | CAD | `cad.py` | Revolved B-spline bodies and lofted blades trimmed to the annulus; blade rows are instanced. STEP assembly keeps part names; the manifest adds material, spool and counts. Units mm, axis x. |
-| API / UI | `api.py`, `static/` | `/api/propulsion/{meta,analyze,sensitivity,sweep,optimize,geometry,cad}`; `router` and `mount_static(app)` plug into a host FastAPI app. three.js is vendored, so the page works offline. |
+| API / UI | `api/`, `frontend/` | `/api/propulsion/{meta,analyze,sensitivity,sweep,optimize,geometry,cad}`; `router` and `mount_static(app)` plug into a host FastAPI app. three.js is vendored, so the page works offline. |
 
 ### Physics modules
 
@@ -120,3 +120,18 @@ mean-line representative rather than designed aerofoils.
 - Flowpath: `intake_lip`, `core_casing`, `bypass_duct_2`, `third_stream_shroud`, `vabi_splitter`, `combustor_liner`, `nozzle_exit`, centrebody parts, `<comp>_vane_ring_k`.
 
 Exports: `export_step` (instanced assembly + manifest), `export_step_labeled(parts, path, region="all"|"intake"|"nozzle", blades="faces")` (flat multi-body STEP via `STEPControl_Writer`; every solid's entity name is its label, read back with `read_step_bodies`; loads with `cem_shape_opt.cad_io.load_cad`), `export_glb`, `export_stl`, `export_stl_parts`. `cad.py` is an alias of `cad_ocp.py`.
+
+### propulsion_core API and wizard (`api/propulsion_router.py`, `frontend/`)
+
+All four endpoints take the `EngineSpec` JSON.
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/propulsion/presets` | use-case presets, architectures, field ranges, guardrail limits |
+| `POST /api/propulsion/solve` | performance, stations, RPM, nested channel radii per stage face, blade angles, guardrail badges, warnings, 2D meridional flowpath (walls, blade quads, stream channel polygons). About 15 ms once a stage layout is compiled; the first call for a new layout takes about 1 s |
+| `POST /api/propulsion/auto-balance` | `{spec, objective, method, psi_max, tit_max_k, t3_max_k}` -> balanced spec with before/after. The two temperature caps are optional and make TIT / OPR variables |
+| `POST /api/propulsion/generate-cad` | `{spec, blades, airfoil, fillets}` -> `step_url` (tagged assembly), `cem_step_url`, `glb_url`, part checks and `mass_properties` |
+
+The wizard (`/`) has four steps: mission and preset, cycle / VABI / stages with the live meridional section and guardrail lights, blisks and nozzle, 3D model and export (cutaway, wireframe, stream highlighting, STEP download). The earlier five-step page with sweeps, sensitivities and the general optimiser is kept at `/studio.html`; its endpoints are in `api/__init__.py`. `api.router` serves both sets, `api.mount_static(app)` serves `frontend/`.
+
+Mass properties are those of the solids as modelled (casings solid between flow walls, hubs without bores), so they are upper bounds.

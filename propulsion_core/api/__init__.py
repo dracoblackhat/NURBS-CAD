@@ -1,5 +1,9 @@
 """FastAPI router and standalone app for the engine design wizard.
 
+The wizard's own endpoints (presets, solve, auto-balance, generate-cad) are in
+``propulsion_router.py``; the lower-level cycle studio endpoints are here. Both
+are served by the one ``router``.
+
 Mount in a host app with ``app.include_router(propulsion_core.api.router)``
 and ``propulsion_core.api.mount_static(app)``, or run the module on its own:
 ``python -m propulsion_core``.
@@ -23,14 +27,14 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from . import cad_ocp as cad
-from .cycle import DEFAULTS, PRESETS, Architecture, _cycle, analyze, full_params
-from .design import design_point
-from .optimize import DEFAULT_BOUNDS, OBJECTIVES, optimize
-from .optimizer import auto_balance, auto_balance_engine
-from .schemas import USE_CASES, EngineSpec
+from .. import cad_ocp as cad
+from ..cycle import DEFAULTS, PRESETS, Architecture, _cycle, analyze, full_params
+from ..design import design_point
+from ..optimize import DEFAULT_BOUNDS, OBJECTIVES, optimize
+from ..optimizer import auto_balance, auto_balance_engine
+from ..schemas import USE_CASES, EngineSpec
 
-STATIC = Path(__file__).parent / "static"
+STATIC = Path(__file__).parent.parent / "frontend"
 router = APIRouter(prefix="/api/propulsion", tags=["propulsion"])
 
 # name: (label, unit, min, max, step, group)
@@ -318,27 +322,25 @@ _FILES = {"engine.step": "application/step", "engine_cem.step": "application/ste
 _LAZY = ("engine.stl", "engine_stl_parts.zip")
 
 
-@router.post("/cad")
-def api_cad(req: CadRequest):
-    """Build the B-Rep model; returns the watertightness report and file URLs."""
-    arch = req.arch.to_arch()
+def build_cad(arch: Architecture, arch_dump: dict, params: dict, options: dict,
+              blades: str = "all", airfoil: str = "naca", fillets: bool = True, extra: dict | None = None) -> dict:
+    """Build (or fetch from the cache) the B-Rep model; returns the report with file URLs."""
     key = hashlib.sha256(json.dumps(
-        [req.arch.model_dump(), full_params(req.params), req.options.model_dump(), req.blades,
-         req.airfoil, req.fillets],
-        sort_keys=True).encode()).hexdigest()[:20]
+        [arch_dump, full_params(params), options, blades, airfoil, fillets],
+        sort_keys=True, default=float).encode()).hexdigest()[:20]
     d = _CACHE / key
     with _LOCK:
         if not (d / "report.json").exists():
             try:
-                dp = design_point(arch, req.params, req.options.to_options())
+                dp = design_point(arch, params, options)
                 cyc, geom = dp["cycle"], dp["geometry"]
-                parts = cad.build_parts(geom, req.blades, req.airfoil, req.fillets)
+                parts = cad.build_parts(geom, blades, airfoil, fillets)
             except (ValueError, RuntimeError) as e:
                 raise HTTPException(422, str(e))
             d.mkdir(parents=True, exist_ok=True)
-            extra = dict(architecture=req.arch.model_dump(), cycle=_clean(cyc),
-                         summary=_clean(geom["summary"]))
-            cad.export_step(parts, d / "engine.step", extra=extra)
+            info = dict(architecture=arch_dump, cycle=_clean(cyc), summary=_clean(geom["summary"]),
+                        **(extra or {}))
+            cad.export_step(parts, d / "engine.step", extra=info)
             cad.export_glb(parts, d / "engine.glb")
             # flat labelled files for the CEM importer: whole engine (radar-facing
             # blade rows only), intake cavity, nozzle cavity
@@ -350,14 +352,20 @@ def api_cad(req: CadRequest):
             (d / "report.json").write_text(json.dumps(_clean(dict(
                 id=key, parts=checks, watertight=all(c["watertight"] for c in checks),
                 solids=sum(c["count"] for c in checks), summary=geom["summary"],
-                cycle=cyc, params=full_params(req.params),
-                architecture=req.arch.model_dump(), blades=req.blades,
-                airfoil=req.airfoil, fillets=req.fillets,
-                labels=[c["name"] for c in checks],
-                options=req.options.to_options(), warnings=dp["warnings"])), indent=1))
+                cycle=cyc, params=full_params(params), architecture=arch_dump, blades=blades,
+                airfoil=airfoil, fillets=fillets, labels=[c["name"] for c in checks],
+                mass_properties=cad.mass_properties(parts),
+                options=options, warnings=dp["warnings"])), indent=1))
     rep = json.loads((d / "report.json").read_text())
     rep["files"] = {n: f"/api/propulsion/cad/{key}/{n}" for n in _FILES}
     return rep
+
+
+@router.post("/cad")
+def api_cad(req: CadRequest):
+    """Build the B-Rep model; returns the watertightness report and file URLs."""
+    return build_cad(req.arch.to_arch(), req.arch.model_dump(), req.params, req.options.to_options(),
+                     req.blades, req.airfoil, req.fillets)
 
 
 @router.get("/cad/{key}/{name}")
@@ -378,6 +386,11 @@ def api_cad_file(key: str, name: str):
                     for f in files:
                         z.write(f, f.name)
     return FileResponse(d / name, media_type=_FILES[name], filename=name)
+
+
+from .propulsion_router import router as wizard_router  # noqa: E402  (needs the names above)
+
+router.include_router(wizard_router)
 
 
 def mount_static(app: FastAPI, path: str = "/propulsion"):

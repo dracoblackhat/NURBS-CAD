@@ -1,0 +1,274 @@
+"""Wizard endpoints: presets, solve, auto-balance, generate-cad.
+
+All four take the user-facing ``EngineSpec`` (see ``schemas.py``).
+
+GET  /api/propulsion/presets        use-case presets and field ranges
+POST /api/propulsion/solve          cycle + throughflow + 2D meridional flowpath
+POST /api/propulsion/auto-balance   gradient optimiser that removes violations
+POST /api/propulsion/generate-cad   B-Rep build, STEP + GLB, mass properties
+"""
+from __future__ import annotations
+
+import sys
+import time
+
+import numpy as np
+from typing import Literal
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from ..optimizer import auto_balance_engine
+from ..schemas import USE_CASES, EngineArchitecture, EngineSpec
+from ..sizing import SIZING_DEFAULTS
+
+base = sys.modules[__package__]          # shared helpers: cache, JSON cleaning, CAD build
+router = APIRouter()
+
+PSI_BALANCED, PSI_LIMIT = 0.42, 0.45
+TIT_COOLED, TIT_FILM = 1300.0, 1600.0
+
+
+# ------------------------------------------------------------------- presets
+@router.get("/presets")
+def presets():
+    """Use-case presets (complete EngineSpec each) and the ranges the UI needs."""
+    fields = EngineSpec.model_json_schema()["properties"]
+    rng = {}
+    for k, f in fields.items():
+        opts = [f] + f.get("anyOf", [])
+        lo = next((o[a] for o in opts for a in ("minimum", "exclusiveMinimum") if a in o), None)
+        hi = next((o[a] for o in opts for a in ("maximum", "exclusiveMaximum") if a in o), None)
+        if lo is not None or hi is not None:
+            rng[k] = dict(min=lo, max=hi, description=f.get("description"))
+    return dict(
+        presets={k: dict(label=u["label"], note=u["note"],
+                         spec=EngineSpec.preset(k).model_dump(mode="json")) for k, u in USE_CASES.items()},
+        architectures={"LBP": "2-stream low-bypass turbofan, mixed exhaust",
+                       "HBP": "2-stream high-bypass turbofan, separate exhausts",
+                       "3STREAM_ADAPTIVE": "3-stream adaptive / variable cycle"},
+        nozzles=["convergent", "convergent_divergent", "three_stream_ejector"],
+        operating_modes=["high_efficiency_cruise", "high_thrust_dash"],
+        ranges=rng,
+        limits=dict(psi_balanced=PSI_BALANCED, psi_limit=PSI_LIMIT, tit_cooled_k=TIT_COOLED,
+                    tit_film_k=TIT_FILM,
+                    tip_speed={k: dict(alloy=v[0], limit=v[1]) for k, v in SIZING_DEFAULTS["tip_speed_limit"].items()}))
+
+
+# --------------------------------------------------------------------- solve
+def _level(value, warn, bad):
+    return "bad" if value > bad else "warn" if value > warn else "ok"
+
+
+def _badges(spec: EngineSpec, cyc: dict, geom: dict) -> list[dict]:
+    """Guardrail status lights: stall margin, tip speed, TIT, VABI."""
+    tf = geom["throughflow"]
+    psi = {c: max(tf[c]["psi"]) for c in ("fan_front", "fan_rear", "hpc") if c in tf}
+    worst = max(psi, key=psi.get)
+    out = [dict(key="stall", label="Stage loading", level=_level(psi[worst], PSI_BALANCED, PSI_LIMIT),
+                value=psi[worst], text=f"ψ max {psi[worst]:.2f} ({worst.replace('_', ' ')})",
+                limit=PSI_LIMIT, detail=psi)]
+    lim = {k: v[1] for k, v in SIZING_DEFAULTS["tip_speed_limit"].items()}
+    tips = geom["summary"]["tip_speeds"]
+    ratio = {k: tips[k] / lim[k] for k in tips}
+    w = max(ratio, key=ratio.get)
+    out.append(dict(key="tip_speed", label="Tip speed", level=_level(ratio[w], 0.97, 1.0),
+                    value=tips[w], text=f"{w} {tips[w]:.0f} m/s of {lim[w]:.0f}", limit=lim[w], detail=tips))
+    tit = spec.tit_k
+    out.append(dict(key="tit", label="TIT", level=_level(tit, TIT_COOLED, TIT_FILM), value=tit, limit=TIT_FILM,
+                    text=f"{tit:.0f} K, " + ("uncooled blades" if tit <= TIT_COOLED else
+                                             "internal cooling" if tit <= TIT_FILM else "film cooling needed")))
+    if "vabi_backflow" in cyc:
+        b, m6 = cyc["vabi_backflow"], cyc["m6"]
+        level = "bad" if b >= 1.0 or cyc["vabi_choke"] >= 1.0 else "warn" if (b > 0.95 or m6 > 0.8 or m6 < 0.15) else "ok"
+        out.append(dict(key="vabi", label="VABI match", level=level, value=b, limit=1.0,
+                        text=f"P16/Pt5 {b:.2f}, M6 {m6:.2f}, M16 {cyc['m16']:.2f}"))
+    return out
+
+
+def _meridional(geom: dict, mixed: bool) -> dict:
+    """2D meridional section (x, r in metres): wall contours, blade-row quads
+    and one filled polygon per stream channel along the turbomachinery."""
+    tf = geom["throughflow"]
+    rows = geom["rows"]
+    walls = [dict(name=b["name"], group=b["group"], color=b["color"],
+                  loop=b["loop"] or (b["outer"] + (b["inner"][::-1] if b["inner"]
+                                                   else [[b["outer"][-1][0], 0.0], [b["outer"][0][0], 0.0]])))
+             for b in geom["bodies"]]
+    blades = [dict(name=r["name"], component=r["component"], kind=r["kind"], blisk=bool(r.get("blisk")),
+                   shroud=bool(r.get("shroud")),
+                   quad=[[r["x0"], r["r_hub"][0]], [r["x0"] + r["cax"], r["r_hub"][1]],
+                         [r["x0"] + r["cax"], r["r_tip"][1]], [r["x0"], r["r_tip"][0]]]) for r in rows]
+    # nested channel radii at every stage face: channels[face][stream] = [hub, tip]
+    faces = []
+    order = [c for c in ("fan_front", "fan_rear", "hpc", "hpt", "lpt") if c in tf]
+    rot = {}
+    for r in rows:
+        if r["kind"] == "rotor":
+            comp = r["component"]
+            if comp == "fan":
+                comp = "fan_front" if (r["name"].startswith("adaptive") or "fan_rear" not in tf) else "fan_rear"
+            rot.setdefault(comp, []).append(r)
+    for comp in order:
+        ch = tf[comp]["channels"]
+        for i, row in enumerate(rot.get(comp, [])):
+            x = row["x0"]
+            face = dict(component=comp, stage=i + 1, x=x)
+            for k, s in enumerate(("core", "byp2", "byp3")):
+                hub, tip = ch[i][k]
+                on = tip - hub > 1e-6
+                face[s] = [hub, tip] if on else None
+            faces.append(face)
+    return dict(walls=walls, blades=blades, faces=faces, streams=_stream_regions(geom, mixed),
+                extent=geom["extent"], stations=geom["stations"], nozzles=geom["nozzles"])
+
+
+HUBS = ("spinner_fan_hub", "core_centerbody", "tail_cone", "exhaust_plug")
+STREAM_COLORS = {"inlet": "#7f8fa6", "core": "#e0703a", "byp2": "#4da3ff", "byp3": "#5fd38d", "mixed": "#b07cd8"}
+STREAM_LABELS = {"inlet": "Inlet (all streams)", "core": "Core", "byp2": "Second stream (bypass)",
+                 "byp3": "Third stream", "mixed": "Mixed exhaust"}
+
+
+def _stream_regions(geom: dict, mixed: bool, n: int = 180) -> dict:
+    """Gas channels between the walls, as closed (x, r) polygons per stream.
+
+    At each axial station the wall sections are stacked radially; the gaps
+    between them are the channels, named by the walls on either side."""
+    walls = []
+    for b in geom["bodies"]:
+        if b["name"] == "combustor_liner":            # stands inside the core channel
+            continue
+        if b["loop"]:
+            walls.append((b["name"], np.asarray(b["loop"], float), None))
+        else:
+            o = np.asarray(b["outer"], float)
+            walls.append((b["name"], o, np.asarray(b["inner"], float) if b["inner"] else None))
+    ext = geom["extent"]
+    x_split = min((o[0, 0] for nme, o, _ in walls if nme == "core_casing"), default=ext["x_max"])
+    xs = np.linspace(ext["x_min"] + 1e-4, ext["x_max"] - 1e-4, n)
+    strips: dict[str, list[list]] = {}
+    last: dict[str, int] = {}
+    for ix, x in enumerate(xs):
+        cut = []
+        for nme, o, inner in walls:
+            if inner is None and o.shape[0] and not np.allclose(o[0], o[-1]) and nme in HUBS:
+                if o[0, 0] <= x <= o[-1, 0]:
+                    cut.append((0.0, float(np.interp(x, o[:, 0], o[:, 1])), nme))
+            elif inner is not None:
+                if o[0, 0] <= x <= o[-1, 0]:
+                    cut.append((float(np.interp(x, inner[:, 0], inner[:, 1])),
+                                float(np.interp(x, o[:, 0], o[:, 1])), nme))
+            else:                                       # closed loop: crossings of the line x = const
+                q = np.vstack([o, o[:1]])
+                a, b2 = q[:-1], q[1:]
+                hit = (a[:, 0] - x) * (b2[:, 0] - x) < 0
+                if hit.sum() >= 2:
+                    t = (x - a[hit, 0]) / (b2[hit, 0] - a[hit, 0])
+                    r = a[hit, 1] + t * (b2[hit, 1] - a[hit, 1])
+                    cut.append((float(r.min()), float(r.max()), nme))
+        cut.sort()
+        if not cut:
+            continue
+        if cut[0][0] > 1e-6:                            # nothing on the axis here
+            cut.insert(0, (0.0, 0.0, "axis"))
+        for (_, r_in, inner_name), (r_out, _, outer_name) in zip(cut[:-1], cut[1:]):
+            if r_out - r_in < 1e-5:
+                continue
+            if inner_name in HUBS or inner_name == "axis":
+                if outer_name in ("core_casing", "vabi_splitter") or (outer_name == "nozzle_exit" and not mixed):
+                    s = "core"
+                else:
+                    s = "inlet" if x < x_split else "mixed"
+            elif inner_name in ("core_casing", "vabi_splitter") or (inner_name == "nozzle_exit" and not mixed):
+                s = "byp2"
+            else:
+                s = "byp3"
+            if last.get(s) != ix - 1:                   # a new strip of this stream starts
+                strips.setdefault(s, []).append([])
+            strips[s][-1].append((float(x), r_in, r_out))
+            last[s] = ix
+    return {s: dict(label=STREAM_LABELS[s], color=STREAM_COLORS[s],
+                    polygons=[[[x, a] for x, a, _ in st] + [[x, b3] for x, _, b3 in reversed(st)]
+                              for st in parts if len(st) >= 2])
+            for s, parts in strips.items()}
+
+
+@router.post("/solve")
+def solve(spec: EngineSpec):
+    """Cycle + throughflow at the design point. Typically 15 ms once the
+    stage layout has been compiled (the first call for a new layout takes ~1 s)."""
+    t0 = time.perf_counter()
+    try:
+        d = spec.design()
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    c, g = d["cycle"], d["geometry"]
+    tf = g["throughflow"]
+    flow = _meridional(g, spec.architecture is not EngineArchitecture.HBP)
+    names = ["0", "2", "12", "13", "3", "4", "45", "5", "6a", "7", "9", "39"]
+    stations = [dict(name=n.upper(), tt=c[f"tt{n}"], pt=c[f"pt{n}"]) for n in names if f"tt{n}" in c and f"pt{n}" in c]
+    turbo = {k: {q: tf[k][q] for q in ("psi", "phi", "u_mean", "u_tip", "dh", "r_hub", "r_tip", "reaction",
+                                       "r", "beta1", "beta2", "alpha1", "alpha2")}
+             for k in ("fan_front", "fan_rear", "hpc", "hpt", "lpt") if k in tf}
+    return base._clean(dict(
+        spec=d["spec"],
+        performance={k: c[k] for k in (
+            "thrust", "tsfc", "tsfc_mg", "tsfc_lb", "specific_thrust", "fuel_flow", "mdot", "mdot_core",
+            "mdot_byp2", "mdot_byp3", "bpr", "bpr3", "bpr_total", "eta_thermal", "eta_propulsive",
+            "eta_overall", "fan_diameter") if k in c},
+        stations=stations, cycle={k: v for k, v in c.items() if k != "warnings"},
+        rpm=dict(lp=tf["rpm_lp"], hp=tf["rpm_hp"]),
+        radii=flow["faces"], turbomachinery=turbo,
+        stages=g["stages"], layout=dict(zip(("three_stream", "fan_front", "fan_rear", "hpc", "hpt", "lpt"), g["layout"])),
+        summary=g["summary"], frontal_area=tf["frontal_area"],
+        flowpath=flow, geometry=dict(bodies=g["bodies"], rows=g["rows"], extent=g["extent"]),
+        warnings=d["warnings"], badges=_badges(spec, c, g), modes=d.get("modes"),
+        solve_ms=(time.perf_counter() - t0) * 1e3))
+
+
+# -------------------------------------------------------------- auto-balance
+class AutoBalanceRequest(BaseModel):
+    spec: EngineSpec
+    objective: Literal["tsfc", "frontal_area"] = "tsfc"
+    method: Literal["SLSQP", "L-BFGS-B"] = "SLSQP"
+    psi_max: float = Field(PSI_BALANCED, gt=0.1, le=1.0)
+    tit_max_k: float | None = Field(None, ge=1200, le=2100, description="cap TIT (thermal limit); TIT becomes a variable")
+    t3_max_k: float | None = Field(None, ge=600, le=1100, description="cap compressor delivery temperature; OPR becomes a variable")
+    allow_stage_changes: bool = True
+
+
+@router.post("/auto-balance")
+def auto_balance(req: AutoBalanceRequest):
+    """Fix stage-loading (surge/stall), VABI pressure-match and, when limits are
+    given, thermal violations, then minimise TSFC or frontal area at the target thrust."""
+    try:
+        r = auto_balance_engine(req.spec, req.objective, req.method, req.psi_max,
+                                allow_stage_changes=req.allow_stage_changes,
+                                limits=dict(tt4=req.tit_max_k, tt3=req.t3_max_k))
+    except (KeyError, ValueError) as e:
+        raise HTTPException(422, str(e).strip("'\""))
+    r["spec"] = r["spec"].model_dump(mode="json")
+    r.pop("options", None)
+    return base._clean(r)
+
+
+# -------------------------------------------------------------- generate-cad
+class GenerateCadRequest(BaseModel):
+    spec: EngineSpec
+    blades: Literal["all", "faces", "none"] = "all"
+    airfoil: Literal["naca", "dca"] = "naca"
+    fillets: bool = True
+
+
+@router.post("/generate-cad")
+def generate_cad(req: GenerateCadRequest):
+    """Build the B-Rep assembly, save tagged STEP + GLB, return URLs and mass properties."""
+    arch, p, opts = req.spec.to_cycle()
+    rep = base.build_cad(arch, base.ArchModel(**arch.__dict__).model_dump(), p, opts,
+                         req.blades, req.airfoil, req.fillets,
+                         extra=dict(spec=req.spec.model_dump(mode="json")))
+    f = rep["files"]
+    return dict(id=rep["id"], watertight=rep["watertight"], solids=rep["solids"], parts=rep["parts"],
+                labels=rep["labels"], mass_properties=rep["mass_properties"], warnings=rep["warnings"],
+                step_url=f["engine.step"], cem_step_url=f["engine_cem.step"], glb_url=f["engine.glb"],
+                manifest_url=f["engine.manifest.json"], files=f)

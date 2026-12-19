@@ -9,10 +9,11 @@
 {"imports": {"three": "./vendor/three.module.js", "three/addons/": "./vendor/addons/"}}
 </script>
 </head>
-<body>
+<body class="wiz">
 <header>
   <h1>Engine Design</h1>
   <nav id="steps"></nav>
+  <a id="studio" href="studio.html" title="Sweeps, sensitivities and the general cycle optimiser">Cycle studio</a>
   <span id="status">loading</span>
 </header>
 <main>
@@ -23,27 +24,35 @@
       <button id="next" class="primary">Next</button>
     </footer>
   </section>
-  <section id="view">
-    <canvas id="gl"></canvas>
-    <div id="view-tools">
-      <label><input type="checkbox" id="cut" checked> Cutaway</label>
-      <label><input type="checkbox" id="blades" checked> Blades</label>
-      <button id="fit">Fit</button>
-      <span id="view-mode">Live preview</span>
+  <section id="stage">
+    <div id="badges"></div>
+    <div id="plot-wrap">
+      <svg id="meridional" xmlns="http://www.w3.org/2000/svg"></svg>
+      <div id="legend"></div>
+    </div>
+    <div id="view">
+      <canvas id="gl"></canvas>
+      <div id="view-tools">
+        <label><input type="checkbox" id="cut" checked> Cutaway</label>
+        <label><input type="checkbox" id="wire"> Wireframe</label>
+        <label><input type="checkbox" id="blades" checked> Blades</label>
+        <label>Streams <select id="streams"></select></label>
+        <button id="fit">Fit</button>
+        <span id="view-mode">Live preview</span>
+      </div>
     </div>
     <div id="kpis"></div>
   </section>
   <section id="results">
     <div id="warnings"></div>
+    <h3>Operating modes</h3>
+    <table id="modes"></table>
     <h3>Cycle stations</h3>
     <table id="stations"></table>
     <h3>Turbomachinery</h3>
     <table id="machinery"></table>
-    <h3>Blade angles <small>free vortex, hub to tip</small></h3>
-    <select id="row-pick"></select>
-    <table id="angles"></table>
-    <h3>TSFC sensitivity <small>% change per 1% change, exact gradient</small></h3>
-    <div id="sens"></div>
+    <h3>Nested channel radii <small>mm, at each stage face</small></h3>
+    <table id="radii"></table>
   </section>
 </main>
 <script type="module" src="app.js"></script>

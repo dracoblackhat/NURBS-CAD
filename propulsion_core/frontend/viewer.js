@@ -26,7 +26,9 @@ export class Viewer {
     }
     this.preview = new THREE.Group();
     this.brep = new THREE.Group();
-    this.scene.add(this.preview, this.brep);
+    this.streams = new THREE.Group();
+    this.scene.add(this.preview, this.brep, this.streams);
+    this.wire = false;
     this.plane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0);
     this.cut = true;
     this.showBlades = true;
@@ -48,7 +50,7 @@ export class Viewer {
   material(color, cuttable, metal = 0.55) {
     return new THREE.MeshStandardMaterial({
       color, metalness: metal, roughness: 0.45, side: THREE.DoubleSide,
-      clippingPlanes: cuttable && this.cut ? [this.plane] : [],
+      clippingPlanes: cuttable && this.cut ? [this.plane] : [], wireframe: this.wire,
     });
   }
 
@@ -61,6 +63,8 @@ export class Viewer {
   setPreview(geom) {
     this.clear(this.preview);
     this.clear(this.brep);
+    this.fitted = this.fitted && Math.abs((this.lastLength || 0) / (geom.extent.x_max - geom.extent.x_min) - 1) < 0.25;
+    this.lastLength = geom.extent.x_max - geom.extent.x_min;
     for (const b of geom.bodies) {
       const loop = (b.loop || b.outer).slice();
       if (b.loop) { /* closed section given directly */ }
@@ -127,9 +131,37 @@ export class Viewer {
 
   setCut(on) {
     this.cut = on;
-    for (const g of [this.preview, this.brep]) g.traverse(o => {
+    for (const g of [this.preview, this.brep, this.streams]) g.traverse(o => {
       if (o.isMesh && o.userData.cuttable) { o.material.clippingPlanes = on ? [this.plane] : []; o.material.needsUpdate = true; }
     });
+    this.render();
+  }
+
+  setWire(on) {
+    this.wire = on;
+    for (const g of [this.preview, this.brep]) g.traverse(o => {
+      if (o.isMesh) { o.material.wireframe = on; o.material.needsUpdate = true; }
+    });
+    this.render();
+  }
+
+  // streams: flowpath.streams of /solve; show: 'none', 'all' or one stream key.
+  // Each gas channel becomes a translucent glowing body of revolution.
+  setStreams(streams, show) {
+    this.clear(this.streams);
+    for (const [key, s] of Object.entries(streams || {})) {
+      if (show === 'none' || (show !== 'all' && show !== key)) continue;
+      for (const pg of s.polygons) {
+        const pts = pg.concat([pg[0]]).map(([x, r]) => new THREE.Vector2(Math.max(r, 0), x));
+        const m = new THREE.Mesh(new THREE.LatheGeometry(pts, 72), new THREE.MeshBasicMaterial({
+          color: s.color, transparent: true, opacity: show === 'all' ? 0.3 : 0.5, side: THREE.DoubleSide,
+          depthWrite: false, clippingPlanes: this.cut ? [this.plane] : [] }));
+        m.rotation.z = -Math.PI / 2;
+        m.userData.cuttable = true;
+        m.renderOrder = 2;
+        this.streams.add(m);
+      }
+    }
     this.render();
   }
 

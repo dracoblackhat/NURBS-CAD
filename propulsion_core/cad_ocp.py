@@ -613,3 +613,47 @@ def load_parts(folder) -> list[Part]:
     return [Part(r["name"], r["group"], cq.Shape.importBrep(str(folder / f"{r['name']}.brep")),
                  r["color"], r["material"], r["spool"], r["count"], r["meta"])
             for r in json.loads((folder / "index.json").read_text())]
+
+
+# ------------------------------------------------------------ mass properties
+DENSITY = {"Ti-6Al-4V": 4430.0, "Inconel 718": 8190.0, "Inconel 625": 8440.0, "CMSX-4": 8700.0, "Hastelloy X": 8220.0,
+           "PMC": 1600.0, "CMC": 2700.0, "Al": 2700.0}       # kg/m3
+
+
+def _density(material: str) -> float:
+    """Density of the first alloy named in the material string."""
+    first = (material or "").split("/")[0].strip()
+    for k, v in DENSITY.items():
+        if first.startswith(k):
+            return v
+    return 8000.0
+
+
+def mass_properties(parts: list[Part]) -> dict:
+    """Volume, mass and axial centre of gravity of every part and of the engine.
+
+    Masses are those of the solids as modelled. The casings have their design
+    wall thickness; the hub, centrebody and tail cone are solid bodies of
+    revolution (no bores or cavities), so they are reported separately and the
+    figure to quote for the bladed and cased hardware is ``mass_shell_kg``.
+    """
+    rows, tot_m, tot_mx, tot_v, shell = [], 0.0, 0.0, 0.0, 0.0
+    for p in parts:
+        g = GProp_GProps()
+        BRepGProp.VolumeProperties_s(p.shape.wrapped, g)
+        vol = g.Mass() * p.count * 1e-9                      # m3
+        rho = _density(p.material)
+        x = g.CentreOfMass().X() * 1e-3                      # instances share the axial position
+        solid_core = p.name in ("spinner_fan_hub", "core_centerbody", "tail_cone", "exhaust_plug")
+        m = vol * rho
+        rows.append(dict(name=p.name, material=p.material, density_kg_m3=rho, instances=p.count,
+                         volume_m3=vol, mass_kg=m, cg_x_m=x, solid_of_revolution=solid_core))
+        tot_m, tot_mx, tot_v = tot_m + m, tot_mx + m * x, tot_v + vol
+        shell += 0.0 if solid_core else m
+    bb = cq.Compound.makeCompound([p.shape for p in parts]).BoundingBox()
+    return dict(parts=rows, volume_m3=tot_v, mass_kg=tot_m, mass_shell_kg=shell,
+                cg_x_m=tot_mx / tot_m if tot_m else 0.0,
+                envelope_m=dict(length=bb.xlen * 1e-3, diameter=max(bb.ylen, bb.zlen) * 1e-3),
+                note="mass of the solids as modelled: casings are solid between their flow walls, and hub, "
+                     "centrebody and tail cone have no bores (mass_shell_kg leaves those three out). "
+                     "Upper bounds, not a weight estimate.")

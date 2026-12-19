@@ -44,13 +44,21 @@ def _stage_option(arch: Architecture, comp: str) -> str:
 def auto_balance(arch: Architecture, params: dict | None = None, options: dict | None = None,
                  objective: str = "tsfc", method: str = "SLSQP", psi_max: float = 0.42,
                  variables: list[str] | None = None, balance_work_split: bool = True,
-                 allow_stage_changes: bool = True, maxiter: int = 300) -> dict:
+                 allow_stage_changes: bool = True, maxiter: int = 300,
+                 limits: dict | None = None) -> dict:
     """Balance a design given as (architecture, cycle parameters, sizing options).
 
     Returns dict(params, options, before, after, changes, violations_before,
     violations_after, feasible, ...). ``options`` carries the stage counts and
     ``work_split`` to pass straight back to ``design_point`` / ``size_engine``.
+
+    ``limits`` adds thermal limits: ``{"tt4": K}`` caps the turbine inlet
+    temperature and ``{"tt3": K}`` the compressor delivery temperature. TIT and
+    OPR then join the variables, so the balancer may lower them.
     """
+    limits = {k: float(v) for k, v in (limits or {}).items() if v is not None}
+    if set(limits) - {"tt4", "tt3"}:
+        raise KeyError(f"limits can be set on tt4 and tt3, not {sorted(set(limits) - {'tt4', 'tt3'})}")
     if objective not in OBJECTIVES:
         raise ValueError(f"objective must be one of {OBJECTIVES}")
     method = {"slsqp": "SLSQP", "l-bfgs-b": "L-BFGS-B", "lbfgsb": "L-BFGS-B"}.get(method.lower(), method)
@@ -69,6 +77,10 @@ def auto_balance(arch: Architecture, params: dict | None = None, options: dict |
     if variables is None:
         variables = ["fpr", "htr_fan"] + (["fpr3"] if three else []) + (
             ["vabi"] if three and arch.bpr_input else [])
+    variables = list(variables)
+    for lim, var in (("tt4", "tt4"), ("tt3", "opr")):
+        if lim in limits and var not in variables:
+            variables.append(var)
     for v in variables:
         if v not in BOUNDS:
             raise KeyError(f"cannot balance with '{v}'; choose from {sorted(BOUNDS)}")
@@ -80,7 +92,7 @@ def auto_balance(arch: Architecture, params: dict | None = None, options: dict |
     for _ in range(8):
         geom = size_engine(arch, p_cur, options={**opts, "work_split": None})
         res = _solve(arch, p_cur, geom, variables, objective, method, psi_max,
-                     balance_work_split, maxiter, early_exit=allow_stage_changes)
+                     balance_work_split, maxiter, early_exit=allow_stage_changes, limits=limits)
         rounds.append(dict(stages=geom["layout"][1:4], iterations=res["iterations"],
                            evaluations=res["evaluations"], feasible=res["feasible"],
                            objective=res["objective"]))
@@ -104,9 +116,9 @@ def auto_balance(arch: Architecture, params: dict | None = None, options: dict |
     for comp, n in (("fan_front", lay.n_front), ("fan_rear", lay.n_rear), ("hpc", lay.n_hpc)):
         if n:
             opts_out[names[comp]] = n
-    before = _report(arch, p0, geom0, psi_max)
+    before = _report(arch, p0, geom0, psi_max, limits)
     geom1 = size_engine(arch, res["params"], options=opts_out)
-    after = _report(arch, res["params"], geom1, psi_max)
+    after = _report(arch, res["params"], geom1, psi_max, limits)
     if by_mdot:
         res["params"]["mdot"] = after["mdot"]
     changes = {k: dict(before=p0[k], after=res["params"][k]) for k in variables
@@ -125,7 +137,7 @@ def auto_balance(arch: Architecture, params: dict | None = None, options: dict |
         seconds=time.perf_counter() - t_start)
 
 
-def _report(arch, p, geom, psi_max) -> dict:
+def _report(arch, p, geom, psi_max, limits=None) -> dict:
     from .cycle_jax import analyze
     o = analyze(arch, p)
     tf = geom["throughflow"]
@@ -137,7 +149,13 @@ def _report(arch, p, geom, psi_max) -> dict:
             v.append(f"{c.replace('_', ' ')} stage loading above {psi_max:.2f} on stage(s) "
                      f"{', '.join(map(str, hot))} (max {max(vals):.3f})")
     v += [w for w in o["warnings"] if w.startswith("VABI") or "Mixer" in w or "cannot drive" in w]
+    full = full_params(p)
+    for key, label in (("tt4", "Turbine inlet temperature"), ("tt3", "Compressor delivery temperature")):
+        val = full["tt4"] if key == "tt4" else o["tt3"]
+        if limits and key in limits and val > limits[key] * (1 + 2e-3):
+            v.append(f"{label} {val:.0f} K is above the limit of {limits[key]:.0f} K")
     return dict(tsfc_mg=o["tsfc_mg"], frontal_area=tf["frontal_area"], thrust=o["thrust"],
+                tt4=full["tt4"], tt3=o["tt3"],
                 mdot=o["mdot"], fan_diameter=o["fan_diameter"], specific_thrust=o["specific_thrust"],
                 bpr=o["bpr"], psi=psi, psi_max={c: max(x) for c, x in psi.items()},
                 m6=o.get("m6"), m16=o.get("m16"), vabi_backflow=o.get("vabi_backflow"),
@@ -146,7 +164,7 @@ def _report(arch, p, geom, psi_max) -> dict:
 
 
 def _solve(arch, p0, geom, variables, objective, method, psi_max, balance_split, maxiter,
-           early_exit=False) -> dict:
+           early_exit=False, limits=None) -> dict:
     layout = Layout(*geom["layout"])
     consts = {k: jnp.asarray(v) for k, v in geom["throughflow_constants"].items()}
     comps = [(c, n) for c, n in (("fan_front", layout.n_front), ("fan_rear", layout.n_rear),
@@ -209,6 +227,8 @@ def _solve(arch, p0, geom, variables, objective, method, psi_max, balance_split,
                                 (o["bpr"] - 0.05)]))
         else:
             g.append(jnp.stack([(o["npr19"] - 1.1) / 1.1]))
+        for key, lim in (limits or {}).items():          # thermal limits
+            g.append(jnp.stack([(lim - (p["tt4"] if key == "tt4" else o["tt3"])) / lim]))
         return jnp.concatenate([jnp.ravel(x) for x in g])
 
     x0 = np.array([p0[v] for v in variables])
