@@ -1,0 +1,161 @@
+{
+ "id": "t106a",
+ "name": "T106A low-pressure turbine cascade",
+ "kind": "turbine_cascade",
+ "application": "Aft-loaded LPT profile (MTU / PW2037 heritage); separation and transition test case",
+ "blade_family": "turbine",
+ "design": {
+  "chord": {
+   "value": 100.0,
+   "unit": "mm",
+   "source": "Koschichow, D. et al., T106A linear cascade set-up as used in arXiv:1907.09904",
+   "checked": true
+  },
+  "axial_chord": {
+   "value": 85.88,
+   "unit": "mm",
+   "source": "Koschichow, D. et al., T106A linear cascade set-up as used in arXiv:1907.09904",
+   "checked": true
+  },
+  "pitch": {
+   "value": 79.9,
+   "unit": "mm",
+   "source": "Koschichow, D. et al., T106A linear cascade set-up as used in arXiv:1907.09904",
+   "checked": true
+  },
+  "pitch_to_chord": {
+   "value": 0.799,
+   "unit": "",
+   "source": "Koschichow, D. et al., T106A linear cascade set-up as used in arXiv:1907.09904",
+   "checked": true
+  },
+  "stagger": {
+   "value": 30.72,
+   "unit": "deg from axial (59.28 from the cascade front)",
+   "source": "Koschichow, D. et al., T106A linear cascade set-up as used in arXiv:1907.09904",
+   "checked": true
+  },
+  "inlet_angle": {
+   "value": 37.7,
+   "unit": "deg",
+   "source": "Koschichow, D. et al., T106A linear cascade set-up as used in arXiv:1907.09904",
+   "checked": true
+  },
+  "exit_angle": {
+   "value": 63.2,
+   "unit": "deg",
+   "source": "Hoheisel, H., Kiock, R., Lichtfuss, H. J. and Fottner, L., Influence of Free-Stream Turbulence and Blade Pressure Gradient on Boundary Layer and Loss Behavior of Turbine Cascades, ASME J. Turbomachinery 109, 1987",
+   "checked": false
+  },
+  "exit_mach": {
+   "value": 0.59,
+   "unit": "isentropic",
+   "source": "Hoheisel, H., Kiock, R., Lichtfuss, H. J. and Fottner, L., Influence of Free-Stream Turbulence and Blade Pressure Gradient on Boundary Layer and Loss Behavior of Turbine Cascades, ASME J. Turbomachinery 109, 1987",
+   "checked": false
+  },
+  "exit_reynolds": {
+   "value": 500000.0,
+   "unit": "",
+   "source": "Hoheisel, H., Kiock, R., Lichtfuss, H. J. and Fottner, L., Influence of Free-Stream Turbulence and Blade Pressure Gradient on Boundary Layer and Loss Behavior of Turbine Cascades, ASME J. Turbomachinery 109, 1987",
+   "checked": false
+  },
+  "zweifel": {
+   "value": 1.05,
+   "unit": "",
+   "source": "Hoheisel, H., Kiock, R., Lichtfuss, H. J. and Fottner, L., Influence of Free-Stream Turbulence and Blade Pressure Gradient on Boundary Layer and Loss Behavior of Turbine Cascades, ASME J. Turbomachinery 109, 1987",
+   "checked": false
+  }
+ },
+ "benchmarks": [
+  {
+   "name": "design",
+   "conditions": {},
+   "results": {
+    "exit_mach_isentropic": {
+     "value": 0.59,
+     "unit": "",
+     "source": "Hoheisel, H., Kiock, R., Lichtfuss, H. J. and Fottner, L., Influence of Free-Stream Turbulence and Blade Pressure Gradient on Boundary Layer and Loss Behavior of Turbine Cascades, ASME J. Turbomachinery 109, 1987",
+     "checked": false
+    },
+    "exit_reynolds": {
+     "value": 500000.0,
+     "unit": "",
+     "source": "Hoheisel, H., Kiock, R., Lichtfuss, H. J. and Fottner, L., Influence of Free-Stream Turbulence and Blade Pressure Gradient on Boundary Layer and Loss Behavior of Turbine Cascades, ASME J. Turbomachinery 109, 1987",
+     "checked": false
+    }
+   },
+   "note": "Surface pressure distribution and wake loss."
+  },
+  {
+   "name": "low Reynolds number DNS/LES",
+   "conditions": {},
+   "results": {
+    "inlet_reynolds": {
+     "value": 50000.0,
+     "unit": "",
+     "source": "Koschichow, D. et al., T106A linear cascade set-up as used in arXiv:1907.09904",
+     "checked": true
+    }
+   },
+   "note": "Laminar separation on the aft suction side."
+  },
+  {
+   "name": "HOW CS2 T106A",
+   "conditions": {
+    "exit_mach_isentropic": {
+     "value": 0.405,
+     "unit": "",
+     "source": "International Workshop on High-Order CFD Methods, case CS2, DNS/LES of the T106A and T106C cascades",
+     "checked": true
+    },
+    "exit_reynolds": {
+     "value": 60000,
+     "unit": "",
+     "source": "International Workshop on High-Order CFD Methods, case CS2, DNS/LES of the T106A and T106C cascades",
+     "checked": true
+    },
+    "inlet_angle": {
+     "value": 45.5,
+     "unit": "deg",
+     "source": "International Workshop on High-Order CFD Methods, case CS2, DNS/LES of the T106A and T106C cascades",
+     "checked": true
+    }
+   },
+   "results": {},
+   "note": "Low-speed DNS/LES set-up; inlet angle raised from the design 37.7 deg to match the measured loading. Wake traverses at 0.4 axial chords."
+  }
+ ],
+ "references": [
+  "Hoheisel, H., Kiock, R., Lichtfuss, H. J. and Fottner, L., Influence of Free-Stream Turbulence and Blade Pressure Gradient on Boundary Layer and Loss Behavior of Turbine Cascades, ASME J. Turbomachinery 109, 1987",
+  "Koschichow, D. et al., T106A linear cascade set-up as used in arXiv:1907.09904",
+  "International Workshop on High-Order CFD Methods, case CS2, DNS/LES of the T106A and T106C cascades"
+ ],
+ "notes": "Original chord in the Hoheisel tests differs from the 100 mm of the DNS set-ups; the cascade is defined by its ratios.",
+ "recipe": {
+  "type": "cascade"
+ },
+ "cascade": {
+  "pitch_to_chord": 0.799,
+  "exit_mach_design": 0.59,
+  "envelope": {
+   "exit_mach_isentropic": [
+    0.405,
+    0.59
+   ],
+   "exit_reynolds": [
+    60000.0,
+    1100000.0
+   ],
+   "checked": false,
+   "note": "Range of the published test campaigns; end points quoted from the literature, confirm against the reference."
+  },
+  "coordinates": {
+   "provenance": "not_included",
+   "points": null,
+   "note": "The measured profile is not bundled. Put the published (x, y) table in a file and attach it with attach_coordinates(entry_id, path); until then the parametric stand-in from reconstruct() is used."
+  }
+ },
+ "rows": {},
+ "flowpath": null,
+ "surrogate": null
+}

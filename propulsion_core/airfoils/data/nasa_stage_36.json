@@ -1,0 +1,293 @@
+{
+ "id": "nasa_stage_36",
+ "name": "NASA Stage 36 (Rotor 36 / Stator 36)",
+ "kind": "compressor_stage",
+ "application": "Transonic inlet stage of an advanced core compressor (NASA Lewis eight-stage 20:1 design); high aspect ratio, pressure ratio 1.82",
+ "blade_family": "mca",
+ "design": {
+  "blades": {
+   "value": 48,
+   "unit": "",
+   "source": "Moore, R. D. and Reid, L., Performance of Single-Stage Axial-Flow Transonic Compressor with Rotor and Stator Aspect Ratios of 1.63 and 1.78, Respectively, and with Design Pressure Ratio of 1.82, NASA TP-1974, 1982",
+   "checked": true
+  },
+  "stator_vanes": {
+   "value": 62,
+   "unit": "",
+   "source": "Moore, R. D. and Reid, L., Performance of Single-Stage Axial-Flow Transonic Compressor with Rotor and Stator Aspect Ratios of 1.63 and 1.78, Respectively, and with Design Pressure Ratio of 1.82, NASA TP-1974, 1982",
+   "checked": true
+  },
+  "aspect_ratio": {
+   "value": 1.63,
+   "unit": "",
+   "source": "Moore, R. D. and Reid, L., Performance of Single-Stage Axial-Flow Transonic Compressor with Rotor and Stator Aspect Ratios of 1.63 and 1.78, Respectively, and with Design Pressure Ratio of 1.82, NASA TP-1974, 1982",
+   "checked": true
+  },
+  "stator_aspect_ratio": {
+   "value": 1.78,
+   "unit": "",
+   "source": "Moore, R. D. and Reid, L., Performance of Single-Stage Axial-Flow Transonic Compressor with Rotor and Stator Aspect Ratios of 1.63 and 1.78, Respectively, and with Design Pressure Ratio of 1.82, NASA TP-1974, 1982",
+   "checked": true
+  },
+  "tip_solidity": {
+   "value": 1.3,
+   "unit": "",
+   "source": "Moore, R. D. and Reid, L., Performance of Single-Stage Axial-Flow Transonic Compressor with Rotor and Stator Aspect Ratios of 1.63 and 1.78, Respectively, and with Design Pressure Ratio of 1.82, NASA TP-1974, 1982",
+   "checked": true
+  },
+  "hub_tip_ratio": {
+   "value": 0.7,
+   "unit": "",
+   "source": "Moore, R. D. and Reid, L., Performance of Single-Stage Axial-Flow Transonic Compressor with Rotor and Stator Aspect Ratios of 1.63 and 1.78, Respectively, and with Design Pressure Ratio of 1.82, NASA TP-1974, 1982",
+   "checked": true
+  },
+  "mass_flow": {
+   "value": 20.188,
+   "unit": "kg/s",
+   "source": "Moore, R. D. and Reid, L., Performance of Single-Stage Axial-Flow Transonic Compressor with Rotor and Stator Aspect Ratios of 1.63 and 1.78, Respectively, and with Design Pressure Ratio of 1.82, NASA TP-1974, 1982",
+   "checked": true
+  },
+  "tip_speed": {
+   "value": 455.233,
+   "unit": "m/s",
+   "source": "Moore, R. D. and Reid, L., Performance of Single-Stage Axial-Flow Transonic Compressor with Rotor and Stator Aspect Ratios of 1.63 and 1.78, Respectively, and with Design Pressure Ratio of 1.82, NASA TP-1974, 1982",
+   "checked": true
+  },
+  "speed": {
+   "value": 17188.7,
+   "unit": "rpm",
+   "source": "Moore, R. D. and Reid, L., Performance of Single-Stage Axial-Flow Transonic Compressor with Rotor and Stator Aspect Ratios of 1.63 and 1.78, Respectively, and with Design Pressure Ratio of 1.82, NASA TP-1974, 1982 (leading digit lost in the scan text; consistent with tip speed and tip radius)",
+   "checked": true
+  },
+  "stage_pressure_ratio": {
+   "value": 1.82,
+   "unit": "",
+   "source": "Moore, R. D. and Reid, L., Performance of Single-Stage Axial-Flow Transonic Compressor with Rotor and Stator Aspect Ratios of 1.63 and 1.78, Respectively, and with Design Pressure Ratio of 1.82, NASA TP-1974, 1982",
+   "checked": true
+  },
+  "rotor_pressure_ratio": {
+   "value": 1.863,
+   "unit": "",
+   "source": "Moore, R. D. and Reid, L., Performance of Single-Stage Axial-Flow Transonic Compressor with Rotor and Stator Aspect Ratios of 1.63 and 1.78, Respectively, and with Design Pressure Ratio of 1.82, NASA TP-1974, 1982",
+   "checked": true
+  },
+  "tip_radius_inlet": {
+   "value": 0.2525,
+   "unit": "m",
+   "source": "Moore, R. D. and Reid, L., Performance of Single-Stage Axial-Flow Transonic Compressor with Rotor and Stator Aspect Ratios of 1.63 and 1.78, Respectively, and with Design Pressure Ratio of 1.82, NASA TP-1974, 1982 (blade geometry table)",
+   "checked": true
+  }
+ },
+ "benchmarks": [],
+ "references": [
+  "Moore, R. D. and Reid, L., Performance of Single-Stage Axial-Flow Transonic Compressor with Rotor and Stator Aspect Ratios of 1.63 and 1.78, Respectively, and with Design Pressure Ratio of 1.82, NASA TP-1974, 1982",
+  "Reid, L. and Moore, R. D., Design and Overall Performance of Four Highly Loaded, High-Speed Inlet Stages for an Advanced High-Pressure-Ratio Core Compressor, NASA TP-1337, 1978"
+ ],
+ "notes": "",
+ "recipe": {
+  "type": "rotor",
+  "gamma": 1.4,
+  "efficiency": 0.85
+ },
+ "rows": {
+  "rotor": {
+   "ref": "nasa_rotor_36"
+  },
+  "stator": {
+   "provenance": "published_ocr",
+   "source": "Moore, R. D. and Reid, L., Performance of Single-Stage Axial-Flow Transonic Compressor with Rotor and Stator Aspect Ratios of 1.63 and 1.78, Respectively, and with Design Pressure Ratio of 1.82, NASA TP-1974, 1982",
+   "table": "III(b)",
+   "blades": 62,
+   "units": {
+    "length": "cm",
+    "angle": "deg"
+   },
+   "quality_note": "Read from the text layer of a scan of the report (Table III, blade geometry) and not compared with the printed page. Cells that could not be read are null. Run check_table() and compare with the report before using it to validate a solver.",
+   "notes": [
+    "chord, setting angle and solidity were not read; derived by the loader"
+   ],
+   "corrections": [],
+   "stations": [
+    {
+     "span_from_tip_pct": 0.0,
+     "r_in": 24.412,
+     "r_out": 23.983,
+     "t_le": 0.026,
+     "t_max": 0.241,
+     "t_te": 0.025,
+     "kappa_in": 37.3,
+     "kappa_tc": 24.67,
+     "kappa_out": 2.56,
+     "chord": null,
+     "stagger": null,
+     "camber": null,
+     "solidity": null,
+     "phiss": 18.15
+    },
+    {
+     "span_from_tip_pct": 5.0,
+     "r_in": 24.148,
+     "r_out": 23.88,
+     "t_le": 0.025,
+     "t_max": 0.236,
+     "t_te": 0.025,
+     "kappa_in": 37.1,
+     "kappa_tc": 24.73,
+     "kappa_out": 2.62,
+     "chord": null,
+     "stagger": null,
+     "camber": null,
+     "solidity": null,
+     "phiss": 17.71
+    },
+    {
+     "span_from_tip_pct": 10.0,
+     "r_in": 23.889,
+     "r_out": 23.647,
+     "t_le": 0.025,
+     "t_max": 0.232,
+     "t_te": 0.025,
+     "kappa_in": 36.93,
+     "kappa_tc": 24.8,
+     "kappa_out": 2.74,
+     "chord": null,
+     "stagger": null,
+     "camber": null,
+     "solidity": null,
+     "phiss": 17.31
+    },
+    {
+     "span_from_tip_pct": 15.0,
+     "r_in": 23.621,
+     "r_out": 23.409,
+     "t_le": 0.025,
+     "t_max": 0.227,
+     "t_te": 0.025,
+     "kappa_in": 36.88,
+     "kappa_tc": 24.89,
+     "kappa_out": 2.86,
+     "chord": null,
+     "stagger": null,
+     "camber": null,
+     "solidity": null,
+     "phiss": 17.0
+    },
+    {
+     "span_from_tip_pct": 30.0,
+     "r_in": 22.785,
+     "r_out": 22.673,
+     "t_le": 0.025,
+     "t_max": 0.213,
+     "t_te": 0.025,
+     "kappa_in": 36.83,
+     "kappa_tc": 25.2,
+     "kappa_out": 3.3,
+     "chord": null,
+     "stagger": null,
+     "camber": null,
+     "solidity": null,
+     "phiss": 16.16
+    },
+    {
+     "span_from_tip_pct": 50.0,
+     "r_in": 21.637,
+     "r_out": 21.661,
+     "t_le": 0.024,
+     "t_max": 0.194,
+     "t_te": 0.024,
+     "kappa_in": 37.28,
+     "kappa_tc": 25.88,
+     "kappa_out": 3.86,
+     "chord": null,
+     "stagger": null,
+     "camber": null,
+     "solidity": null,
+     "phiss": 15.39
+    },
+    {
+     "span_from_tip_pct": 70.0,
+     "r_in": 20.469,
+     "r_out": 20.635,
+     "t_le": 0.024,
+     "t_max": 0.176,
+     "t_te": 0.024,
+     "kappa_in": 37.72,
+     "kappa_tc": 26.71,
+     "kappa_out": 4.47,
+     "chord": null,
+     "stagger": null,
+     "camber": null,
+     "solidity": null,
+     "phiss": 14.51
+    },
+    {
+     "span_from_tip_pct": 85.0,
+     "r_in": 19.578,
+     "r_out": 19.851,
+     "t_le": 0.023,
+     "t_max": 0.164,
+     "t_te": 0.023,
+     "kappa_in": 38.55,
+     "kappa_tc": 27.72,
+     "kappa_out": 4.81,
+     "chord": null,
+     "stagger": null,
+     "camber": null,
+     "solidity": null,
+     "phiss": 14.0
+    },
+    {
+     "span_from_tip_pct": 90.0,
+     "r_in": 19.277,
+     "r_out": 19.586,
+     "t_le": 0.023,
+     "t_max": 0.159,
+     "t_te": 0.023,
+     "kappa_in": 38.81,
+     "kappa_tc": 28.14,
+     "kappa_out": 4.94,
+     "chord": null,
+     "stagger": null,
+     "camber": null,
+     "solidity": null,
+     "phiss": 13.74
+    },
+    {
+     "span_from_tip_pct": 95.0,
+     "r_in": 18.972,
+     "r_out": 19.318,
+     "t_le": 0.023,
+     "t_max": 0.155,
+     "t_te": 0.023,
+     "kappa_in": 39.07,
+     "kappa_tc": 28.58,
+     "kappa_out": 5.08,
+     "chord": null,
+     "stagger": null,
+     "camber": null,
+     "solidity": null,
+     "phiss": 13.46
+    },
+    {
+     "span_from_tip_pct": 100.0,
+     "r_in": 18.679,
+     "r_out": 19.032,
+     "t_le": 0.023,
+     "t_max": 0.151,
+     "t_te": 0.023,
+     "kappa_in": 39.33,
+     "kappa_tc": 29.01,
+     "kappa_out": 5.23,
+     "chord": null,
+     "stagger": null,
+     "camber": null,
+     "solidity": null,
+     "phiss": 13.18
+    }
+   ]
+  }
+ },
+ "cascade": null,
+ "flowpath": null,
+ "surrogate": null
+}

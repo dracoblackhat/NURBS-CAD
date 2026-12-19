@@ -1,0 +1,158 @@
+{
+ "id": "nasa_rotor_67",
+ "name": "NASA Rotor 67",
+ "kind": "fan_rotor",
+ "application": "Low-aspect-ratio transonic fan rotor (first stage of a two-stage fan); laser-anemometer data set",
+ "blade_family": "mca",
+ "design": {
+  "blades": {
+   "value": 22,
+   "unit": "",
+   "source": "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989",
+   "checked": false
+  },
+  "aspect_ratio": {
+   "value": 1.56,
+   "unit": "",
+   "source": "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "checked": true
+  },
+  "hub_tip_ratio": {
+   "value": 0.375,
+   "unit": "",
+   "source": "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "checked": true
+  },
+  "mass_flow": {
+   "value": 33.248,
+   "unit": "kg/s",
+   "source": "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "checked": true
+  },
+  "tip_speed": {
+   "value": 428.896,
+   "unit": "m/s",
+   "source": "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "checked": true
+  },
+  "speed": {
+   "value": 16042.8,
+   "unit": "rpm",
+   "source": "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "checked": true
+  },
+  "rotor_pressure_ratio": {
+   "value": 1.629,
+   "unit": "",
+   "source": "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "checked": true
+  },
+  "tip_relative_mach": {
+   "value": 1.38,
+   "unit": "",
+   "source": "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989",
+   "checked": true
+  },
+  "tip_radius_inlet": {
+   "value": 0.2553,
+   "unit": "m",
+   "source": "from tip speed and rotational speed in Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "checked": true
+  },
+  "tip_solidity": {
+   "value": 1.29,
+   "unit": "",
+   "source": "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989",
+   "checked": false
+  },
+  "tip_clearance": {
+   "value": 1.0,
+   "unit": "mm",
+   "source": "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989",
+   "checked": false
+  }
+ },
+ "benchmarks": [
+  {
+   "name": "design speed, near peak efficiency",
+   "conditions": {
+    "speed_fraction": 1.0
+   },
+   "results": {
+    "mass_flow": {
+     "value": 34.57,
+     "unit": "kg/s",
+     "source": "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989",
+     "checked": false
+    },
+    "choke_mass_flow": {
+     "value": 34.96,
+     "unit": "kg/s",
+     "source": "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989",
+     "checked": false
+    },
+    "pressure_ratio": {
+     "value": 1.642,
+     "unit": "",
+     "source": "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989",
+     "checked": false
+    },
+    "adiabatic_efficiency": {
+     "value": 0.93,
+     "unit": "",
+     "source": "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989",
+     "checked": false
+    }
+   },
+   "note": "Blade-to-blade laser anemometer surveys at near peak efficiency and near stall are tabulated in TP-2879."
+  }
+ ],
+ "references": [
+  "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+  "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989"
+ ],
+ "notes": "Tested without inlet guide vanes or stator for the laser measurements.",
+ "recipe": {
+  "type": "rotor",
+  "gamma": 1.4,
+  "efficiency": 0.92
+ },
+ "rows": {
+  "rotor": {
+   "provenance": "published_ocr_partial",
+   "source": "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "table": "III(a)",
+   "blades": 22,
+   "units": {
+    "length": "cm",
+    "angle": "deg"
+   },
+   "quality_note": "Read from the text layer of a scan of the report (Table III, blade geometry) and not compared with the printed page. Cells that could not be read are null. Run check_table() and compare with the report before using it to validate a solver.",
+   "notes": [
+    "only the tip station could be read; instantiate_catalogue_stage falls back to the parametric reconstruction for this rotor"
+   ],
+   "corrections": [],
+   "stations": [
+    {
+     "span_from_tip_pct": 0.0,
+     "r_in": 25.53,
+     "r_out": null,
+     "t_le": 0.033,
+     "t_max": 0.269,
+     "t_te": 0.033,
+     "kappa_in": 66.61,
+     "kappa_tc": 64.83,
+     "kappa_out": 54.06,
+     "chord": null,
+     "stagger": null,
+     "camber": null,
+     "solidity": null,
+     "phiss": null
+    }
+   ]
+  }
+ },
+ "cascade": null,
+ "flowpath": null,
+ "surrogate": null
+}

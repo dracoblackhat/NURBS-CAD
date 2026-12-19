@@ -258,11 +258,19 @@ def auto_balance(req: AutoBalanceRequest):
 
 
 # -------------------------------------------------------------- generate-cad
+class CatalogueUse(BaseModel):
+    entry: str = Field(..., description="catalogue id, e.g. nasa_stage_37")
+    target: str = Field(..., description="stage (fan_1, hpc_2, adaptive_fan_1) or row name (fan_rotor_1)")
+    part: Literal["rotor", "stator", "stage"] | None = None
+    fit: Literal["axial_chord", "aspect_ratio"] = "axial_chord"
+
+
 class GenerateCadRequest(BaseModel):
     spec: EngineSpec
     blades: Literal["all", "faces", "none"] = "all"
     airfoil: Literal["auto", "naca65", "cda", "dca", "mca", "turbine", "naca4", "naca"] = "auto"
     fillets: bool = True
+    catalogue: list[CatalogueUse] = Field(default_factory=list, description="catalogue blades to put in place of engine rows")
 
 
 @router.post("/generate-cad")
@@ -271,7 +279,8 @@ def generate_cad(req: GenerateCadRequest):
     arch, p, opts = req.spec.to_cycle()
     rep = base.build_cad(arch, base.ArchModel(**arch.__dict__).model_dump(), p, opts,
                          req.blades, req.airfoil, req.fillets,
-                         extra=dict(spec=req.spec.model_dump(mode="json")))
+                         extra=dict(spec=req.spec.model_dump(mode="json")),
+                         catalogue=[c.model_dump() for c in req.catalogue] or None)
     f = rep["files"]
     return dict(id=rep["id"], watertight=rep["watertight"], solids=rep["solids"], parts=rep["parts"],
                 labels=rep["labels"], mass_properties=rep["mass_properties"], warnings=rep["warnings"],
@@ -346,4 +355,53 @@ def airfoil_catalogue_entry(entry_id: str, reconstruct: bool = True):
     out = af_catalogue.to_dict(e)
     out.pop("recipe")
     out["reconstruction"] = af_catalogue.reconstruct(entry_id) if (reconstruct and e.recipe) else None
+    tables = {}
+    for row in e.rows:
+        t = af_catalogue.blade_table(entry_id, row)
+        st = af_catalogue.table_stations(entry_id, row)
+        tab = dict(provenance=t.provenance, source=t.source, table=t.table, blades=t.blades, quality_note=t.quality_note,
+                   notes=t.notes, corrections=t.corrections, check=af_catalogue.check_table(entry_id, row),
+                   filled=st["filled"], derived=st["derived"],
+                   stations={k: st[k] for k in ("span", "r_in", "r_out", "r_over_rtip", "chord", "stagger", "kappa_in",
+                                                 "kappa_tc", "kappa_out", "camber", "tc", "le_radius", "te_radius", "solidity")},
+                   design_elements=t.design_elements, sections=None)
+        if reconstruct and len(t.stations) >= 3:
+            tab["sections"] = af_catalogue.table_sections(entry_id, row, [0.0, 0.25, 0.5, 0.75, 1.0])["sections"]
+        tables[row] = tab
+    out["rows"] = tables
+    out["profile"] = af_catalogue.cascade_profile(entry_id) if (e.cascade and reconstruct) else None
     return base._clean(out)
+
+
+class InstantiateRequest(BaseModel):
+    spec: EngineSpec
+    target: str = Field(..., description="stage (fan_1, hpc_2, adaptive_fan_1) or row name (fan_rotor_1)")
+    part: Literal["rotor", "stator", "stage"] | None = None
+    fit: Literal["axial_chord", "aspect_ratio"] = "axial_chord"
+
+
+@router.post("/airfoils/catalogue/{entry_id}/instantiate")
+def airfoil_catalogue_instantiate(entry_id: str, req: InstantiateRequest):
+    """Scale a catalogue rotor, stator or stage into the engine's annulus; returns the new rows,
+    the similarity report and warnings. Pass the same choice to /generate-cad as ``catalogue``."""
+    try:
+        g = req.spec.design()["geometry"]
+        r = af_catalogue.instantiate_catalogue_stage(entry_id, g, req.target, req.part, req.fit)
+    except KeyError as ex:
+        raise HTTPException(404, str(ex).strip("'\""))
+    except ValueError as ex:
+        raise HTTPException(422, str(ex))
+    rows = {k: {f: v[f] for f in ("name", "count", "cax", "chord", "x0", "r_hub", "r_tip", "sections")} for k, v in r["rows"].items()}
+    return base._clean(dict(entry=entry_id, part=r["part"], fit=r["fit"], rows=rows, similarity=r["similarity"], warnings=r["warnings"],
+                            use=dict(entry=entry_id, target=req.target, part=r["part"], fit=r["fit"])))
+
+
+@router.get("/airfoils/surrogate/{entry_id}")
+def airfoil_surrogate(entry_id: str):
+    """Schema of the external CFD data set an entry can be scored against, and the 1D estimate at design."""
+    try:
+        return base._clean(dict(schema=af_catalogue.surrogate_schema(entry_id), meanline_design=af_catalogue.meanline_rotor(entry_id)))
+    except KeyError as ex:
+        raise HTTPException(404, str(ex).strip("'\""))
+    except ValueError as ex:
+        raise HTTPException(404, str(ex))

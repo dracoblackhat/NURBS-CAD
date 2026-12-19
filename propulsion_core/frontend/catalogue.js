@@ -45,6 +45,35 @@ function plot(svg, shapes, labels) {
 const datum = d => el('tr', {}, el('td', {}, d[0].replaceAll('_', ' ')), el('td', {}, `${fmt(d[1].value)} ${d[1].unit}`),
   el('td', { class: d[1].checked ? 'chk' : 'unchk', title: d[1].source }, d[1].checked ? 'checked' : 'not re-checked'));
 
+const COLS = [['span', 'span', v => (100 * v).toFixed(0) + '%'], ['r_over_rtip', 'r / r tip', v => v.toFixed(3)], ['chord', 'chord mm', v => (1e3 * v).toFixed(2)],
+  ['stagger', 'stagger', v => v.toFixed(2)], ['kappa_in', 'κ1', v => v.toFixed(2)], ['kappa_tc', 'κ transition', v => v.toFixed(2)], ['kappa_out', 'κ2', v => v.toFixed(2)],
+  ['tc', 't/c', v => v.toFixed(4)], ['le_radius', 'LE radius mm', v => (1e3 * v).toFixed(3)], ['te_radius', 'TE radius mm', v => (1e3 * v).toFixed(3)], ['solidity', 'solidity', v => v.toFixed(3)]];
+
+function rowBlock(kind, t) {
+  const st = t.stations, n = st.span.length, mark = (c0, i, c = c0 === 'r_over_rtip' ? 'r_in' : c0 === 'tc' ? 'chord' : c0) => (t.filled[c] || []).includes(i) ? 'unchk' : (t.derived[c] || []).includes(i) ? 'drv' : '';
+  const svg = document.createElementNS(NS, 'svg'); svg.id = 'tab-' + kind; svg.setAttribute('class', 'tabplot');
+  const rows = [];
+  for (let i = n - 1; i >= 0; i--) rows.push(el('tr', {}, COLS.map(([c, , f]) => el('td', { class: mark(c, i) }, st[c][i] == null ? '' : f(st[c][i])))));
+  return el('div', {},
+    el('h3', {}, `${kind[0].toUpperCase() + kind.slice(1)} blade table (${t.blades} blades)`),
+    el('p', { class: 'hint' }, `${t.source}${t.table ? ', Table ' + t.table : ''}. ${t.quality_note}`),
+    el('p', { class: t.check.ok ? 'chk' : 'unchk' }, t.check.ok ? `Cross-checks pass on ${t.check.checked_cells} cells (camber against the blade angles, solidity against chord, radius and blade count).` : 'Cross-check: ' + t.check.issues.join('; ')),
+    n >= 3 ? el('table', { class: 'stations' }, el('tr', {}, COLS.map(c => el('th', {}, c[1]))), rows) : el('p', { class: 'hint' }, 'Only one station could be read.'),
+    n >= 3 ? el('p', { class: 'hint' }, 'Tip at the top. Orange cells were filled along the span, blue cells derived from other columns; the rest are as read from the report.') : '',
+    t.sections ? svg : '',
+    t.sections ? el('p', { class: 'hint' }, "Sections drawn with this package's MCA generator through the table's angles, chord and thickness.") : '',
+    [...t.notes, ...t.corrections].length ? el('ul', { class: 'refs' }, [...t.notes, ...t.corrections].map(x => el('li', {}, x))) : '');
+}
+
+function extras(e) {
+  const out = [];
+  if (e.cascade) out.push(el('h3', {}, 'Cascade'), el('p', {}, `Pitch / chord ${e.cascade.pitch_to_chord}. Exit isentropic Mach ${e.cascade.envelope.exit_mach_isentropic.join(' to ')}, exit Reynolds ${e.cascade.envelope.exit_reynolds.map(v => v.toExponential(1)).join(' to ')} (${e.cascade.envelope.checked ? 'checked' : 'not re-checked'}).`),
+    el('p', { class: 'hint' }, e.cascade.coordinates.points ? 'Measured coordinates attached: ' + e.cascade.coordinates.source : e.cascade.coordinates.note));
+  if (e.flowpath) out.push(el('h3', {}, 'Flowpath preset'), el('p', {}, `${e.flowpath.stages} stages. Engine fields: ${JSON.stringify(e.flowpath.engine)}.`), el('p', { class: 'hint' }, e.flowpath.note));
+  if (e.surrogate) out.push(el('h3', {}, 'CFD data set for benchmarking'), el('p', {}, `${e.surrogate.name} (${e.surrogate.licence}): inputs ${e.surrogate.input_scalars.map(q => q.name).join(', ')}; outputs ${e.surrogate.output_scalars.map(q => q.name).join(', ')}; fields ${e.surrogate.fields.map(q => q.name).join(', ')}.`), el('p', { class: 'hint' }, e.surrogate.note + ' ' + e.surrogate.url));
+  return out;
+}
+
 async function show(id) {
   const e = await get('/catalogue/' + id);
   const svg = document.createElementNS(NS, 'svg'); svg.id = 'cat-plot';
@@ -61,8 +90,11 @@ async function show(id) {
     rec ? el('p', { class: 'hint' }, 'Assumptions: ' + rec.assumptions.join('; ') + '.') : '',
     rec ? el('table', {}, el('tr', {}, el('th', {}, 'Section'), el('th', {}, 'Family'), el('th', {}, 'Mach'), el('th', {}, 'Camber'), el('th', {}, 'Stagger'), el('th', {}, 't/c')),
       rec.sections.map((s, i) => el('tr', {}, el('td', {}, rec.sections.length > 1 ? `${Math.round(100 * i / (rec.sections.length - 1))}% span` : 'cascade'), el('td', {}, s.family), el('td', {}, fmt(+s.mach.toFixed(2))), el('td', {}, fmt(+s.camber.toFixed(1))), el('td', {}, fmt(+s.stagger.toFixed(1))), el('td', {}, fmt(+s.tc.toFixed(3)))))) : '',
+    ...Object.entries(e.rows || {}).map(([k, t]) => rowBlock(k, t)),
+    extras(e),
     e.notes ? el('p', {}, e.notes) : '',
     el('h3', {}, 'References'), el('ul', { class: 'refs' }, e.references.map(r => el('li', {}, r))));
+  for (const [k, t] of Object.entries(e.rows || {})) if (t.sections) plot($('#tab-' + k), t.sections.map(q => q.coordinates), t.sections.map(q => `${Math.round(100 * q.span)}% span`));
   if (rec) plot(svg, rec.sections.map(s => s.coordinates), rec.sections.map((s, i) => rec.sections.length > 1 ? `${Math.round(100 * i / (rec.sections.length - 1))}% ${s.family}` : s.family));
 }
 

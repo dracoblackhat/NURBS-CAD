@@ -328,10 +328,12 @@ _LAZY = ("engine.stl", "engine_stl_parts.zip")
 
 
 def build_cad(arch: Architecture, arch_dump: dict, params: dict, options: dict,
-              blades: str = "all", airfoil: str = "naca", fillets: bool = True, extra: dict | None = None) -> dict:
-    """Build (or fetch from the cache) the B-Rep model; returns the report with file URLs."""
+              blades: str = "all", airfoil: str = "naca", fillets: bool = True, extra: dict | None = None,
+              catalogue: list[dict] | None = None) -> dict:
+    """Build (or fetch from the cache) the B-Rep model; returns the report with file URLs.
+    ``catalogue``: rows to replace by catalogue blades, each dict(entry, target, part, fit)."""
     key = hashlib.sha256(json.dumps(
-        [arch_dump, full_params(params), options, blades, airfoil, fillets],
+        [arch_dump, full_params(params), options, blades, airfoil, fillets] + ([catalogue] if catalogue else []),
         sort_keys=True, default=float).encode()).hexdigest()[:20]
     d = _CACHE / key
     with _LOCK:
@@ -339,9 +341,14 @@ def build_cad(arch: Architecture, arch_dump: dict, params: dict, options: dict,
             try:
                 dp = design_point(arch, params, options)
                 cyc, geom = dp["cycle"], dp["geometry"]
+                cat_notes = []
+                for c in catalogue or []:
+                    from ..airfoils.catalogue import instantiate_catalogue_stage
+                    r = instantiate_catalogue_stage(c["entry"], geom, c["target"], c.get("part"), c.get("fit", "axial_chord"))
+                    geom, cat_notes = r["geometry"], cat_notes + r["warnings"]
                 parts = cad.build_parts(geom, blades, airfoil, fillets)
-            except (ValueError, RuntimeError) as e:
-                raise HTTPException(422, str(e))
+            except (ValueError, RuntimeError, KeyError) as e:
+                raise HTTPException(422, str(e).strip("'\""))
             d.mkdir(parents=True, exist_ok=True)
             info = dict(architecture=arch_dump, cycle=_clean(cyc), summary=_clean(geom["summary"]),
                         **(extra or {}))
@@ -360,7 +367,7 @@ def build_cad(arch: Architecture, arch_dump: dict, params: dict, options: dict,
                 cycle=cyc, params=full_params(params), architecture=arch_dump, blades=blades,
                 airfoil=airfoil, fillets=fillets, labels=[c["name"] for c in checks],
                 mass_properties=cad.mass_properties(parts),
-                options=options, warnings=dp["warnings"])), indent=1))
+                options=options, warnings=list(dp["warnings"]) + cat_notes, catalogue=catalogue or [])), indent=1))
     rep = json.loads((d / "report.json").read_text())
     rep["files"] = {n: f"/api/propulsion/cad/{key}/{n}" for n in _FILES}
     return rep

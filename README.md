@@ -149,13 +149,31 @@ Mass properties are those of the solids as modelled (casings solid between flow 
   `size_engine` attaches the result as `row["sections"]` and `geometry["airfoils"]`; the CAD
   generator lofts those sections (`airfoil="auto"`, the default) and blends neighbouring families
   where the family changes along the span.
-- `catalogue.py`: design data, validation benchmarks and references for NASA Rotor 37, Stage 35 and
-  Rotor 67, the NASA/GE E3 fan, HPC, HPT and LPT, the VKI LS89 vane and the T106A cascade. Every
-  value carries its source and a `checked` flag; values with `checked=False` were not compared with
-  the report. **The published blade coordinates are not included.** `reconstruct(id)` builds a
-  parametric stand-in from the design data (flagged `reconstructed`, with its assumptions listed);
-  `load_coordinates()` and `compare_to_coordinates()` read a published coordinate table you supply
-  and measure how far the stand-in is from it.
+- `catalogue.py` + `data/*.json`: 16 entries validated by pydantic schemas (`Entry`, `Datum`, `BladeTable`,
+  `Cascade`, `Flowpath`, `SurrogateSchema`). `PROPULSION_CATALOGUE_DIR` names a folder with your own entries.
+  - **NASA Rotors 35, 36, 37, 38 and Stages 35 to 38** carry the 11-station blade-element tables of
+    NASA TP-1338, TP-1974, TP-1659 and TP-2001 (radii, blade angles at inlet, transition and outlet,
+    edge and maximum thickness, chord, setting angle, solidity). They were read from the text layer of
+    scanned reports: `check_table()` cross-checks camber against the angles and solidity against chord,
+    radius and blade count; `table_stations()` returns SI arrays and lists every cell it filled or derived.
+    Rotor 37 also has its design blade-element data (relative Mach, D-factor, incidence, deviation).
+    For Rotor 67 only the tip station could be read.
+  - `table_sections()` draws sections through a table with the MCA generator; `reconstruct()` is the
+    older stand-in from overall design data.
+  - **Cascades** (VKI LS89, T106A, T106C): pitch/chord, exit Mach and Reynolds envelope. The measured
+    profiles are not bundled: `attach_coordinates(id, file)` registers yours, `cascade_profile()` returns
+    them or a parametric stand-in labelled `reconstructed`.
+  - **E3 fan, HPC, HPT, LPT**: stage-count presets (`flowpath_preset()` gives EngineSpec fields); blade
+    counts per row are not transcribed.
+  - **PLAID Rotor37** data-set schema on the Rotor 37 entry (`surrogate_schema`, `load_surrogate_samples`,
+    `benchmark_surrogate(samples, predict)`), with `meanline_rotor()` as a 1D yardstick (about 6 % high in
+    pressure ratio for Rotor 37 at design). The data set itself is not bundled.
+  - `instantiate_catalogue_stage(entry, geometry, "fan_1")` maps a catalogue rotor, stator or stage by
+    span fraction onto the engine's annulus: angles, t/c, shape and solidity are kept, chord is scaled
+    (`fit="axial_chord"` or `"aspect_ratio"`), blade count follows from solidity. It reports scale,
+    aspect ratio, incidence on the engine's flow angles and Mach number against the rig design, and
+    warns where similarity is lost. The returned geometry goes to `cad_ocp.build_parts`.
 - API: `GET /api/propulsion/airfoils/families`, `POST .../airfoils/section`, `POST .../airfoils/select`,
-  `GET .../airfoils/catalogue`, `GET .../airfoils/catalogue/{id}`; `/solve` returns the sections of
+  `GET .../airfoils/catalogue`, `GET .../airfoils/catalogue/{id}`, `POST .../airfoils/catalogue/{id}/instantiate`,
+  `GET .../airfoils/surrogate/{id}`; `/generate-cad` takes `catalogue=[{entry, target, part, fit}]`; `/solve` returns the sections of
   every row. The wizard shows them under "Blade sections"; `catalogue.html` browses the catalogue.

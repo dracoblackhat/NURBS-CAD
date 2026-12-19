@@ -125,3 +125,8 @@ body.cat #list { background:var(--panel); border-right:1px solid var(--line); ov
 .unchk { color:var(--warn); } .chk { color:var(--good); }
 .cols { display:grid; grid-template-columns:1fr 1fr; gap:22px; }
 ul.refs { color:var(--dim); padding-left:18px; }
+
+/* catalogue blade tables */
+table.stations td, table.stations th { font-size: 12px; padding: 3px 8px; text-align: right; }
+td.drv { color: #6cb6ff; }
+svg.tabplot { width: 100%; height: 320px; background: var(--panel, #10151c); border: 1px solid #263041; border-radius: 6px; }

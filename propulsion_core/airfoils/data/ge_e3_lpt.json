@@ -1,0 +1,33 @@
+{
+ "id": "ge_e3_lpt",
+ "name": "NASA/GE E3 low-pressure turbine",
+ "kind": "multistage",
+ "application": "Five-stage LPT of the Energy Efficient Engine",
+ "blade_family": "turbine",
+ "design": {
+  "stages": {
+   "value": 5,
+   "unit": "",
+   "source": "Bridgeman, M. J., Cherry, D. G. and Pedersen, J., NASA/GE Energy Efficient Engine Low Pressure Turbine Scaled Test Vehicle Performance Report, NASA CR-168290, 1983",
+   "checked": false
+  }
+ },
+ "benchmarks": [],
+ "references": [
+  "Bridgeman, M. J., Cherry, D. G. and Pedersen, J., NASA/GE Energy Efficient Engine Low Pressure Turbine Scaled Test Vehicle Performance Report, NASA CR-168290, 1983"
+ ],
+ "notes": "Design data here are not re-read from the report; treat as a pointer to it.",
+ "recipe": {},
+ "flowpath": {
+  "component": "lpt",
+  "stages": 5,
+  "engine": {
+   "lpt_stages": 5
+  },
+  "blade_counts": null,
+  "note": "Stage count preset. Blade and vane counts per row are in the cited report and were not transcribed."
+ },
+ "rows": {},
+ "cascade": null,
+ "surrogate": null
+}
