@@ -26,3 +26,10 @@ solver, history-based features, direct editing of imports, variables and configu
 Custom features are written in PartScript, a typed, unit-aware, sandboxed scripting language, and an MCP
 server (`python -m part_studio.mcp_server`) lets Claude write, test and save them.
 See [part_studio/README.md](part_studio/README.md). Tests: `pytest tests/test_part_studio*.py tests/test_assembly.py tests/test_script.py`.
+
+## PDM: version control, collaboration, releases
+
+`pdm/` keeps Part Studios and assemblies in versioned documents: automatic immutable history, versions,
+branches, feature and geometry compare, three-way merge, a real-time collaboration hub (concurrent edits,
+live cursors, comments, tasks, WebSocket server) and release management (revision schemes, approvals,
+audit trail, automatic BOM). See [pdm/README.md](pdm/README.md). Tests: `pytest tests/test_pdm.py`.

@@ -3,3 +3,6 @@ numpy
 geomdl               # optional: NurbsPatch.to_geomdl()
 pytest
 mcp                  # optional: MCP server for scripted features (python -m part_studio.mcp_server)
+starlette            # optional: collaboration WebSocket server (uvicorn "pdm.server:create_app" --factory)
+uvicorn              # optional: as above
+websockets           # optional: as above
