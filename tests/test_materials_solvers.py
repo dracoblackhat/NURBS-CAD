@@ -273,6 +273,40 @@ def test_po_ibc_gradients_shape_and_material():
     assert gt == pytest.approx(fdt, rel=1e-4) and gt < 0  # thicker absorber, less return here
 
 
+@pytest.mark.parametrize("method", ["L-BFGS-B", "SLSQP"])
+def test_joint_geometry_and_thickness_optimisation(method):
+    """One jitted value_and_grad drives SciPy on control points and layer
+    thicknesses at the same time."""
+    from scipy.optimize import minimize
+
+    from cem_shape_opt import po_ibc_solver
+
+    shell = make_default_shell(600, 300, 150)
+    x0, _ = pack_control_points(shell)
+    q = cc.build_quadrature(shell, 6e9, length_scale=1e-3, order=4)
+    st = mt.preset("ram_multilayer")
+    vg, t0 = po_ibc_solver.joint_value_and_grad(q, [4e9, 6e9], np.arange(-20, 21, 10.0), 0.0, st)
+    assert len(t0) == 3
+    nx = x0.size
+    ts, xs = 1e-3, 1.0  # variables in mm for both blocks
+
+    def fun(z):
+        v, (gx, gt) = vg(jnp.asarray(x0 + xs * z[:nx].reshape(-1, 3)), jnp.asarray(z[nx:] * ts))
+        return float(v), np.concatenate([np.asarray(gx).ravel() * xs, np.asarray(gt) * ts])
+
+    z0 = np.concatenate([np.zeros(nx), t0 / ts])
+    j0, g0 = fun(z0)
+    assert np.all(np.isfinite(g0)) and np.abs(g0[:nx]).max() > 0 and np.abs(g0[nx:]).max() > 0
+    # finite-difference check of the thickness block
+    e = np.zeros_like(z0)
+    e[nx + 1] = 1e-4
+    assert g0[nx + 1] == pytest.approx((fun(z0 + e)[0] - fun(z0 - e)[0]) / 2e-4, rel=1e-3)
+    bounds = [(-2.0, 2.0)] * nx + [(0.5 * t / ts, 1.5 * t / ts) for t in t0]
+    r = minimize(fun, z0, jac=True, method=method, bounds=bounds, options=dict(maxiter=8))
+    assert r.fun < j0 - 0.5
+    assert np.abs(r.x[:nx]).max() > 1e-6 and np.abs(r.x[nx:] - z0[nx:]).max() > 1e-6  # both blocks moved
+
+
 def test_optimizer_accepts_material():
     from cem_shape_opt import shape_optimizer as so
 
