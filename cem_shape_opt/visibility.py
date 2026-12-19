@@ -80,6 +80,7 @@ __all__ = [
     "evaluate_visibility",
     "StealthGoal",
     "visibility_loss",
+    "visibility_summary_table",
 ]
 
 _UNITS = {"m": 1.0, "meter": 1.0, "meters": 1.0, "metre": 1.0, "metres": 1.0,
@@ -814,3 +815,54 @@ def visibility_loss(sigma, freqs, goals: Sequence[StealthGoal]):
     for g in goals:
         tot = tot + g.weight * g.penalty(sigma, freqs)
     return tot
+
+
+def visibility_summary_table(before: VisibilityReport, after: Optional[VisibilityReport] = None,
+                             stat: str = "peak", unit: Optional[str] = None, title: Optional[str] = None) -> str:
+    """Visibility-vs-distance summary: RCS, SNR, detection margin and
+    status at every requested distance, before and (if given) after
+    optimisation, then R_max per frequency in km / NM / m. ``stat`` picks
+    the representative RCS over the aspects ("peak" = worst aspect)."""
+    unit = unit or before.unit
+    ulab = {"nm": "NM", "nmi": "NM"}.get(str(unit).lower(), str(unit).lower())
+    u = _unit(unit)
+    lab = {"peak": "worst aspect (peak RCS)", "mean": "mean RCS", "median": "median aspect"}[stat]
+    r0 = before.summary(stat)
+    r1 = after.summary(stat) if after is not None else None
+    dist = f"R ({ulab})"
+    if r1 is None:
+        hdr = f"{'f (GHz)':>8} {dist:>10} | {'RCS dBsm':>9} {'SNR dB':>8} {'Margin dB':>10} {'Status':>10}"
+    else:
+        hdr = (f"{'f (GHz)':>8} {dist:>10} | {'RCS dBsm':>17} | {'SNR dB':>15} | {'Margin dB':>15} | "
+               f"{'Status':>24}")
+    sep = "-" * len(hdr)
+    out = [title or "Visibility vs distance", f"Radar {before.radar.describe()}",
+           f"RCS: {lab}; margin = SNR - SNR_min; MARGINAL within +-{float(before.radar.marginal_db):g} dB"
+           + ("; columns: before -> after" if r1 is not None else ""), sep, hdr, sep]
+    for i, a in enumerate(r0):
+        d = a["range_m"] / u
+        if r1 is None:
+            out.append(f"{a['freq_hz'] / 1e9:>8.3f} {d:>10.2f} | {a['sigma_dbsm']:>9.2f} {a['snr_db']:>8.1f} "
+                       f"{a['margin_db']:>+10.1f} {a['status']:>10}")
+        else:
+            b = r1[i]
+            out.append(f"{a['freq_hz'] / 1e9:>8.3f} {d:>10.2f} | {a['sigma_dbsm']:>7.2f} ->{b['sigma_dbsm']:>7.2f} | "
+                       f"{a['snr_db']:>6.1f} ->{b['snr_db']:>6.1f} | {a['margin_db']:>+6.1f} ->{b['margin_db']:>+6.1f} | "
+                       f"{a['status']:>10} -> {b['status']:<10}")
+    out.append(sep)
+    what = "receiver R_max" if before.tx_range_m is not None else ("R_max = sqrt(R_t R_r)" if before.bistatic
+                                                                   else "R_max")
+    out.append(f"Maximum detection range ({what}, {lab})")
+    nf = len(before.freqs)
+    per = len(r0) // nf
+    for fi in range(nf):
+        a = r0[fi * per]
+        line = (f"{a['freq_hz'] / 1e9:>8.3f} GHz: {a['rmax_km']:.2f} km / {a['rmax_nm']:.2f} NM / "
+                f"{a['rmax_m']:.0f} m")
+        if r1 is not None:
+            b = r1[fi * per]
+            line += (f"  ->  {b['rmax_km']:.2f} km / {b['rmax_nm']:.2f} NM / {b['rmax_m']:.0f} m "
+                     f"({100 * (b['rmax_m'] / a['rmax_m'] - 1):+.0f}%)")
+        out.append(line)
+    out.append(sep)
+    return "\n".join(out)

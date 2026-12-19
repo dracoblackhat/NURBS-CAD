@@ -453,7 +453,7 @@ def test_cli_visibility_and_joint_thickness(tmp_path, capsys):
     assert cli.main(base + ["--no-optimize", "--radar", "naval:snr_min_db=10", "--ranges", "5", "20", "80",
                             "--range-unit", "nm", "--json", str(js)]) == 0
     out = capsys.readouterr().out
-    assert "Radar visibility" in out and "R (NM)" in out and "Maximum detection range" in out
+    assert "Visibility-vs-Distance Summary" in out and "R (NM)" in out and "Maximum detection range" in out
     d = json.loads(js.read_text())["visibility"]
     assert d["unit"] == "NM" and len(d["before"]["ranges"]) == 2 * 3
     assert d["before"]["ranges"][1]["range_m"] == pytest.approx(20 * 1852.0)
@@ -462,7 +462,7 @@ def test_cli_visibility_and_joint_thickness(tmp_path, capsys):
                             "--stealth-range", "20", "--max-iter", "8", "--keep-in-auto", "0",
                             "-o", str(out_step), "--json", str(js)]) == 0
     out = capsys.readouterr().out
-    assert "Layer thickness (mm)" in out and "Stealth goal" in out and "Worst-aspect R_max" in out
+    assert "Layer thickness (mm)" in out and "Stealth goal" in out and "before -> after" in out
     d = json.loads(js.read_text())
     assert d["thickness"]["before_mm"] == pytest.approx([3.0, 4.0, 1.5])
     assert d["thickness"]["after_mm"] != pytest.approx([3.0, 4.0, 1.5], abs=1e-3)
@@ -473,3 +473,161 @@ def test_cli_visibility_and_joint_thickness(tmp_path, capsys):
         cli.main(base + ["--ranges", "10"])
     with pytest.raises(SystemExit):
         cli.main(base + ["--optimize-thickness"])
+
+
+def test_cli_template_distances_and_custom_radar(tmp_path, capsys):
+    import os
+    import sys
+
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    import cli
+
+    assert cli.main(["--list-templates"]) == 0
+    assert "capsule" in capsys.readouterr().out
+    base, js, out_step = tmp_path / "base.step", tmp_path / "s.json", tmp_path / "o.step"
+    common = ["--template", "capsule", "--length", "500", "--diameter", "120", "--dim", "nose_fraction=0.3",
+              "--freq-ghz", "8", "10", "--az-range", "-20", "20", "--az-step", "10", "--quad-order", "4", "-q"]
+    # analysis only, custom radar without a preset, metres
+    assert cli.main(common + ["--no-optimize", "--radar-power-kw", "50", "--radar-gain-db", "33",
+                              "--radar-freq-ghz", "9", "--radar-losses-db", "5", "--radar-noise-figure-db", "3",
+                              "--radar-bandwidth-mhz", "2", "--radar-snr-min-db", "12",
+                              "--distances", "500", "5000", "--range-unit", "m", "--save-baseline", str(base),
+                              "--json", str(js)]) == 0
+    out = capsys.readouterr().out
+    assert "Visibility-vs-Distance Summary" in out and "R (m)" in out and "P_t 50 kW" in out
+    for col in ("RCS dBsm", "SNR dB", "Margin dB", "Status"):
+        assert col in out
+    d = json.loads(js.read_text())
+    assert d["input"].startswith("template:capsule(length=500") and base.exists()
+    rows = d["visibility"]["before"]["ranges"]
+    assert [r["range_m"] for r in rows[:2]] == [500.0, 5000.0]
+    radar = vis.RadarProfile(peak_power_w=5e4, gain_db=33, freq_hz=9e9, losses_db=5, noise_figure_db=3,
+                             bandwidth_hz=2e6, snr_min_db=12)
+    assert rows[1]["snr_db"] == pytest.approx(float(vis.snr_db(10 ** (rows[1]["sigma_dbsm"] / 10), 5000.0, radar,
+                                                             freqs=8e9)), abs=1e-6)
+    # preset + override, NM, goal, joint thickness: before -> after table and a shorter R_max
+    assert cli.main(common + ["--material", "ram_multilayer", "--optimize-thickness", "--radar-preset", "airborne",
+                              "--radar-snr-min-db", "10", "--undetected-beyond", "4", "--range-unit", "nm",
+                              "--distances", "2", "4", "8", "--max-iter", "10", "-o", str(out_step),
+                              "--json", str(js)]) == 0
+    out = capsys.readouterr().out
+    assert "before -> after optimisation" in out and "R (NM)" in out and "SNR_min 10 dB" in out
+    d = json.loads(js.read_text())["visibility"]
+    b, a = d["before"]["ranges"], d["after"]["ranges"]
+    assert [r["range_nm"] for r in b[:3]] == pytest.approx([2, 4, 8])
+    assert all(x["rmax_m"] < y["rmax_m"] for x, y in zip(a, b))
+    assert all(x["margin_db"] < y["margin_db"] for x, y in zip(a, b))
+    assert d["goal"]["excess_db_after"] < d["goal"]["excess_db_before"]
+    with pytest.raises(SystemExit):
+        cli.main(common + ["--input", str(base)])
+    with pytest.raises(SystemExit):
+        cli.main(["--length", "100", "--no-optimize", "-q"])
+    with pytest.raises(SystemExit):
+        cli.main(["--template", "pyramid", "--no-optimize", "-q"])
+
+
+# ---------------------------------------------------------------- benchmarks
+
+
+def test_radar_equation_textbook_benchmarks():
+    """Hand dB budgets, independent of the module's own formula layout."""
+    # C-band example: 1.5 MW, 5.6 GHz, 45 dB, B 5 MHz, F 3 dB, no loss, SNR_min 20 dB, 0.1 m^2 -> about 86 km
+    r = vis.RadarProfile(peak_power_w=1.5e6, gain_db=45.0, freq_hz=5.6e9, losses_db=0.0, noise_figure_db=3.0,
+                         bandwidth_hz=5e6, snr_min_db=20.0)
+    lam_db = 20 * math.log10(299792458.0 / 5.6e9)
+    budget = (10 * math.log10(1.5e6) + 90.0 + lam_db - 10.0 - 30 * math.log10(4 * math.pi)
+              - (10 * math.log10(1.380649e-23 * 290.0) + 10 * math.log10(5e6) + 3.0) - 20.0)  # 40 log10 R_max
+    rmax = float(vis.max_detection_range(0.1, r))
+    assert rmax == pytest.approx(10 ** (budget / 40.0), rel=1e-9)
+    assert rmax / 1e3 == pytest.approx(86.0, abs=1.0)
+    assert float(vis.from_meters(rmax, "NM")) == pytest.approx(rmax / 1852.0)
+    assert float(vis.snr_db(0.1, rmax, r)) == pytest.approx(20.0, abs=1e-9)
+    # SNR at 60 km from the same budget: 40 log10(R_max / R) above SNR_min
+    assert float(vis.snr_db(0.1, vis.to_meters(60.0, "km"), r)) == pytest.approx(20.0 + budget - 40 * math.log10(6e4),
+                                                                              abs=1e-9)
+    # thermal noise: kT0 = -174 dBm/Hz, so 1 MHz with a 4 dB noise figure = -110 dBm
+    assert float(vis.get_radar("airborne").noise_power_dbm) == pytest.approx(-174.0 + 60.0 + 4.0, abs=0.03)
+    # 1 m^2 at 100 km, X band, 100 kW, 30 dB: P_r = 50 + 30 + 60 - 30.46 - 32.98 - 200 = -123.4 dBm
+    x = vis.RadarProfile(peak_power_w=1e5, gain_db=30.0, freq_hz=10e9, losses_db=0.0)
+    assert float(vis.received_power_dbm(1.0, 1e5, x)) == pytest.approx(-123.44, abs=0.02)
+    # halving the RCS by 12 dB halves R_max; 16x the power doubles it
+    assert float(vis.max_detection_range(10 ** -1.20412, x) / vis.max_detection_range(1.0, x)) == pytest.approx(0.5,
+                                                                                                             rel=1e-5)
+    assert float(vis.max_detection_range(1.0, x.with_(peak_power_w=1.6e6)) / vis.max_detection_range(1.0, x)) == \
+        pytest.approx(2.0)
+
+
+# ----------------------------------------------------------------- templates
+
+
+def test_parametric_templates_are_closed_smooth_and_sized():
+    from cem_shape_opt import parametric_cad as pc
+    from cem_shape_opt.cad_io import check_continuity, is_watertight
+
+    assert set(pc.TEMPLATES) == {"shell", "ellipsoid", "sphere", "capsule", "teardrop", "ogive", "lifting_body"}
+    for name in pc.TEMPLATES:
+        m = pc.make_template(name)
+        assert m.source.startswith(f"template:{name}(") and is_watertight(m.shape)
+        c = check_continuity(m.shape)
+        assert c["G0"] and c["G1"] and c["G2"], name
+    m = pc.make_template("capsule", length=900, width=220, height=160, squareness=2.4)
+    lo, hi = pc._surface_bbox(m.patches[0], 12)
+    assert np.allclose(hi - lo, [900, 220, 160], rtol=2e-3) and lo[0] == pytest.approx(0.0, abs=1e-9)
+    lb = pc.make_template("lifting_body:length=1000,width=600,top=80,bottom=40")
+    lo, hi = pc._surface_bbox(lb.patches[0], 12)
+    assert np.allclose(hi - lo, [1000, 600, 120], rtol=2e-3) and hi[2] > -lo[2]  # deeper on top
+    # spec parsing: aliases, radius / diameter, keyword overrides, errors
+    assert pc.parse_template_spec("fuselage:l=500,d=100,nose=0.3") == (
+        "capsule", dict(length=500, width=100, height=100, nose_fraction=0.3))
+    assert pc.parse_template_spec("sphere:radius=50") == ("sphere", dict(diameter=100.0))
+    assert pc.parse_template_spec("shell:length=10", length=20.0, width=None)[1] == dict(length=20.0)
+    for bad in ("pyramid", "shell:wingspan=3", "capsule:nose_fraction=0.9,tail_fraction=0.5", "shell:length=-1"):
+        with pytest.raises(ValueError):
+            pc.make_template(bad)
+    assert "lifting_body" in pc.list_templates()
+
+
+def test_template_sphere_rcs_and_step_roundtrip(tmp_path):
+    from cem_shape_opt import parametric_cad as pc
+    from cem_shape_opt.cad_io import load_cad
+
+    m = pc.export_template("sphere", str(tmp_path / "s.step"), diameter=300)
+    for model in (m, load_cad(str(tmp_path / "s.step"))):
+        r = cc.monostatic_rcs(model, [10e9], [0.0, 45.0, 90.0], 0.0, length_scale=1e-3)
+        assert np.allclose(r.pol_dbsm("VV"), 10 * np.log10(np.pi * 0.15**2), atol=0.1)  # optics limit pi a^2
+    e = pc.make_template("ellipsoid", length=600, width=300, height=200)
+    r = cc.monostatic_rcs(e, [10e9], [0.0, 90.0], 0.0, length_scale=1e-3)
+    # nose-on pi (b c / a)^2, broadside pi (a c / b)^2
+    assert r.pol_dbsm("VV").ravel() == pytest.approx(
+        [10 * np.log10(np.pi * (0.15 * 0.1 / 0.3) ** 2), 10 * np.log10(np.pi * (0.3 * 0.1 / 0.15) ** 2)], abs=0.1)
+
+
+@pytest.mark.parametrize("method", ["L-BFGS-B", "SLSQP"])
+def test_joint_shape_and_thickness_reduces_detection_range(method):
+    """Template baseline + coating: the joint optimisation shortens R_max,
+    checked with an independent PO-IBC evaluation of start and result."""
+    from cem_shape_opt import parametric_cad as pc
+    from cem_shape_opt import po_ibc
+
+    m = pc.make_template("capsule", length=500, diameter=120)
+    st = mt.preset("ram_multilayer")
+    radar = vis.get_radar("airborne")
+    f = [8e9, 10e9]
+    rep0 = vis.evaluate_visibility(po_ibc.monostatic_rcs(m, f, AZ, 0.0, st, length_scale=1e-3, order=4), radar,
+                                   [2, 5, 10], unit="NM")
+    goal = so.StealthGoal(radar, 0.7 * rep0.worst_rmax("NM"), "NM")
+    r = so.optimize_design(m, [so.Sector(freqs=f, az=AZ, material=st)], length_scale=1e-3, max_iter=12,
+                           quad_order=4, method=method, param_kw=dict(fixed_layers=1), optimize_thickness=True,
+                           thickness_bounds=(0.5e-3, 8e-3), visibility_goals=[goal])
+    assert np.all(r.thicknesses >= 0.5e-3 - 1e-12) and np.all(r.thicknesses <= 8e-3 + 1e-12)
+    assert np.abs(r.thicknesses - r.thicknesses_before).max() > 1e-5 and np.abs(r.x - r.x0).max() > 1e-3
+    rep1 = vis.evaluate_visibility(po_ibc.monostatic_rcs(r.model, f, AZ, 0.0, r.stacks[0], length_scale=1e-3,
+                                                         order=4), radar, [2, 5, 10], unit="NM")
+    assert rep1.worst_rmax("km") < 0.9 * rep0.worst_rmax("km")
+    assert np.all(rep1.rmax_m.max(axis=(1, 2)) < rep0.rmax_m.max(axis=(1, 2)))  # at every frequency
+    assert np.all(rep1.margin_db.max(axis=(1, 2)) < rep0.margin_db.max(axis=(1, 2)))  # and every distance
+    v = r.visibility[0]
+    assert v["rmax_m_before"] == pytest.approx(rep0.worst_rmax("m"), rel=1e-3)
+    assert v["rmax_m_after"] == pytest.approx(rep1.worst_rmax("m"), rel=2e-2) and v["rmax_m_after"] < v["rmax_m_before"]
+    txt = vis.visibility_summary_table(rep0, rep1)
+    assert "->" in txt and "R (NM)" in txt and "Maximum detection range" in txt

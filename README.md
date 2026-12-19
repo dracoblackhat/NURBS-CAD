@@ -209,3 +209,26 @@ r.stacks[0].describe(); r.sector_materials                       # optimised Sta
 * `so.optimize_design` is the same function as `so.optimize_shape`; `cem_shape_opt.optimizer` is the same module as `cem_shape_opt.shape_optimizer`.
 * **MoM-IBC verification** (`verify_mom=True`, CLI `--verify-mom`): start and final design re-solved full wave; `r.mom_verification` holds sector levels and the stealth-goal reports (excess, status, R_max) from that RCS, so the visibility report includes creeping waves and edge diffraction. `so.verify_with_mom(before, after, sectors, ...)` runs it standalone. With `--radar` the CLI prints the full-wave visibility tables next to the PO ones.
 * **MoM-IBC fine-tuning** (`mom_finetune_iters=N`, CLI `--mom-finetune N`): second stage from the PO-IBC result with MoM-IBC gradients, moves limited to half a MoM cell, same goals / bounds / keep-ins. Runs only at or below `mom_finetune_max_unknowns` (400, about 9 GB); above it a `ResourceWarning` states the unknown count and estimated memory and the PO-IBC result is returned unchanged. A stage that brings no full-wave gain is discarded (`r.finetune["accepted"]`).
+
+# Parametric baseline objects (`parametric_cad.py`)
+
+Synthesise a smooth closed NURBS baseline from a template and dimensions instead of importing CAD.
+
+```bash
+python cli.py --list-templates
+python cli.py --template capsule --length 900 --diameter 200 --dim nose_fraction=0.3 --save-baseline base.step \
+    --material ram_multilayer --optimize-thickness \
+    --radar-preset airborne --distances 5 10 20 40 --range-unit nm --undetected-beyond 20
+python cli.py --template lifting_body:length=1200,width=700,top=90,bottom=45 --no-optimize \
+    --radar-power-kw 250 --radar-gain-db 34 --radar-freq-ghz 5.6 --radar-snr-min-db 12 --distances 20 50 100
+```
+
+```python
+from cem_shape_opt import parametric_cad as pc
+m = pc.make_template("teardrop", length=800, diameter=180)      # CadModel: use it like load_cad(...)
+pc.export_template("ogive:length=900,diameter=180,nose=0.4", "ogive.step")
+```
+
+* Templates: `shell`, `ellipsoid`, `sphere`, `capsule`, `teardrop`, `ogive`, `lifting_body` (dimensions in mm; nose at x = 0). `sphere` and `ellipsoid` are exact rational NURBS; the others are one bicubic patch, periodic around the axis with G2 poles (no seams), scaled so the surface bounding box equals the requested size. `smooth_body(profile, ...)` builds your own from a radius profile.
+* CLI: `--template NAME[:k=v,...]` with `--length --width --height --diameter --squareness` and `--dim KEY=VALUE`; `--save-baseline` writes the start shape.
+* CLI visibility: `--distances` (= `--ranges`) with `--range-unit {m,km,nm}`, `--radar-preset` (= `--radar`) and/or custom `--radar-power-kw --radar-gain-db --radar-rx-gain-db --radar-freq-ghz --radar-losses-db --radar-noise-figure-db --radar-bandwidth-mhz --radar-snr-min-db --radar-integration-gain-db`, `--undetected-beyond D` (= `--stealth-range`). Prints the Visibility-vs-Distance Summary (RCS, SNR, margin, status per distance, before -> after, and R_max in km / NM / m); `--visibility-detail` adds the long tables; with `--verify-mom` the same summary is printed from the MoM-IBC RCS.

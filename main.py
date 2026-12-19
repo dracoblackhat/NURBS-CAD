@@ -24,6 +24,11 @@ Example::
         --radar airborne --stealth-range 40 --range-unit NM
     python main.py --list-radars
 
+    # parametric baseline instead of a CAD file, visibility-vs-distance summary before / after
+    python cli.py --template capsule --length 900 --diameter 200 --radar-preset airborne \
+        --distances 5 10 20 --range-unit nm --undetected-beyond 10
+    python cli.py --list-templates
+
 Units: STEP/IGES geometry is read in millimetres (``--length-scale 1e-3``
 converts to metres for the EM). Keep-in volumes and clearance are given in
 model units (mm).
@@ -54,6 +59,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--input", "-i", default=None,
                    help="STEP/IGES model (.step/.stp/.iges/.igs). Omit to use the built-in default smooth shell.")
+    p.add_argument("--template", default=None, metavar="NAME[:k=v,...]",
+                   help="synthesise the baseline from a parametric smooth NURBS template instead of --input "
+                        "(shell, ellipsoid, sphere, capsule, teardrop, ogive, lifting_body; see --list-templates)")
+    for _d in ("length", "width", "height", "diameter", "squareness"):
+        p.add_argument(f"--{_d}", type=float, default=None, help=f"template {_d} (model units, mm)"
+                       if _d != "squareness" else "template section squareness (2 = elliptical)")
+    p.add_argument("--dim", action="append", default=[], metavar="KEY=VALUE",
+                   help="any other template parameter, e.g. --dim nose_fraction=0.3 (repeatable)")
+    p.add_argument("--save-baseline", default=None, metavar="FILE", help="write the template baseline as STEP")
+    p.add_argument("--list-templates", action="store_true", help="print the parametric templates and exit")
     p.add_argument("--output", "-o", default="optimized_model.step", help="readjusted STEP file to write")
     p.add_argument("--freq-ghz", type=float, nargs="+", default=[2.0, 10.0, 16.0],
                    help="analysis / optimisation frequencies in GHz")
@@ -139,15 +154,29 @@ def build_parser() -> argparse.ArgumentParser:
                    help="objective weight on the relative total coating thickness (trade RCS against weight)")
 
     v = p.add_argument_group("radar visibility")
-    v.add_argument("--radar", default=None, metavar="PRESET[:k=v,...]|FILE",
+    v.add_argument("--radar", "--radar-preset", dest="radar", default=None, metavar="PRESET[:k=v,...]|FILE",
                    help="radar profile: surveillance, airborne, naval (override e.g. airborne:pt_kw=20,snr_min_db=10) "
                         "or a YAML/JSON file; prints received power, SNR, margin, status and R_max")
-    v.add_argument("--ranges", type=float, nargs="+", default=None, help="target ranges to evaluate")
+    for _flag, _key, _help in (
+            ("--radar-power-kw", "pt_kw", "peak transmit power P_t in kW"),
+            ("--radar-gain-db", "gain_db", "antenna gain G in dB"),
+            ("--radar-rx-gain-db", "rx_gain_db", "receive antenna gain in dB (default: same antenna)"),
+            ("--radar-freq-ghz", "f_ghz", "radar frequency in GHz (reporting uses the RCS frequencies)"),
+            ("--radar-losses-db", "losses_db", "system losses L in dB"),
+            ("--radar-noise-figure-db", "noise_figure_db", "receiver noise figure in dB"),
+            ("--radar-bandwidth-mhz", "bandwidth_mhz", "receiver bandwidth B in MHz"),
+            ("--radar-snr-min-db", "snr_min_db", "minimum detectable SNR in dB"),
+            ("--radar-integration-gain-db", "integration_gain_db", "integration / processing gain in dB")):
+        v.add_argument(_flag, type=float, default=None, dest="radar_" + _key,
+                       help=f"custom radar parameter: {_help}; overrides the preset, or defines a radar on its own")
+    v.add_argument("--visibility-detail", action="store_true",
+                   help="also print the detailed tables (received power, aspect fraction, R_max by case)")
+    v.add_argument("--ranges", "--distances", dest="ranges", type=float, nargs="+", default=None, help="target ranges to evaluate")
     v.add_argument("--range-unit", default="km", type=lambda u: {"nm": "NM", "nmi": "NM"}.get(u.lower(), u.lower()),
                    choices=["km", "NM", "m"], metavar="{km,NM,m}", help="unit of --ranges / --stealth-range")
     v.add_argument("--visibility-stat", choices=["peak", "mean", "median"], default="peak",
                    help="RCS over the sector used for the range table (peak = worst aspect)")
-    v.add_argument("--stealth-range", type=float, nargs="+", default=None,
+    v.add_argument("--stealth-range", "--undetected-beyond", dest="stealth_range", type=float, nargs="+", default=None,
                    help="stealth goal for the optimiser: remain undetected by --radar at R >= this range")
     v.add_argument("--stealth-margin-db", type=float, default=0.0, help="required SNR margin below SNR_min")
     v.add_argument("--stealth-aggregate", choices=["each", "max", "mean"], default="each",
@@ -316,7 +345,29 @@ def run(args, log=print) -> RunSummary:
     el = np.asarray(args.el, float)
     pols = tuple(p.upper() for p in args.pols)
 
-    model = load_cad(args.input)
+    if args.template:
+        from cem_shape_opt import parametric_cad as pc
+
+        if args.input:
+            raise SystemExit("give either --input or --template, not both")
+        dims = {k: getattr(args, k) for k in ("length", "width", "height", "diameter", "squareness")}
+        for item in args.dim:
+            if "=" not in item:
+                raise SystemExit(f"--dim {item!r} is not KEY=VALUE")
+            k, val = item.split("=", 1)
+            dims[k.strip()] = val.strip()
+        try:
+            model = pc.make_template(args.template, **dims)
+        except ValueError as e:
+            raise SystemExit(f"--template: {e}")
+        if args.save_baseline:
+            export_step(model, args.save_baseline)
+            log(f"wrote baseline {args.save_baseline}")
+    else:
+        if any(getattr(args, k) is not None for k in ("length", "width", "height", "diameter", "squareness")) \
+                or args.dim:
+            raise SystemExit("--length / --width / --height / --diameter / --squareness / --dim need --template")
+        model = load_cad(args.input)
     patches = model.patches
     x0, _ = pack_control_points(patches)
     log(f"model: {model.source}  ({len(patches)} NURBS patch(es), {len(x0)} control points, "
@@ -350,17 +401,24 @@ def run(args, log=print) -> RunSummary:
     clearance = args.clearance if args.clearance is not None else 0.01 * size
 
     radar = goals = None
-    if args.radar:
+    custom = {k[len("radar_"):]: val for k, val in vars(args).items()
+              if k.startswith("radar_") and val is not None}
+    if args.radar or custom:
         from cem_shape_opt import visibility as vis
 
-        radar = vis.load_radar(args.radar)
+        try:
+            radar = vis.load_radar(args.radar) if args.radar else vis.RadarProfile(name="custom")
+            if custom:
+                radar = vis.RadarProfile.from_dict(custom, base=radar)
+        except ValueError as e:
+            raise SystemExit(f"--radar: {e}")
         log(f"radar: {radar.describe()}")
         if args.stealth_range:
             goals = [vis.StealthGoal(radar, args.stealth_range, args.range_unit, margin_db=args.stealth_margin_db,
                                      aggregate=args.stealth_aggregate)]
             log(f"stealth goal: {goals[0].describe()}")
     elif args.stealth_range or args.ranges:
-        raise SystemExit("--ranges / --stealth-range need --radar")
+        raise SystemExit("--distances / --undetected-beyond need --radar-preset or custom --radar-* parameters")
     if args.optimize_thickness and material is None:
         raise SystemExit("--optimize-thickness needs --material or --material-file with slab layers")
 
@@ -458,14 +516,18 @@ def run(args, log=print) -> RunSummary:
         kw = dict(unit=args.range_unit, freqs=freqs, az=AZ.ravel(), el=EL.ravel(), pols=pols)
         rep0 = vis.evaluate_visibility(sig0, radar, rng, **kw)
         stat = args.visibility_stat
-        text = rep0.table(stat, title=f"Radar visibility, start shape ({stat} RCS over the sector)")
+        rep1 = vis.evaluate_visibility(sig1, radar, rng, **kw) if res is not None else None
+        ttl = _TITLES.get(solver, solver)
+        text = vis.visibility_summary_table(
+            rep0, rep1, stat, args.range_unit,
+            title=f"Visibility-vs-Distance Summary ({ttl}" + (", before -> after optimisation)" if rep1 else ")"))
         summary.visibility = dict(radar=radar.describe(), unit=args.range_unit, before=rep0.to_dict(stat))
-        if res is not None:
-            rep1 = vis.evaluate_visibility(sig1, radar, rng, **kw)
-            text += "\n" + rep1.table(stat, title=f"Radar visibility, optimised ({stat} RCS over the sector)")
+        if rep1 is not None:
             summary.visibility["after"] = rep1.to_dict(stat)
-            text += (f"\nWorst-aspect R_max: {rep0.worst_rmax('km'):.2f} km / {rep0.worst_rmax('NM'):.2f} NM -> "
-                     f"{rep1.worst_rmax('km'):.2f} km / {rep1.worst_rmax('NM'):.2f} NM")
+        if args.visibility_detail:
+            text += "\n" + rep0.table(stat, title=f"Radar visibility detail, start shape ({stat} RCS over the sector)")
+            if rep1 is not None:
+                text += "\n" + rep1.table(stat, title=f"Radar visibility detail, optimised ({stat} RCS over the sector)")
         if goals:
             f = np.asarray(freqs, float)
             g = goals[0]
@@ -477,17 +539,14 @@ def run(args, log=print) -> RunSummary:
         if validation is not None:  # full-wave (or other validation solver) visibility of the same designs
             vs = validation["solver"]
             vr0 = vis.evaluate_visibility(v0, radar, rng, **kw)
-            text += "\n" + vr0.table(stat, title=f"Radar visibility from {_TITLES.get(vs, vs)}, start shape "
-                                                  f"({stat} RCS over the sector)")
+            vr1 = vis.evaluate_visibility(v1, radar, rng, **kw) if res is not None else None
+            text += "\n" + vis.visibility_summary_table(
+                vr0, vr1, stat, args.range_unit,
+                title=f"Visibility-vs-Distance Summary ({_TITLES.get(vs, vs)} verification"
+                      + (", before -> after optimisation)" if vr1 else ")"))
             summary.visibility["validation_before"] = vr0.to_dict(stat)
-            if res is not None:
-                vr1 = vis.evaluate_visibility(v1, radar, rng, **kw)
-                text += "\n" + vr1.table(stat, title=f"Radar visibility from {_TITLES.get(vs, vs)}, optimised "
-                                                      f"({stat} RCS over the sector)")
+            if vr1 is not None:
                 summary.visibility["validation_after"] = vr1.to_dict(stat)
-                text += (f"\n{_TITLES.get(vs, vs)} worst-aspect R_max: {vr0.worst_rmax('km'):.2f} km / "
-                         f"{vr0.worst_rmax('NM'):.2f} NM -> {vr1.worst_rmax('km'):.2f} km / "
-                         f"{vr1.worst_rmax('NM'):.2f} NM")
             if goals:
                 g = goals[0]
                 e0, e1 = g.worst_excess_db(v0, np.asarray(freqs, float)), g.worst_excess_db(v1, np.asarray(freqs, float))
@@ -558,6 +617,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         print("Material presets (--material NAME[:key=value,...]):")
         print(mat.list_presets())
+        return 0
+    if args.list_templates:
+        from cem_shape_opt import parametric_cad as pc
+
+        print("Parametric templates (--template NAME[:key=value,...], dimensions in mm):")
+        print(pc.list_templates())
         return 0
     if args.list_radars:
         from cem_shape_opt import visibility as vis
