@@ -18,3 +18,9 @@ check_continuity(read_shape("part_opt.step")) # G0/G1/G2 metrics across edges an
 * Continuity: G2 inside each patch comes from the B-spline itself (degree 3, simple knots). Across separate patches, only G0 is kept automatically (shared boundary control points); `check_continuity` measures G1/G2 so the optimiser can penalise it.
 
 Run tests: `pip install -r requirements.txt && pytest -q tests`
+
+## Part Studio (parametric modelling core)
+
+`part_studio/` is the modelling core of the platform: multi-body Part Studios with a 2D constraint
+solver, history-based features, direct editing of imports, variables and configurations.
+See [part_studio/README.md](part_studio/README.md). Tests: `pytest tests/test_part_studio.py`.
