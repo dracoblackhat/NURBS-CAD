@@ -147,3 +147,24 @@ def test_dca_engine_builds():
     assert all(p.meta.get("airfoil", "dca") == "dca" for p in parts)
     with pytest.raises(ValueError):
         cad.build_parts(g, "faces", airfoil="clark-y")
+
+
+def test_three_stream_shrouds_are_concentric(engine):
+    """Core casing, second bypass duct and third-stream shroud are coaxial rings nested in that order."""
+    g, parts = engine
+    by = {p.name: p for p in parts}
+    names = ("core_casing", "bypass_duct_2", "third_stream_shroud")
+    box = {n: by[n].shape.BoundingBox() for n in names}
+    x = 0.5 * (max(b.xmin for b in box.values()) + min(b.xmax for b in box.values()))   # station inside all three
+    rings = []
+    for n in names:
+        bb = box[n]
+        assert abs(bb.ymin + bb.ymax) < 0.5 and abs(bb.zmin + bb.zmax) < 0.5, n      # centred on the engine axis [mm]
+        sec = by[n].shape.intersect(cq.Face.makePlane(4000, 4000, cq.Vector(x, 0, 0), cq.Vector(1, 0, 0)))
+        r = [math.hypot(v.Y, v.Z) for v in sec.Vertices()]
+        assert sec.Area() == pytest.approx(math.pi * (max(r) ** 2 - min(r) ** 2), rel=1e-3), n   # a full annulus
+        rings.append((min(r), max(r)))
+    (c0, c1), (b0, b1), (t0, t1) = rings
+    assert 0 < c0 < c1 < b0 < b1 < t0 < t1
+    # the gaps are the second and third stream channels of the throughflow
+    assert b0 - c1 > 0.01 * 1000 and t0 - b1 > 0.003 * 1000
