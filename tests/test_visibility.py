@@ -397,6 +397,41 @@ def test_mom_ibc_joint_optimisation_with_goal():
     assert v["rmax_nm_after"] < v["rmax_nm_before"]
 
 
+def test_optimize_design_alias_verification_and_finetune():
+    from cem_shape_opt import optimizer
+
+    assert optimizer.optimize_design is so.optimize_design and optimizer.optimize_shape is so.optimize_shape
+    shell = make_default_shell(100, 50, 35)
+    sec = [so.Sector(freqs=[2.5e9], az=[0.0, 60.0], material="magram")]
+    goal = so.StealthGoal("naval", 5.0, "NM")
+    mom_kw = dict(cells_per_wavelength=5, max_cell=0.03, solver_kw=dict(near_duffy=4))
+    kw = dict(param="ffd", length_scale=1e-3, max_iter=4, quad_order=4, param_kw=dict(fixed_layers=1, max_disp=2.0),
+              optimize_thickness=True, thickness_bounds=(0.5e-3, 2.5e-3), visibility_goals=[goal], mom_kw=mom_kw)
+    # PO-IBC optimisation, then full-wave verification of start and final design
+    r = so.optimize_design(shell, sec, verify_mom=True, mom_finetune_iters=2, **kw)
+    assert np.all(r.thicknesses >= 0.5e-3 - 1e-12) and np.all(r.thicknesses <= 2.5e-3 + 1e-12)
+    v = r.mom_verification
+    assert v["solver"] == "mom-ibc" and 0 < v["n_dof"] <= 400
+    ref = so.verify_with_mom(shell, shell, sec, length_scale=1e-3, mom_kw=mom_kw)  # start design alone
+    assert v["sector_db_before"][0] == pytest.approx(ref["sector_db_before"][0], abs=1e-9)
+    assert ref["reduction_db"][0] == pytest.approx(0.0, abs=1e-9)
+    g = v["visibility"][0]
+    assert g["rmax_m_before"] > 0 and g["rmax_nm_after"] * 1852.0 == pytest.approx(g["rmax_m_after"])
+    assert v["sector_db_after"][0] < v["sector_db_before"][0]  # the gain holds up full wave
+    # fine-tuning ran under the cap and never makes the full-wave figure worse
+    ft = r.finetune
+    assert not ft["skipped"] and ft["n_dof"] <= 400 and ft["iterations"] >= 1
+    if ft["accepted"]:
+        assert v["sector_db_after"][0] == pytest.approx(ft["sector_db_after"][0], abs=0.5)
+        assert any(str(h["stage"]).startswith("mom-") for h in r.iterations)
+    # above the cap: clear memory warning, PO-IBC result returned unchanged
+    with pytest.warns(ResourceWarning, match="unknowns.*GB"):
+        r2 = so.optimize_design(shell, sec, mom_finetune_iters=2, mom_finetune_max_unknowns=50, **kw)
+    assert r2.finetune["skipped"] and r2.finetune["n_dof"] > 50 and r2.mom_verification is None
+    r1 = so.optimize_design(shell, sec, **kw)
+    assert np.allclose(r2.x, r1.x) and np.allclose(r2.thicknesses, r1.thicknesses)
+
+
 # ------------------------------------------------------------------------ CLI
 
 

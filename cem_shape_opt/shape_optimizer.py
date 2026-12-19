@@ -102,7 +102,12 @@ __all__ = [
     "evaluate_sectors",
     "StealthGoal",
     "RadarProfile",
+    "optimize_design",
+    "verify_with_mom",
+    "MOM_FINETUNE_MAX_UNKNOWNS",
 ]
+
+MOM_FINETUNE_MAX_UNKNOWNS = 400  # reverse-mode AD through the dense MoM solve: about 10 GB at this size
 
 _POL = {"H": 0, "V": 1}
 
@@ -1475,6 +1480,10 @@ class ShapeOptResult:
     # stealth goals: one dict per goal with before / after margin and R_max
     visibility: List[dict] = field(default_factory=list)
     solver: str = "po"
+    # MoM-IBC fine-tuning stage (mom_finetune_iters > 0): n_dof, skipped / reason, MoM sector dB before / after
+    finetune: Optional[dict] = None
+    # MoM-IBC verification pass (verify_mom=True): full-wave sector dB and goal reports, start vs final design
+    mom_verification: Optional[dict] = None
 
     @property
     def reduction_db(self) -> np.ndarray:
@@ -1642,6 +1651,10 @@ def optimize_shape(
     w_rcs: float = 1.0,
     solver: str = "po",
     mom_kw: Optional[dict] = None,
+    verify_mom: bool = False,
+    mom_finetune_iters: int = 0,
+    mom_finetune_max_unknowns: int = MOM_FINETUNE_MAX_UNKNOWNS,
+    mom_finetune_kw: Optional[dict] = None,
 ) -> ShapeOptResult:
     """Minimise weighted sector backscatter (dB, relative to the start) of a
     NURBS model subject to keep-in clearance and smoothness.
@@ -1736,12 +1749,29 @@ def optimize_shape(
     CPU); the mesh topology is frozen, so keep displacements below about a
     cell. Before / after figures then also use MoM-IBC.
 
+    MoM-IBC fine-tuning (``mom_finetune_iters`` > 0): after the PO / PO-IBC
+    run, a second stage of that many iterations restarts from the result
+    with the MoM-IBC objective (same goals, bounds and keep-ins; control
+    point moves limited to half a MoM cell unless ``mom_finetune_kw``
+    overrides ``param_kw`` / other arguments). It only runs when the MoM
+    mesh has at most ``mom_finetune_max_unknowns`` (default 400) unknowns;
+    above that a ``ResourceWarning`` with the estimated memory is issued and
+    the stage is skipped (``result.finetune["skipped"]``).
+
+    MoM-IBC verification (``verify_mom=True``): the start and the final
+    design (shape + coating) are re-solved full wave (forward solves only,
+    so the normal MoM size limit applies, ``mom_kw``). The sector levels and
+    the stealth-goal reports (excess, status, R_max) from those solves,
+    which include creeping waves and edge diffraction, are in
+    ``result.mom_verification``.
+
     Returns a :class:`ShapeOptResult`. The optimised control points are
     written back into the NURBS patches (``result.model``);
     ``export_path`` (or ``result.export_step(path)``) rebuilds the B-Rep
     and writes the STEP file.
     """
     patches = list(getattr(model, "patches", model))
+    param_spec = param if isinstance(param, str) else "ffd"
     if material is not None:
         from dataclasses import replace as _replace
 
@@ -1940,6 +1970,19 @@ def optimize_shape(
         if len(obj.t_all0):
             out.thicknesses_before = out.thicknesses = obj.t_all0.copy()
     out.visibility = _goal_reports(obj, sig0, sig1)
+    if mom_finetune_iters and obj.solver != "mom-ibc":
+        ft = dict(
+            keep_ins=keep_ins, clearance=clearance, length_scale=length_scale, method=method, w_fair=w_fair,
+            w_g1=w_g1, w_g2=w_g2, visibility_goals=visibility_goals, w_visibility=w_visibility, w_rcs=w_rcs,
+            optimize_thickness=optimize_thickness, max_total_thickness=max_total_thickness, w_thickness=w_thickness,
+            thickness_bounds=(obj.t_lo, obj.t_hi) if obj.nt else None, param=param_spec,
+            param_kw=dict(param_kw or {}), mom_kw=mom_kw, callback=callback, verbose=verbose,
+            constraint_samples_per_span=constraint_samples_per_span, ensure_feasible=ensure_feasible)
+        ft.update(mom_finetune_kw or {})
+        _mom_finetune(out, obj, sectors, int(mom_finetune_iters), int(mom_finetune_max_unknowns), ft)
+    if verify_mom:
+        out.mom_verification = verify_with_mom(model, out.model, obj.sectors, obj.sector_mats, out.sector_materials,
+                                               length_scale=length_scale, mom_kw=mom_kw, goals=obj.goals)
     if export_path:
         out.export_step(export_path)
         out.step_path = str(export_path)
@@ -1979,6 +2022,133 @@ def _goal_reports(obj, sig0, sig1) -> List[dict]:
                 rec[f"rmax_nm_{tag}"] = rmax / vis.NAUTICAL_MILE
         out.append(rec)
     return out
+
+
+def optimize_design(*args, **kwargs) -> ShapeOptResult:
+    """Alias of :func:`optimize_shape` (joint NURBS control point + layer
+    thickness design optimisation)."""
+    return optimize_shape(*args, **kwargs)
+
+
+optimize_design.__doc__ = (optimize_design.__doc__ or "") + "\n\n" + (optimize_shape.__doc__ or "")
+
+
+def _mom_memory_gb(n_dof: int) -> float:
+    """Rough peak memory of one reverse-mode sweep through the MoM-IBC
+    assembly + dense solve (measured: about 11 GB at 432 unknowns)."""
+    return 11.0 * (n_dof / 432.0) ** 2
+
+
+def _same_material(a, b) -> bool:
+    return (a is b) or (isinstance(a, list) and isinstance(b, list) and len(a) == len(b)
+                        and all(x is y for x, y in zip(a, b)))
+
+
+def _mom_finetune(out: ShapeOptResult, obj, sectors, iters, max_unknowns, kw):
+    """Second stage with the MoM-IBC objective, in place on ``out``."""
+    from dataclasses import replace as _replace
+
+    from . import mom_ibc
+
+    mk = dict(kw.get("mom_kw") or {})
+    mk.pop("solver_kw", None)
+    f_max = max(float(np.max(s.freqs)) for s in obj.sectors)
+    new_patches = list(getattr(out.model, "patches", out.model))
+    mesh = mom_ibc.build_mesh(new_patches, f_max, length_scale=obj.length_scale, **mk)
+    n = mesh.n_dof
+    out.finetune = dict(n_dof=n, max_unknowns=max_unknowns, skipped=False, memory_gb=_mom_memory_gb(n))
+    if n > max_unknowns:
+        msg = (f"MoM-IBC fine-tuning skipped: the mesh has {n} unknowns, above the cap of {max_unknowns}. "
+               f"Reverse-mode gradients through the dense MoM solve would need about {_mom_memory_gb(n):.0f} GB "
+               f"of RAM (about {_mom_memory_gb(max_unknowns):.0f} GB at the cap). Lower the frequency or "
+               "mom_kw['cells_per_wavelength'], or raise mom_finetune_max_unknowns if the memory is available. "
+               "The PO-IBC result is returned unchanged.")
+        warnings.warn(msg, ResourceWarning, stacklevel=3)
+        logger.info(msg)
+        out.finetune.update(skipped=True, reason=msg)
+        return
+    sec2 = [_replace(s, material=m) for s, m in zip(obj.sectors, out.sector_materials)]
+    pkw = dict(kw.pop("param_kw") or {})
+    pkw["max_disp"] = min(float(pkw.get("max_disp", np.inf)), 0.5 * mesh.cell_size / obj.length_scale)
+    r2 = optimize_shape(out.model, sec2, max_iter=iters, solver="mom-ibc", param_kw=pkw, **kw)
+    out.finetune.update(iterations=len(r2.iterations), sector_db_before=r2.sector_db_before,
+                        sector_db_after=r2.sector_db_after, visibility=r2.visibility,
+                        max_move=float(np.abs(r2.x - r2.x0).max()), thicknesses_before=out.thicknesses,
+                        accepted=True)
+    if not np.sum(r2.sector_db_after) < np.sum(r2.sector_db_before) and not any(
+            v["excess_db_after"] < v["excess_db_before"] for v in r2.visibility):
+        out.finetune["accepted"] = False  # no full-wave gain: keep the first-stage design
+        return
+    # adopt the fine-tuned design; headline figures stay in the first-stage (PO) metric
+    t2 = r2.thicknesses if obj.nt else None
+    sig1 = [np.asarray(a) for a in obj.sector_sigmas(jnp.asarray(r2.x), None if t2 is None else jnp.asarray(t2), 0.0)]
+    sig0 = [np.asarray(a) for a in obj.sector_sigmas(jnp.asarray(out.x0), None, 0.0)]
+    out.model, out.x = r2.model, r2.x
+    out.sector_db_after = np.array([float(_aggregate_db(a, s)) for a, s in zip(sig1, obj.sectors)])
+    out.visibility = _goal_reports(obj, sig0, sig1)
+    out.min_clearance_after = r2.min_clearance_after
+    out.volume_change = float(obj.volume_ratio(jnp.asarray(r2.x)))
+    out.history += [dict(h, stage=f"mom-{h['stage']}") for h in r2.history]
+    out.iterations += [dict(h, stage=f"mom-{h['stage']}") for h in r2.iterations]
+    out.scipy_results += r2.scipy_results
+    if obj.nt:
+        out.thicknesses, out.stacks, out.sector_materials = r2.thicknesses, r2.stacks, r2.sector_materials
+
+
+def verify_with_mom(model_before, model_after, sectors, materials_before=None, materials_after=None,
+                    length_scale: float = 1.0, mom_kw: Optional[dict] = None, goals: Sequence = ()) -> dict:
+    """Full-wave (MoM-IBC) check of a start and a final design.
+
+    ``sectors`` give frequencies / angles / polarisations; the materials
+    default to each sector's own (one material for all sectors:
+    a stack, or a list with one stack per patch). Forward solves only.
+    Returns ``dict(solver, n_dof, sector_db_before, sector_db_after,
+    reduction_db, sigma_before, sigma_after, visibility)`` where
+    ``visibility`` holds the stealth-goal reports (excess over the limit,
+    status, R_max in m / km / NM) computed from the MoM-IBC RCS. If the
+    problem is too large for the MoM solver the dict has ``error`` instead
+    and a ``ResourceWarning`` is issued."""
+    from types import SimpleNamespace
+
+    from . import mom_ibc
+
+    sectors = list(sectors)
+    mb = [getattr(s, "material", None) for s in sectors] if materials_before is None else list(materials_before)
+    ma = mb if materials_after is None else list(materials_after)
+    for mats in (mb, ma):
+        if any(not _same_material(m, mats[0]) for m in mats[1:]):
+            raise ValueError("MoM-IBC verification needs the same material on every sector")
+    kw = dict(mom_kw or {})
+    solver_kw = dict(kw.pop("solver_kw", {}) or {})
+    f_max = max(float(np.max(s.freqs)) for s in sectors)
+    vecs = [_sector_vectors(s) for s in sectors]
+
+    def solve(model, material):
+        patches = list(getattr(model, "patches", model))
+        mesh = mom_ibc.build_mesh(patches, f_max, length_scale=length_scale, **kw)
+        sol = mom_ibc.MoMSolver(mesh, material, **solver_kw)
+        sig = []
+        for s, (ki, so_, ei, eo) in zip(sectors, vecs):
+            f = np.asarray(s.freqs, float)
+            I = sol.scatter(f, np.asarray(ki), np.asarray(so_), np.asarray(ei), np.asarray(eo))
+            pi = s.pol_index()
+            sig.append(np.asarray(cc._sigma(jnp.asarray(I), f))[..., pi[:, 0], pi[:, 1]])
+        return sig, mesh.n_dof
+
+    try:
+        sig0, n0 = solve(model_before, mb[0])
+        sig1, n1 = solve(model_after, ma[0])
+    except MemoryError as e:
+        msg = f"MoM-IBC verification skipped: {e}"
+        warnings.warn(msg, ResourceWarning, stacklevel=2)
+        logger.info(msg)
+        return dict(solver="mom-ibc", error=str(e))
+    before = np.array([float(_aggregate_db(a, s)) for a, s in zip(sig0, sectors)])
+    after = np.array([float(_aggregate_db(a, s)) for a, s in zip(sig1, sectors)])
+    ns = SimpleNamespace(goals=list(goals), sectors=sectors)
+    return dict(solver="mom-ibc", n_dof=max(n0, n1), sector_db_before=before, sector_db_after=after,
+                reduction_db=before - after, sigma_before=sig0, sigma_after=sig1,
+                visibility=_goal_reports(ns, sig0, sig1))
 
 
 def _run_slsqp(obj, param, k, bounds, lin_bounds, max_iter, ks_rho, fair_max, ftol,

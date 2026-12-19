@@ -118,6 +118,14 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--mom-cells-per-wavelength", type=float, default=10.0, help="MoM-IBC mesh density")
     m.add_argument("--mom-formulation", choices=["cfie", "efie"], default="cfie",
                    help="MoM-IBC integral equation (cfie has no interior resonances)")
+    m.add_argument("--verify-mom", action="store_true",
+                   help="post-optimisation MoM-IBC verification pass (same as --validate-solver mom_ibc); with "
+                        "--radar the full-wave visibility report is printed too")
+    m.add_argument("--mom-finetune", type=int, default=0, metavar="ITERS",
+                   help="after the PO-IBC run, fine-tune for ITERS iterations with MoM-IBC gradients (small bodies; "
+                        "skipped with a memory warning above --mom-finetune-max-unknowns)")
+    m.add_argument("--mom-finetune-max-unknowns", type=int, default=400,
+                   help="unknown cap of the MoM-IBC fine-tuning stage")
     m.add_argument("--mom-max-unknowns", type=int, default=8000, help="refuse MoM-IBC problems larger than this")
 
     g.add_argument("--optimize-thickness", action="store_true",
@@ -379,7 +387,16 @@ def run(args, log=print) -> RunSummary:
                                 max_total_thickness=None if args.max_total_thickness_mm is None
                                 else 1e-3 * args.max_total_thickness_mm,
                                 w_thickness=args.w_thickness, visibility_goals=goals or (),
-                                w_visibility=args.w_visibility, w_rcs=args.w_rcs)
+                                w_visibility=args.w_visibility, w_rcs=args.w_rcs,
+                                mom_finetune_iters=args.mom_finetune,
+                                mom_finetune_max_unknowns=args.mom_finetune_max_unknowns,
+                                mom_kw=dict(cells_per_wavelength=args.mom_cells_per_wavelength,
+                                            solver_kw=dict(formulation=args.mom_formulation)))
+        if res.finetune:
+            ft = res.finetune
+            log(f"MoM-IBC fine-tuning: {ft['reason']}" if ft["skipped"] else
+                f"MoM-IBC fine-tuning: {ft['n_dof']} unknowns, {ft['iterations']} iterations, "
+                f"{'accepted' if ft['accepted'] else 'no full-wave gain, first-stage design kept'}")
         new_patches = res.model.patches if hasattr(res.model, "patches") else res.model
         if args.optimize_thickness:
             material_after = res.sector_materials[0]
@@ -402,6 +419,9 @@ def run(args, log=print) -> RunSummary:
 
     bands = _bands(sig0, sig1)
     validation = None
+    if args.verify_mom and not args.validate_solver:
+        args.validate_solver = "mom-ibc"
+    v0 = v1 = None
     if args.validate_solver:
         vs = normalize_solver(args.validate_solver, material)
         if vs == "po" and material is not None:
@@ -454,6 +474,27 @@ def run(args, log=print) -> RunSummary:
                                               met_before=e0 <= 0, met_after=e1 <= 0)
             text += (f"\nStealth goal: {g.describe()}\n  worst excess over the limit: {e0:+.2f} dB -> {e1:+.2f} dB "
                      f"({'MET' if e1 <= 0 else 'NOT MET'})")
+        if validation is not None:  # full-wave (or other validation solver) visibility of the same designs
+            vs = validation["solver"]
+            vr0 = vis.evaluate_visibility(v0, radar, rng, **kw)
+            text += "\n" + vr0.table(stat, title=f"Radar visibility from {_TITLES.get(vs, vs)}, start shape "
+                                                  f"({stat} RCS over the sector)")
+            summary.visibility["validation_before"] = vr0.to_dict(stat)
+            if res is not None:
+                vr1 = vis.evaluate_visibility(v1, radar, rng, **kw)
+                text += "\n" + vr1.table(stat, title=f"Radar visibility from {_TITLES.get(vs, vs)}, optimised "
+                                                      f"({stat} RCS over the sector)")
+                summary.visibility["validation_after"] = vr1.to_dict(stat)
+                text += (f"\n{_TITLES.get(vs, vs)} worst-aspect R_max: {vr0.worst_rmax('km'):.2f} km / "
+                         f"{vr0.worst_rmax('NM'):.2f} NM -> {vr1.worst_rmax('km'):.2f} km / "
+                         f"{vr1.worst_rmax('NM'):.2f} NM")
+            if goals:
+                g = goals[0]
+                e0, e1 = g.worst_excess_db(v0, np.asarray(freqs, float)), g.worst_excess_db(v1, np.asarray(freqs, float))
+                summary.visibility["goal_validation"] = dict(solver=vs, excess_db_before=e0, excess_db_after=e1,
+                                                             met_after=e1 <= 0)
+                text += (f"\n  {_TITLES.get(vs, vs)} worst excess over the limit: {e0:+.2f} dB -> {e1:+.2f} dB "
+                         f"({'MET' if e1 <= 0 else 'NOT MET'})")
         summary.visibility["text"] = text
     return summary
 
