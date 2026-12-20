@@ -276,6 +276,10 @@ class GenerateCadRequest(BaseModel):
     airfoil: Literal["auto", "naca65", "cda", "dca", "mca", "turbine", "naca4", "naca"] = "auto"
     fillets: bool = True
     catalogue: list[CatalogueUse] = Field(default_factory=list, description="catalogue blades to put in place of engine rows")
+    stacking: dict[str, dict[str, float]] = Field(
+        default_factory=dict, description="sweep [deg], lean [deg], bow [span fraction] per row name, "
+                                          "<component>_rotor/_stator, component, rotor/stator or *")
+    section_curve: Literal["interpolate", "points_to_bspline"] = "interpolate"
 
 
 @router.post("/generate-cad")
@@ -285,7 +289,9 @@ def generate_cad(req: GenerateCadRequest):
     rep = base.build_cad(arch, base.ArchModel(**arch.__dict__).model_dump(), p, opts,
                          req.blades, req.airfoil, req.fillets,
                          extra=dict(spec=req.spec.model_dump(mode="json")),
-                         catalogue=[c.model_dump() for c in req.catalogue] or None)
+                         catalogue=[c.model_dump() for c in req.catalogue] or None,
+                         stacking=req.stacking or None,
+                         section_curve=None if req.section_curve == "interpolate" else req.section_curve)
     f = rep["files"]
     return dict(id=rep["id"], watertight=rep["watertight"], solids=rep["solids"], parts=rep["parts"],
                 labels=rep["labels"], mass_properties=rep["mass_properties"], warnings=rep["warnings"],

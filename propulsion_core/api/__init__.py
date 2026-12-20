@@ -323,17 +323,21 @@ _FILES = {"engine.step": "application/step", "engine_cem.step": "application/ste
           "engine_intake.step": "application/step", "engine_nozzle.step": "application/step",
           "engine.glb": "model/gltf-binary", "engine.stl": "model/stl",
           "engine_stl_parts.zip": "application/zip",
+          "engine_aero_structural.step": "application/step", "engine_openfoam.zip": "application/zip",
+          "tags.json": "application/json",
           "engine.manifest.json": "application/json", "report.json": "application/json"}
-_LAZY = ("engine.stl", "engine_stl_parts.zip")
+_LAZY = ("engine.stl", "engine_stl_parts.zip", "engine_aero_structural.step", "engine_openfoam.zip")
 
 
 def build_cad(arch: Architecture, arch_dump: dict, params: dict, options: dict,
               blades: str = "all", airfoil: str = "naca", fillets: bool = True, extra: dict | None = None,
-              catalogue: list[dict] | None = None) -> dict:
+              catalogue: list[dict] | None = None, stacking: dict | None = None,
+              section_curve: str | None = None) -> dict:
     """Build (or fetch from the cache) the B-Rep model; returns the report with file URLs.
     ``catalogue``: rows to replace by catalogue blades, each dict(entry, target, part, fit)."""
     key = hashlib.sha256(json.dumps(
-        [arch_dump, full_params(params), options, blades, airfoil, fillets] + ([catalogue] if catalogue else []),
+        [arch_dump, full_params(params), options, blades, airfoil, fillets] + ([catalogue] if catalogue else [])
+        + ([stacking, section_curve] if stacking or section_curve else []),
         sort_keys=True, default=float).encode()).hexdigest()[:20]
     d = _CACHE / key
     with _LOCK:
@@ -351,14 +355,19 @@ def build_cad(arch: Architecture, arch_dump: dict, params: dict, options: dict,
                     else:
                         r = instantiate_catalogue_stage(c["entry"], geom, c["target"], c.get("part"), c.get("fit", "axial_chord"))
                     geom, cat_notes = r["geometry"], cat_notes + r["warnings"]
-                parts = cad.build_parts(geom, blades, airfoil, fillets)
+                if stacking:
+                    cat_notes = cat_notes + cad.apply_stacking(geom, stacking)
+                parts = cad.build_parts(geom, blades, airfoil, fillets, section_curve=section_curve)
             except (ValueError, RuntimeError, KeyError) as e:
                 raise HTTPException(422, str(e).strip("'\""))
             d.mkdir(parents=True, exist_ok=True)
             info = dict(architecture=arch_dump, cycle=_clean(cyc), summary=_clean(geom["summary"]),
                         **(extra or {}))
             cad.export_step(parts, d / "engine.step", extra=info)
-            cad.export_glb(parts, d / "engine.glb")
+            tags = cad.part_tags(parts, geom)
+            cad.tag_glb(cad.export_glb(parts, d / "engine.glb"), tags)
+            (d / "tags.json").write_text(json.dumps(_clean(dict(format="nurbs-cad.propulsion-tags", units="mm",
+                                                                 axis="x", parts=tags)), indent=1))
             # flat labelled files for the CEM importer: whole engine (radar-facing
             # blade rows only), intake cavity, nozzle cavity
             cad.export_step_labeled(parts, d / "engine_cem.step")
@@ -371,6 +380,7 @@ def build_cad(arch: Architecture, arch_dump: dict, params: dict, options: dict,
                 solids=sum(c["count"] for c in checks), summary=geom["summary"],
                 cycle=cyc, params=full_params(params), architecture=arch_dump, blades=blades,
                 airfoil=airfoil, fillets=fillets, labels=[c["name"] for c in checks],
+                stacking=stacking or {}, section_curve=section_curve or cad.SECTION_CURVE,
                 mass_properties=cad.mass_properties(parts),
                 options=options, warnings=list(dp["warnings"]) + cat_notes, catalogue=catalogue or [])), indent=1))
     rep = json.loads((d / "report.json").read_text())
@@ -397,6 +407,15 @@ def api_cad_file(key: str, name: str):
             parts = cad.load_parts(d / "parts")
             if name == "engine.stl":
                 cad.export_stl(parts, d / name)
+            elif name == "engine_aero_structural.step":
+                cad.export_step_labeled(parts, d / name, blades="all")
+            elif name == "engine_openfoam.zip":
+                rep = json.loads((d / "report.json").read_text())
+                res = cad.export_openfoam(parts, d / "openfoam", dict(summary=rep["summary"]))
+                with zipfile.ZipFile(d / name, "w", zipfile.ZIP_DEFLATED) as z:
+                    for f in sorted(res["folder"].rglob("*")):
+                        if f.is_file():
+                            z.write(f, f.relative_to(res["folder"]))
             else:
                 files = cad.export_stl_parts(parts, d / "stl_parts")
                 with zipfile.ZipFile(d / name, "w", zipfile.ZIP_DEFLATED) as z:

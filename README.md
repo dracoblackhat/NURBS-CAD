@@ -196,6 +196,16 @@ Mass properties are those of the solids as modelled (casings solid between flow 
   centrifugal root stress against a material allowable, trailing-edge thickness. The models are mean-line/strip models,
   not CFD. API: `POST /api/propulsion/design-blading`; `/generate-cad` catalogue items take `morph`, `pressure_ratio`,
   `mass_flow`.
+- Blade lofting (`cad_ocp.py`): every blade is a `BRepOffsetAPI_ThruSections` loft (C2 along the span) through the span
+  stations, twisted by the station stagger and stacked with axial sweep, tangential lean and bow:
+  `build_parts(geom, stacking={"fan": dict(sweep=12, lean=8, bow=0.03), "hpc_stator": dict(lean=-10)})` (selectors: row
+  name, `<component>_rotor|_stator`, component, `rotor`/`stator`, `*`; the root stays put, so blisk disks and fillets are
+  unchanged). Section curves: periodic cubic interpolation (default) or `section_curve="points_to_bspline"`
+  (`GeomAPI_PointsToBSpline`, about three times slower builds). Tagged exports: `export_tagged(parts, folder, geom)` writes
+  `engine_cem.step` (NURBS_CAD), `engine_aero_structural.step` (all blades, labelled), `engine.glb` with per-node
+  `extras` tags, `tags.json` and `openfoam/` (`export_openfoam`: one STL per patch in metres under `constant/triSurface`,
+  `snappyHexMeshDict.geometry`, `MRFProperties.zones` with the shaft speeds). `/generate-cad` takes `stacking` and
+  `section_curve` and serves `engine_aero_structural.step`, `engine_openfoam.zip` and `tags.json`.
 - API: `GET /api/propulsion/airfoils/families`, `POST .../airfoils/section`, `POST .../airfoils/select`,
   `GET .../airfoils/catalogue`, `GET .../airfoils/catalogue/{id}`, `POST .../airfoils/catalogue/{id}/instantiate`,
   `GET .../airfoils/surrogate/{id}`; `/generate-cad` takes `catalogue=[{entry, target, part, fit}]`; `/solve` returns the sections of
