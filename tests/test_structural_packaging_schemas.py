@@ -61,12 +61,12 @@ def test_immutable_and_strict(raw):
 
 def test_rigid_volume_from_envelope(raw):
     cfg = PipelineConfig.model_validate(raw)
-    r, L = 0.225, 1.2
+    r, L = 0.15, 0.9
     v = math.pi * r * r * (L - 2 * r) + 4 / 3 * math.pi * r**3
     tank = cfg.subsystem("lh2_tank")
     assert tank.target_volume == pytest.approx(v)
-    assert tank.mass() == pytest.approx(70.85 * v * 0.95)
-    assert tank.mass(0.0) == 0.0
+    assert tank.mass() == pytest.approx(9.0 + 70.85 * v * 0.95)
+    assert tank.mass(0.0) == 9.0
     assert cfg.subsystem("mission_computer").mass() == pytest.approx(1200 * 0.3 * 0.25 * 0.12)
 
 

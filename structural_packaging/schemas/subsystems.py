@@ -67,7 +67,15 @@ class SubsystemBase(Schema):
     max_expansion: Annotated[float, Field(ge=1)] = 1.0
     dry_mass: NonNegative = Field(0.0, description="Mass not covered by density x volume, kg.")
     position: Vec3 | None = Field(
-        None, description="Pins the centroid; otherwise the packer chooses it.")
+        None, description="Pins the centroid (rigid) or the first cell's seed (conformal); "
+                          "otherwise the packer chooses it.")
+    cells: Annotated[int, Field(ge=1, le=4)] = Field(
+        1, description="Conformal only: number of separately placed cells (e.g. 2 for "
+                       "forward and aft tanks). The packer chooses the volume split.")
+    mirror_y: bool = Field(
+        False, description="Conformal only: each cell is mirrored about the plane y = 0.")
+    aspect: Positive = Field(
+        1.0, description="Conformal only: length (x) to width (y) ratio of the growth window.")
 
     @model_validator(mode="before")
     @classmethod
@@ -87,6 +95,9 @@ class SubsystemBase(Schema):
                 raise ValueError(f"rigid subsystem '{self.name}' needs an 'envelope'")
             if self.max_expansion != 1.0:
                 raise ValueError(f"rigid subsystem '{self.name}' cannot have max_expansion > 1")
+            if self.cells != 1 or self.mirror_y:
+                raise ValueError(
+                    f"rigid subsystem '{self.name}' cannot use 'cells' or 'mirror_y'")
             v = self.envelope.volume
             if abs(v - self.target_volume) > 0.01 * v:
                 raise ValueError(
@@ -142,8 +153,25 @@ class Duct(SubsystemBase):
     density: Positive = 1.225
     inlet: Vec3 | None = None
     outlet: Vec3 | None = None
+    waypoints: tuple[Vec3, ...] = Field(
+        (), description="Centreline points between inlet and outlet.")
     min_diameter: Positive | None = None
     min_bend_radius: Positive | None = None
+
+
+    @model_validator(mode="after")
+    def _check_path(self):
+        if (self.inlet is None) != (self.outlet is None):
+            raise ValueError(f"duct '{self.name}': give both 'inlet' and 'outlet' or neither")
+        if self.waypoints and self.inlet is None:
+            raise ValueError(f"duct '{self.name}': 'waypoints' need 'inlet' and 'outlet'")
+        return self
+
+    @property
+    def path(self) -> tuple[Vec3, ...] | None:
+        if self.inlet is None:
+            return None
+        return (self.inlet, *self.waypoints, self.outlet)
 
 
 class Avionics(SubsystemBase):

@@ -14,6 +14,7 @@ from .loads import LoadCase
 from .manufacturing import ManufacturingConstraints
 from .materials import MaterialSpec
 from .oml import Oml
+from .packaging import PackagingSettings, PointMass
 from .structure import RibSparGrid
 from .subsystems import Subsystem
 
@@ -36,11 +37,14 @@ class PipelineConfig(Schema):
     material: MaterialSpec
     load_cases: tuple[LoadCase, ...] = Field(min_length=1)
     manufacturing: ManufacturingConstraints
+    fixed_masses: tuple[PointMass, ...] = ()
+    packaging: PackagingSettings = PackagingSettings()
     seed: Annotated[int, Field(ge=0)] = 0
 
     @model_validator(mode="after")
     def _cross_checks(self):
-        for label, items in (("subsystem", self.subsystems), ("load case", self.load_cases)):
+        for label, items in (("subsystem", self.subsystems), ("load case", self.load_cases),
+                             ("fixed mass", self.fixed_masses)):
             names = [i.name for i in items]
             dup = sorted({n for n in names if names.count(n) > 1})
             if dup:

@@ -4,3 +4,6 @@ geomdl               # optional: NurbsPatch.to_geomdl()
 pytest
 pydantic>=2.6        # structural_packaging schemas
 pyyaml               # optional: YAML pipeline configs
+scipy                # structural_packaging packer
+scikit-image         # structural_packaging iso-surface export
+matplotlib           # optional: packing preview image
