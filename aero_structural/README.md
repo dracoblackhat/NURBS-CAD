@@ -38,6 +38,7 @@ Mount in the platform app with `app.include_router(aero_structural.api.router)` 
 | `geometry.py` | STEP / IGES / BREP / STL import, tagged patches, patch exchange format, reference areas |
 | `openfoam_runner.py` | section 2 entry point: `generate_case`, async `OpenFOAMRun` / `run_case` with live residuals and CL, CD, Cm, cancellation |
 | `post_aero.py` | section 3: `aero_report` (L, D, CL, CD, L/D, Cm, CD,p / CD,v, per-component drag) and Cp, local Mach, skin-friction contours on the display mesh |
+| `fsi_stress.py` | section 4: `AirframeStructure` (ribs, spars, frames), `FSIStress` (load transfer with conservation check, user material, root / hardpoint supports, von Mises, safety factor, tip deflection, deformed-mesh export) |
 | `openfoam/case.py` | case writer (blockMesh, snappyHexMesh, fields, numerics, function objects) |
 | `openfoam/runner.py` | subprocess orchestration, residual streaming, native / bashrc / Docker |
 | `openfoam/post.py` | coefficients, per-patch forces, residuals, sampled surface |
@@ -86,6 +87,35 @@ flow is supersonic anywhere. Components are the tagged patches.
 `display_fields.json` (raw per-vertex values, patch index per triangle, the report). Local Mach is the
 isentropic edge Mach number from the wall pressure, not valid behind strong shocks. `cf_x` is the
 streamwise skin friction; negative means reversed wall flow (separation).
+
+## One-way FSI stress
+
+```python
+from aero_structural import AirframeStructure, FSIStress
+
+s = AirframeStructure(geom)                    # rib_*, spar_*, frame_* bodies of a cq.Assembly are picked up here
+s.wing_box("wing", ribs=6, spars=(0.25, 0.65), rib_thickness=0.0015, spar_thickness=0.0025)
+s.add_frame(x=0.9, thickness=0.002)            # also add_rib, add_spar, add_plate, add_body
+fsi = FSIStress(geom, s, {"E": 71.7e9, "nu": 0.33, "yield_strength": 503e6, "rho": 2810}, skin_thickness=0.0012)
+fsi.fix_root(("y", 0.0))                       # or fsi.add_hardpoint(point, radius); nothing = free flight
+fsi.apply_cfd("case", load_factor=3.8 * 1.5)   # fsi.conservation: raw and applied force error, ok flag
+res = fsi.solve()                              # res.summary: groups, safety_factor, tip_deflection, ...
+fsi.export(res, "out")                         # von_mises, safety_factor, displacement, deformed, internal .glb + json
+```
+
+`study.fsi(...)` does the same from a finished `AeroStructuralStudy`; the API route is `POST /api/aero/fsi`.
+
+- Members are flat plates trimmed to the inside of the outer mould line and meshed on their own. Their edge
+  nodes are welded to the skin point under them with translation ties (a hinge line, as a riveted flange);
+  ribs and spars share nodes where they cross. Cutting the skin CAD to get one conformal mesh was tried and
+  dropped: gmsh could not mesh lofted wing skins cut into rings.
+- Loads go on skin elements only: gauge pressure and wall shear from the nearest CFD face (or local RBF), then
+  a least-squares correction makes the resultant force and moment equal the CFD ones. `conservation` reports
+  the error before (`raw_error`) and after (`applied_error`, the 1 % check) the correction.
+- One isotropic material for the whole model. `safety_factor` is yield over the 99.9 % area quantile of von
+  Mises in the worst group (skin, ribs, spars, frames); `safety_factor_min` uses the single worst element.
+- Verified on a cantilever box beam with and without a tied shear web against beam theory: CalculiX within
+  1 %, built-in solver 1 % (tube) and 6 % too stiff with the web (linear triangles, three across the web).
 
 ## Solver selection
 

@@ -119,6 +119,8 @@ class StressStudy:
         self.gravity = np.zeros(3)
         self.total_mass = None
         self.load_info = []
+        self.ties = None                   # (slaves, masters, weights): member edges welded to the skin
+        self.skin = None                   # bool per triangle: wetted skin (None = every triangle)
 
     # -- model set-up -----------------------------------------------------------
     def _centroids(self):
@@ -154,7 +156,8 @@ class StressStudy:
         return int(sel.sum())
 
     def add_surface_load(self, load: SurfaceLoad, factor: float = 1.0, tolerance: float | None = None):
-        F, info = map_to_shell(load.scaled(factor) if factor != 1.0 else load, self.nodes, self.tris, tolerance,
+        tris = self.tris if self.skin is None else self.tris[self.skin]
+        F, info = map_to_shell(load.scaled(factor) if factor != 1.0 else load, self.nodes, tris, tolerance,
                                method=self.mapping)
         self.F += F
         info["factor"] = factor
@@ -210,7 +213,7 @@ class StressStudy:
                 backend = "internal"
         if backend == "internal":
             fixed = (6 * np.nonzero(self.fixed_nodes)[0][:, None] + np.arange(6)).ravel()
-            u, info = model.solve(f, fixed, inertia_relief=inertia_relief, mass_factor=mass_factor)
+            u, info = model.solve(f, fixed, inertia_relief=inertia_relief, mass_factor=mass_factor, ties=self.ties)
             st = model.stresses(u)
             disp = np.stack([u[0::6], u[1::6], u[2::6]], 1)
             rot = np.stack([u[3::6], u[4::6], u[5::6]], 1)
@@ -269,14 +272,16 @@ class StressStudy:
             acc = np.linalg.solve(Phi.T @ MPhi, Phi.T @ f)
             fb = f - MPhi @ acc
             F = np.stack([fb[0::6], fb[1::6], fb[2::6]], 1)
-            fixed = [int(np.argmin(np.linalg.norm(self.nodes - self.nodes.mean(0), axis=1)))]
+            pool = np.arange(n) if self.skin is None else np.unique(self.tris[self.skin])
+            fixed = [int(pool[np.argmin(np.linalg.norm(self.nodes[pool] - self.nodes.mean(0), axis=1))])]
             info.update(acceleration=acc[:3], angular_acceleration=acc[3:])
         else:
             fixed = np.nonzero(self.fixed_nodes)[0]
             if len(fixed) == 0:
                 raise ValueError("no supports: fix some nodes or use inertia relief")
         mat = self.material
-        disp, vm6, vmm6 = calculix.solve(self.nodes, self.tri6, thick, mat.E, mat.nu, mat.rho, F, fixed)
+        disp, vm6, vmm6 = calculix.solve(self.nodes, self.tri6, thick, mat.E, mat.nu, mat.rho, F, fixed,
+                                         ties=self.ties)
         if inertia_relief:
             # remove the rigid-body part left by the single anchor (translations carry the mass)
             T = Phi.reshape(n, 6, 6)[:, :3, :]                   # (n, 3, 6)

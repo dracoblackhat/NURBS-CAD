@@ -62,6 +62,7 @@ class Geometry:
     patch_meta: dict = field(default_factory=dict)   # name -> {"type": "wall" | "engine_face" | "nozzle_exit", ...}
     zones: list = field(default_factory=list)        # rotating (MRF) zones: dicts with name, vertices, triangles, ...
     bodies: list = field(default_factory=list)       # body names when loaded from an assembly
+    internal: list = field(default_factory=list)     # internal structure bodies (ribs, spars, frames): name, shape
 
     def __post_init__(self):
         if self.tri_patch is None:
@@ -356,6 +357,12 @@ def load_geometry(source, unit: str = "mm", forward=(-1.0, 0.0, 0.0), up=(0.0, 0
     if named is not None:
         # an assembly (or a dict of named bodies): every body becomes a patch
         name = name or getattr(source, "name", None) or "assembly"
+        # bodies named rib*, spar*, frame*, ... are internal structure: not part of the wetted surface
+        inner = {k: v for k, v in named.items() if k.lower().startswith(INTERNAL_PREFIXES)}
+        if inner and len(inner) < len(named):
+            named = {k: v for k, v in named.items() if k not in inner}
+        else:
+            inner = {}
         parts = {**named, **{k: _unwrap(v) for k, v in (parts or {}).items()}}
         source = _union(list(named.values())) if fuse else _compound(list(named.values()))
     if isinstance(source, (str, os.PathLike)):
@@ -397,6 +404,7 @@ def load_geometry(source, unit: str = "mm", forward=(-1.0, 0.0, 0.0), up=(0.0, 0
             geom.tag(pname, faces=faces)
     if named is not None:
         geom.bodies = list(named)
+        geom.internal = [{"name": k, "shape": BRepBuilderAPI_Transform(v, tr, True).Shape()} for k, v in inner.items()]
     for pname, faces in (tags or {}).items():
         geom.tag(pname, faces=faces)
     return geom
@@ -438,6 +446,9 @@ def _union(shapes):
         return body
     except Exception:                        # noqa: BLE001
         return _compound(shapes)
+
+
+INTERNAL_PREFIXES = ("rib", "spar", "frame", "bulkhead", "web", "stringer", "longeron")
 
 
 def patch_name(text: str) -> str:

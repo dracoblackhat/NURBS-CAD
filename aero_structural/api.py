@@ -77,6 +77,35 @@ class TagIn(BaseModel):
     total_temperature: float | None = None
 
 
+class CustomMaterial(BaseModel):
+    name: str = "custom"
+    E: float = Field(gt=0, description="Young's modulus, Pa")
+    nu: float = Field(0.33, gt=-1.0, lt=0.5)
+    yield_strength: float = Field(gt=0, description="Pa")
+    rho: float = Field(gt=0, description="kg/m^3")
+    ultimate_strength: float | None = Field(None, gt=0)
+
+
+class WingBoxIn(BaseModel):
+    patch: str = "wing"
+    ribs: int = Field(6, ge=0, le=60)
+    spars: list[float] = Field([0.25, 0.65], max_length=6)
+    rib_thickness_mm: float = Field(1.5, gt=0)
+    spar_thickness_mm: float = Field(2.5, gt=0)
+    carry_through: bool = True
+
+
+class PlaneIn(BaseModel):
+    axis: str = Field("y", pattern="^[xyz]$")
+    value: float = 0.0
+
+
+class HardpointIn(BaseModel):
+    point: tuple[float, float, float]
+    radius: float = Field(gt=0)
+    name: str | None = None
+
+
 class StressIn(BaseModel):
     cfd_job_id: str
     material: str = "AL7075-T6"
@@ -87,6 +116,10 @@ class StressIn(BaseModel):
     backend: str = Field("auto", pattern="^(auto|calculix|internal)$")
     mapping: str = Field("nearest", pattern="^(nearest|rbf)$")
     support_plane_x: float | None = None     # clamp nodes on this x station (m); free flight when omitted
+    custom_material: CustomMaterial | None = None      # overrides ``material``
+    wing_box: WingBoxIn | None = None                  # internal ribs and spars of a tagged lifting surface
+    root_plane: PlaneIn | None = None                  # clamp every node on this plane (root / symmetry cut)
+    hardpoints: list[HardpointIn] = []                 # clamped attachment points
 
 
 def _geom(gid):
@@ -283,20 +316,49 @@ def stress(body: StressIn):
     study = cfd["study"]
     if study.geom.shape is None:
         raise HTTPException(422, "stress analysis needs CAD geometry (STEP, IGES or BREP), not STL")
-    if body.material.upper() not in MATERIALS:
+    if body.custom_material is None and body.material.upper() not in MATERIALS:
         raise HTTPException(422, f"unknown material; known: {sorted(MATERIALS)}")
+    if body.wing_box is not None and body.wing_box.patch not in study.geom.patch_names:
+        raise HTTPException(422, f"wing box: no patch {body.wing_box.patch!r}; patches: {study.geom.patch_names}")
 
     def fn(job):
-        job.update(stage="stress", message="meshing skin and solving", progress=0.1)
-        sup = [{"plane": ("x", body.support_plane_x)}] if body.support_plane_x is not None else None
-        res = study.stress(body.material, body.thickness_mm * 1e-3, body.load_factor, body.total_mass,
-                           body.mesh_size_mm * 1e-3 if body.mesh_size_mm else None, sup,
-                           backend=body.backend, mapping=body.mapping)
-        job["stress_result"] = res
+        from . import fsi_stress
+        job.update(stage="stress", message="meshing the structure", progress=0.1)
+        structure = None
+        if body.wing_box is not None or study.geom.internal:
+            structure = fsi_stress.AirframeStructure(study.geom)
+            if body.wing_box is not None:
+                wb = body.wing_box
+                structure.wing_box(wb.patch, wb.ribs, tuple(wb.spars), wb.rib_thickness_mm * 1e-3,
+                                   wb.spar_thickness_mm * 1e-3, wb.carry_through)
+        material = body.custom_material.model_dump() if body.custom_material else body.material
+        fsi = fsi_stress.FSIStress(study.geom, structure, material, body.thickness_mm * 1e-3,
+                                   body.mesh_size_mm * 1e-3 if body.mesh_size_mm else None, body.backend, body.mapping)
+        if body.support_plane_x is not None:
+            fsi.fix(plane=("x", body.support_plane_x))
+        if body.root_plane is not None:
+            fsi.fix_root((body.root_plane.axis, body.root_plane.value))
+        for hp in body.hardpoints:
+            fsi.add_hardpoint(hp.point, hp.radius, hp.name)
+        job.update(message="mapping the CFD load", progress=0.3)
+        fsi.apply_cfd(study.surface_load(), body.load_factor)
+        if body.total_mass:
+            fsi.set_total_mass(body.total_mass)
+        job.update(message="solving", progress=0.5)
+        res = fsi.solve()
+        res.summary["load_factor"] = body.load_factor
+        job["stress_result"] = res.stress
+        job["fsi_result"] = res
         job["study"] = study
-        job["exports"] = study.export_stress(res, os.path.join(study.workdir, "export_" + job["id"]))
+        job["exports"] = fsi.export(res, os.path.join(study.workdir, "export_" + job["id"]))
         return {"stress": res.summary, "fields": [k for k in job["exports"] if k != "json"]}
     return _start("stress", fn)
+
+
+@router.post("/fsi")
+def fsi(body: StressIn):
+    """One-way FSI stress and deflection (same as ``/stress``)."""
+    return stress(body)
 
 
 @router.get("/jobs/{jid}")
@@ -398,9 +460,22 @@ def job_surface(jid: str, mesh: str = "cfd"):
         return {"points": _b64(pts, "<f4"), "triangles": _b64(tris, "<u4"),
                 "fields": {k: _b64(np.asarray(v)[cell], "<f4") for k, v in fields.items()}}
     r = j["stress_result"]
+    fr = j.get("fsi_result")
+    tris = r.tris
+    extra = {}
+    if fr is not None:
+        extra["safety_factor"] = _b64(np.minimum(fr.safety_factor, 10.0), "<f4")
+        if mesh == "internal":                     # internal members only (hidden by the skin otherwise)
+            sel = fr.group > 0
+            if not sel.any():
+                raise HTTPException(404, "the model has no internal members")
+            return {"points": _b64(r.nodes, "<f4"), "triangles": _b64(tris[sel], "<u4"),
+                    "displacement": _b64(r.displacement, "<f4"),
+                    "fields": {"von_mises": _b64(r.von_mises[sel] / 1e6, "<f4"),
+                               "safety_factor": _b64(np.minimum(fr.safety_factor[sel], 10.0), "<f4")}}
     return {"points": _b64(r.nodes, "<f4"), "triangles": _b64(r.tris, "<u4"),
             "displacement": _b64(r.displacement, "<f4"),
-            "fields": {"von_mises": _b64(r.von_mises / 1e6, "<f4"),
+            "fields": {**extra, "von_mises": _b64(r.von_mises / 1e6, "<f4"),
                        "membrane": _b64(r.von_mises_membrane / 1e6, "<f4"),
                        "displacement": _b64(np.linalg.norm(r.displacement, axis=1)[r.tris].mean(1) * 1e3, "<f4")}}
 

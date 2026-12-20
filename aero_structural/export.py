@@ -30,6 +30,7 @@ FIELD_INFO = {
     "von_mises": {"label": "von Mises stress", "unit": "MPa", "ramp": "sequential"},
     "membrane": {"label": "Membrane von Mises stress", "unit": "MPa", "ramp": "sequential"},
     "displacement": {"label": "Displacement", "unit": "mm", "ramp": "sequential"},
+    "safety_factor": {"label": "Safety factor (yield / von Mises)", "unit": "", "ramp": "sequential"},
 }
 
 

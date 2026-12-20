@@ -35,7 +35,7 @@ const PATCH = [[110, 150, 200], [230, 160, 80], [120, 200, 140], [215, 110, 130]
 const FIELDS = {
   cp: ['Pressure coefficient', '', true], mach: ['Isentropic surface Mach', '', false], wall_shear: ['Wall shear stress', 'Pa', false],
   cf: ['Skin-friction coefficient', '', false], cf_x: ['Streamwise skin friction (negative = reversed flow)', '', true],
-  y_plus: ['Wall y+', '', false], von_mises: ['von Mises stress', 'MPa', false], membrane: ['Membrane von Mises', 'MPa', false],
+  y_plus: ['Wall y+', '', false], von_mises: ['von Mises stress', 'MPa', false], safety_factor: ['Safety factor (yield / von Mises, capped at 10)', '', false], membrane: ['Membrane von Mises', 'MPa', false],
   displacement: ['Displacement', 'mm', false],
 };
 function ramp(t, table) { const x = Math.min(Math.max(t, 0), 1) * (table.length - 1), i = Math.min(Math.floor(x), table.length - 2), f = x - i; return [0, 1, 2].map((k) => (table[i][k] * (1 - f) + table[i + 1][k] * f) / 255); }
@@ -130,7 +130,7 @@ function setFields() {
   sel.replaceChildren();
   const add = (v, text) => { const o = el('option', text); o.value = v; sel.append(o); };
   if (state.surfaces.geom) add('geom:patches', 'Geometry patches');
-  for (const key of ['cfd', 'stress']) if (state.surfaces[key]) Object.keys(state.surfaces[key].fields).forEach((f) => add(`${key}:${f}`, FIELDS[f][0]));
+  for (const key of ['cfd', 'stress', 'internal']) if (state.surfaces[key]) Object.keys(state.surfaces[key].fields).forEach((f) => add(`${key}:${f}`, (key === 'internal' ? 'Ribs and spars: ' : '') + FIELDS[f][0]));
   if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
 }
 function pick(value, reframe = false) { $('field').value = value; const [k, f] = value.split(':'); show(state.surfaces[k], f, reframe); }
@@ -157,6 +157,7 @@ async function loadGeometry(promise) {
     const m = await api(`/geometry/${g.id}/mesh`);
     state.surfaces.geom = { points: dec(m.points, Float32Array), triangles: dec(m.triangles, Uint32Array), fields: {}, patch: dec(m.patch, Uint32Array), patchNames: m.patch_names };
     geomInfo(g); setFields(); pick('geom:patches', true);
+    { const wb = $('wingbox'); wb.replaceChildren(); const none = el('option', 'None (skin only)'); none.value = ''; wb.append(none); g.patches.filter((p) => p.type === 'wall').forEach((p) => wb.append(el('option', p.name))); }
     $('stress').disabled = true; $('aero').replaceChildren(); $('struct').replaceChildren(); $('setup-info').replaceChildren();
     setStatus(`Loaded ${g.name}: ${g.triangles.toLocaleString()} triangles.`, 0);
   } catch (e) { setStatus(`Geometry failed: ${e.message}`, 0, 'bad'); }
@@ -250,8 +251,8 @@ async function poll(jobId, onProgress) {
     await new Promise((r) => setTimeout(r, 1000));
   }
 }
-async function surfaceOf(jobId, display = false) {
-  const s = await api(`/jobs/${jobId}/surface${display ? '?mesh=display' : ''}`);
+async function surfaceOf(jobId, display = false, mesh = null) {
+  const s = await api(`/jobs/${jobId}/surface${mesh ? `?mesh=${mesh}` : display ? '?mesh=display' : ''}`);
   const out = { points: dec(s.points, Float32Array), triangles: dec(s.triangles, Uint32Array), fields: {} };
   Object.entries(s.fields).forEach(([k, v]) => { out.fields[k] = dec(v, Float32Array); });
   if (s.displacement) out.displacement = dec(s.displacement, Float32Array);
@@ -292,7 +293,7 @@ $('run').addEventListener('click', async () => {
     const j = await watch(id, (p) => setStatus(`${p.stage || p.state}: ${p.message || ''}`, p.progress));
     if (j.state !== 'done') throw new Error(j.error || j.state);
     aeroPanel(j.result, id);
-    state.surfaces.cfd = await surfaceOf(id, true); delete state.surfaces.stress;
+    state.surfaces.cfd = await surfaceOf(id, true); delete state.surfaces.stress; delete state.surfaces.internal;
     setFields(); pick('cfd:cp');
     $('stress').disabled = !state.geom.has_cad;
     setStatus(`Aerodynamics finished: Cd ${fmt(j.result.aero.Cd, 4)}, drag ${fmt(j.result.aero.drag, 1)} N.`, 1, 'ok');
@@ -304,24 +305,33 @@ $('cancel').addEventListener('click', () => { if (state.cfdJob) api(`/jobs/${sta
 $('stress').addEventListener('click', async () => {
   try {
     $('stress').disabled = true;
-    const { job_id: id } = await api('/stress', { json: { cfd_job_id: state.cfdJob, material: $('material').value, thickness_mm: num('thickness'), load_factor: num('loadfactor') || 1.5, total_mass: num('mass'), backend: $('backend').value, mapping: $('mapping').value } });
+    const req = { cfd_job_id: state.cfdJob, material: $('material').value, thickness_mm: num('thickness'), load_factor: num('loadfactor') || 1.5, total_mass: num('mass'), backend: $('backend').value, mapping: $('mapping').value };
+    if ($('material').value === 'custom') { req.material = 'AL7075-T6'; req.custom_material = { E: num('matE') * 1e9, nu: num('matNu'), yield_strength: num('matY') * 1e6, rho: num('matRho') }; }
+    if ($('support').value === 'root') req.root_plane = { axis: 'y', value: 0 };
+    if ($('wingbox').value) req.wing_box = { patch: $('wingbox').value, ribs: num('ribs') || 0, spars: $('spars').value.split(',').map(Number).filter((v) => v > 0 && v < 1), rib_thickness_mm: num('ribt'), spar_thickness_mm: num('spart') };
+    const { job_id: id } = await api('/stress', { json: req });
     const j = await poll(id, (p) => setStatus(`${p.stage || p.state}: ${p.message || ''}`, p.state === 'done' ? 1 : 0.5));
     if (j.state !== 'done') throw new Error(j.error || j.state);
     const s = j.result.stress, box = $('struct'); box.replaceChildren();
-    const sf = s.safety_factor_yield;
+    const sf = s.safety_factor;
     box.append(table([
       ['FE solver', `${s.backend}, ${s.elements.toLocaleString()} shell elements`],
-      ['Peak von Mises (99.9 % area)', `${fmt(s.von_mises_p999 / 1e6, 1)} MPa`], ['Single-element peak', `${fmt(s.max_von_mises / 1e6, 1)} MPa`],
+      ['Peak von Mises (99.9 % area, worst group)', `${fmt(s.peak_von_mises / 1e6, 1)} MPa (${s.governing_group})`], ['Single-element peak', `${fmt(s.max_von_mises / 1e6, 1)} MPa`],
       ['Yield safety factor', fmt(sf, 2)], ['Max deflection', `${fmt(1e3 * s.max_displacement, 2)} mm`],
-      ['Skin mass', `${fmt(s.skin_mass, 2)} kg`], ['Load mapping error', `${fmt(100 * s.loads[0].force_error, 2)} %`],
+      ['Structural mass', `${fmt(s.structural_mass, 2)} kg`],
+      ['Force conservation', `${fmt(100 * s.conservation.applied_error, 3)} % applied, ${fmt(100 * s.conservation.raw_error, 2)} % before correction`],
+      ...Object.entries(s.tip_deflection).map(([k, t]) => [`Tip deflection ${k} (dx, dy, dz)`, `${fmt(1e3 * t.dx, 1)}, ${fmt(1e3 * t.dy, 1)}, ${fmt(1e3 * t.dz, 1)} mm`]),
       ...(s.inertia_relief ? [['Load factor (z)', `${fmt(s.load_factor_g[2], 2)} g`]] : []),
     ]));
-    box.append(el('p', sf >= 1 ? 'Skin stays below yield at this load.' : 'Skin exceeds yield at this load.', sf >= 1 ? 'ok' : 'bad'));
+    box.append(table(Object.entries(s.groups).map(([n, g]) => [n, `${fmt(g.von_mises_p999 / 1e6, 1)}`, fmt(g.safety_factor, 2), fmt(g.mass, 2)]), ['Group', 'von Mises, MPa', 'SF', 'Mass, kg']));
+    box.append(el('p', sf >= 1 ? 'Structure stays below yield at this load.' : 'Structure exceeds yield at this load.', sf >= 1 ? 'ok' : 'bad'));
     (s.warnings || []).forEach((w) => box.append(el('p', w, 'warn')));
     box.append(exportLinks(id, j.result.fields));
     const surf = await surfaceOf(id);
     const size = Math.hypot(state.geom.length, state.geom.span, state.geom.height);
     surf.deformUnit = s.max_displacement > 0 ? (0.1 * size / s.max_displacement) / 100 : 0;   // slider 100 = 10 % of size
+    delete state.surfaces.internal;
+    if (req.wing_box) { try { const inner = await surfaceOf(id, false, 'internal'); inner.deformUnit = surf.deformUnit; state.surfaces.internal = inner; } catch (e) { /* no members */ } }
     state.surfaces.stress = surf; setFields(); pick('stress:von_mises');
     setStatus(`Stress finished: yield safety factor ${fmt(sf, 2)}.`, 1, sf >= 1 ? 'ok' : 'bad');
   } catch (e) { setStatus(`Stress failed: ${e.message.split('\n')[0]}`, null, 'bad'); }
@@ -335,6 +345,8 @@ $('stress').addEventListener('click', async () => {
     const of = s.openfoam.mode === 'none' ? 'OpenFOAM not found: panel fallback is used' : `OpenFOAM: ${s.openfoam.mode}`;
     $('env').textContent = `${of}. CalculiX: ${s.calculix || 'not found (built-in FE)'}.`;
     Object.keys(s.materials).forEach((m) => $('material').append(el('option', m)));
+    { const o = el('option', 'Custom (E, ν, σy, ρ)'); o.value = 'custom'; $('material').append(o); }
+    $('material').addEventListener('change', () => { $('custom-mat').hidden = $('material').value !== 'custom'; });
     state.presets = await api('/presets');
     Object.keys(state.presets).forEach((k) => { const o = el('option', k.replaceAll('_', ' ')); o.value = k; o.title = state.presets[k].description; $('envelope').append(o); });
     $('procs').value = Math.max(1, Math.min(s.cpus || 1, 8));

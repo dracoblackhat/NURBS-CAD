@@ -44,7 +44,7 @@ def promote_to_quadratic(nodes: np.ndarray, tris: np.ndarray):
     return allnodes, tri6, sub
 
 
-def write_deck(path, nodes, tri6, thickness, E, nu, rho, forces, fixed_nodes):
+def write_deck(path, nodes, tri6, thickness, E, nu, rho, forces, fixed_nodes, ties=None):
     with open(path, "w") as f:
         f.write("*HEADING\naero_structural skin model (SI units)\n*NODE, NSET=NALL\n")
         for i, p in enumerate(nodes, 1):
@@ -60,9 +60,23 @@ def write_deck(path, nodes, tri6, thickness, E, nu, rho, forces, fixed_nodes):
             for k in range(0, len(ids), 12):
                 f.write(", ".join(map(str, ids[k:k + 12])) + ",\n")
             f.write(f"*SHELL SECTION, ELSET=T{g}, MATERIAL=SKIN\n{t:.9e}\n")
+        tied = set()
+        if ties is not None and len(ties[0]):
+            # member edge nodes follow the skin point under them (translations)
+            tied = set(int(x) for x in ties[0])
+            for s_, ms, ws in zip(ties[0], ties[1], ties[2]):
+                terms = [(int(m_), float(w_)) for m_, w_ in zip(ms, ws) if abs(w_) > 1e-9]
+                for d in (1, 2, 3):
+                    f.write(f"*EQUATION\n{len(terms) + 1}\n")
+                    line = [f"{int(s_) + 1},{d},1.0"] + [f"{m_ + 1},{d},{-w_:.9e}" for m_, w_ in terms]
+                    for k in range(0, len(line), 4):
+                        f.write(",".join(line[k:k + 4]) + ("," if k + 4 < len(line) else "") + "\n")
         f.write("*BOUNDARY\n")
         for n in np.asarray(fixed_nodes, int) + 1:
-            f.write(f"{n}, 1, 6\n")
+            if n - 1 in tied:
+                f.write(f"{n}, 4, 6\n")
+            else:
+                f.write(f"{n}, 1, 6\n")
         f.write("*STEP\n*STATIC\n*CLOAD\n")
         for n in np.nonzero(np.any(forces != 0, axis=1))[0]:
             for d in range(3):
@@ -129,7 +143,7 @@ def surface_von_mises(stress):
 
 
 def solve(nodes, tri6, thickness, E, nu, rho, forces, fixed_nodes, workdir: str | None = None,
-          timeout: float = 3600.0, threads: int | None = None):
+          timeout: float = 3600.0, threads: int | None = None, ties=None):
     """Run ccx.  Returns (displacement (n, 3), von Mises worst fibre (ne,), von Mises mid-surface (ne,))."""
     exe = find_ccx()
     if exe is None:
@@ -140,7 +154,7 @@ def solve(nodes, tri6, thickness, E, nu, rho, forces, fixed_nodes, workdir: str 
         workdir = tmp.name
     os.makedirs(workdir, exist_ok=True)
     try:
-        write_deck(os.path.join(workdir, "skin.inp"), nodes, tri6, thickness, E, nu, rho, forces, fixed_nodes)
+        write_deck(os.path.join(workdir, "skin.inp"), nodes, tri6, thickness, E, nu, rho, forces, fixed_nodes, ties)
         env = dict(os.environ, OMP_NUM_THREADS=str(threads or os.cpu_count() or 1))
         with open(os.path.join(workdir, "ccx.log"), "w") as log:
             rc = subprocess.run([exe, "-i", "skin"], cwd=workdir, stdout=log, stderr=subprocess.STDOUT,

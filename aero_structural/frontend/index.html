@@ -65,7 +65,7 @@
   </section>
 
   <section>
-    <h2>4 Skin stress</h2>
+    <h2>4 Airframe stress (one-way FSI)</h2>
     <div class="row two">
       <label>Material<select id="material"></select></label>
       <label>Skin thickness, mm<input id="thickness" type="number" step="0.1" value="1.5" min="0.05"></label>
@@ -73,6 +73,18 @@
       <label>All-up mass, kg<input id="mass" type="number" step="any" placeholder="skin only"></label>
       <label>FE solver<select id="backend"><option value="auto">Auto</option><option value="calculix">CalculiX</option><option value="internal">Built-in</option></select></label>
       <label>Load mapping<select id="mapping"><option value="nearest">Nearest (KD-tree)</option><option value="rbf">RBF</option></select></label>
+      <label>Support<select id="support"><option value="free">Free flight (inertia relief)</option><option value="root">Clamp at y = 0</option></select></label>
+      <label>Wing box<select id="wingbox"><option value="">None (skin only)</option></select></label>
+      <label>Ribs per side<input id="ribs" type="number" step="1" value="6" min="0" max="60"></label>
+      <label>Spars, chord fractions<input id="spars" type="text" value="0.25, 0.65"></label>
+      <label>Rib thickness, mm<input id="ribt" type="number" step="0.1" value="1.5" min="0.05"></label>
+      <label>Spar thickness, mm<input id="spart" type="number" step="0.1" value="2.5" min="0.05"></label>
+    </div>
+    <div class="row two" id="custom-mat" hidden>
+      <label>E, GPa<input id="matE" type="number" step="any" value="70"></label>
+      <label>Poisson ratio<input id="matNu" type="number" step="0.01" value="0.33"></label>
+      <label>Yield, MPa<input id="matY" type="number" step="any" value="300"></label>
+      <label>Density, kg/m³<input id="matRho" type="number" step="any" value="2700"></label>
     </div>
     <div class="row buttons"><button id="stress" disabled>Run stress</button></div>
   </section>

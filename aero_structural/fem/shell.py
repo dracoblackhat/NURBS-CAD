@@ -167,7 +167,30 @@ class ShellModel:
         return Phi
 
     # -- solve ---------------------------------------------------------------------
-    def solve(self, f, fixed_dofs=None, inertia_relief=False, mass_factor=1.0):
+    def tie_matrix(self, ties):
+        """Sparse T with u = T q for tied nodes: translations of each slave node are the weighted mean of
+        its three master nodes.  Returns (T, kept dof indices)."""
+        n = 6 * len(self.nodes)
+        slaves, masters, weights = ties[0], ties[1], ties[2]
+        sd = (6 * np.asarray(slaves)[:, None] + np.arange(3)).ravel()
+        keep = np.setdiff1d(np.arange(n), sd)
+        col = np.full(n, -1, np.int64)
+        col[keep] = np.arange(len(keep))
+        rows = [keep]
+        cols = [np.arange(len(keep))]
+        vals = [np.ones(len(keep))]
+        for d in range(3):
+            r = np.repeat(6 * np.asarray(slaves) + d, 3)
+            cc = col[(6 * np.asarray(masters) + d).ravel()]
+            if np.any(cc < 0):
+                raise ValueError("a tie master is itself tied")
+            rows.append(r)
+            cols.append(cc)
+            vals.append(np.asarray(weights, float).ravel())
+        T = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n, len(keep)))
+        return T, keep
+
+    def solve(self, f, fixed_dofs=None, inertia_relief=False, mass_factor=1.0, ties=None):
         """Static solve.  ``f`` is (ndof,).  Returns (u, info).
 
         With ``inertia_relief`` the unbalanced load is reacted by rigid-body
@@ -177,6 +200,8 @@ class ShellModel:
         K = self.stiffness()
         n = K.shape[0]
         info = {}
+        if ties is not None and len(ties[0]):
+            return self._solve_tied(K, f, fixed_dofs, inertia_relief, mass_factor, ties)
         if inertia_relief:
             m = self.lumped_mass(mass_factor)
             Phi = self.rigid_modes(self.centre_of_mass(m))
@@ -204,6 +229,45 @@ class ShellModel:
         r = K @ u - f
         info["reaction"] = r
         info["fixed"] = fixed
+        return u, info
+
+    def _solve_tied(self, K, f, fixed_dofs, inertia_relief, mass_factor, ties):
+        """Static solve with tie constraints by elimination: K_r = T' K T."""
+        n = K.shape[0]
+        T, keep = self.tie_matrix(ties)
+        Kr = (T.T @ K @ T).tocsr()
+        info = {}
+        col = np.full(n, -1, np.int64)
+        col[keep] = np.arange(len(keep))
+        if inertia_relief:
+            m = self.lumped_mass(mass_factor)
+            Phi = self.rigid_modes(self.centre_of_mass(m))
+            MPhi = m[:, None] * Phi
+            acc = np.linalg.solve(Phi.T @ MPhi, Phi.T @ f)
+            fb = f - MPhi @ acc
+            skin_like = np.setdiff1d(np.arange(len(self.nodes)), np.asarray(ties[0]))
+            anchor = int(skin_like[np.argmin(np.linalg.norm(self.nodes[skin_like] - self.nodes.mean(0), axis=1))])
+            fixed = col[6 * anchor + np.arange(6)]
+            free = np.setdiff1d(np.arange(len(keep)), fixed)
+            q = np.zeros(len(keep))
+            q[free] = _factor(Kr[free][:, free]).solve((T.T @ fb)[free])
+            u = T @ q
+            u -= Phi @ np.linalg.solve(Phi.T @ MPhi, MPhi.T @ u)
+            info.update(acceleration=acc[:3], angular_acceleration=acc[3:], balanced_load=fb)
+            return u, info
+        fixed = np.unique(np.asarray(fixed_dofs if fixed_dofs is not None else [], int))
+        fixed = col[fixed]
+        fixed = fixed[fixed >= 0]
+        if len(fixed) == 0:
+            raise ValueError("no supports: fix some nodes or use inertia relief")
+        free = np.setdiff1d(np.arange(len(keep)), fixed)
+        q = np.zeros(len(keep))
+        q[free] = _factor(Kr[free][:, free].tocsc()).solve((T.T @ f)[free])
+        u = T @ q
+        r = np.zeros(n)
+        r[keep[fixed]] = (Kr @ q - T.T @ f)[fixed]
+        info["reaction"] = r
+        info["fixed"] = keep[fixed]
         return u, info
 
     # -- recovery --------------------------------------------------------------------

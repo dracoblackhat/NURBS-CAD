@@ -442,6 +442,23 @@ def test_api_fallback_flow(tmp_path, monkeypatch):
     assert sj["state"] == "done", sj["error"]
     assert sj["result"]["stress"]["safety_factor_yield"] > 0
     assert client.get(f"/api/aero/jobs/{sid}/export/von_mises.glb").content[:4] == b"glTF"
+    fid = client.post("/api/aero/fsi", json={
+        "cfd_job_id": jid, "thickness_mm": 1.5, "mesh_size_mm": 30, "backend": "internal", "load_factor": 2.0,
+        "custom_material": {"E": 110e9, "nu": 0.31, "yield_strength": 800e6, "rho": 4400},
+        "hardpoints": [{"point": [0.5 * g["length"], 0.0, 0.0], "radius": 0.3 * g["length"], "name": "lug"}],
+    }).json()["job_id"]
+    assert "event: end" in client.get(f"/api/aero/jobs/{fid}/stream").text
+    fj = client.get(f"/api/aero/jobs/{fid}").json()
+    assert fj["state"] == "done", fj["error"]
+    fs = fj["result"]["stress"]
+    assert fs["material"]["E"] == 110e9 and fs["conservation"]["ok"] and fs["conservation"]["applied_error"] < 1e-6
+    assert fs["supports"]["hardpoints"][0]["name"] == "lug" and not fs["supports"]["free_flight"]
+    assert fs["safety_factor"] > 0 and {"dx", "dy", "dz"} <= set(fs["max_skin_deflection"])
+    assert {"deformed", "safety_factor", "von_mises", "displacement"} <= set(fj["result"]["fields"])
+    assert client.get(f"/api/aero/jobs/{fid}/export/deformed.glb").content[:4] == b"glTF"
+    assert "safety_factor" in client.get(f"/api/aero/jobs/{fid}/surface").json()["fields"]
+    bad = client.post("/api/aero/fsi", json={"cfd_job_id": jid, "wing_box": {"patch": "wing"}})
+    assert bad.status_code == 422
     assert client.get("/aero/").status_code == 200
 
 
@@ -611,3 +628,112 @@ def test_post_aero_breakdown_and_contours(tmp_path):
     hs = {kk: (vv[half] if isinstance(vv, np.ndarray) and len(vv) == len(area) else vv) for kk, vv in surf.items()}
     wf = post_aero.wall_forces(hs, cond.u_inf, q, symmetry=True)
     assert wf["total"]["drag_viscous"] == pytest.approx(tau0 * area[np.abs(cen[:, 1]) > 1e-9].sum(), rel=1e-9)
+
+
+# ----------------------------------------------------------------------------------------------
+# spec section 4: one-way FSI stress and deflection (aero_structural/fsi_stress.py)
+# ----------------------------------------------------------------------------------------------
+def _box_beam():
+    import cadquery as cq
+    from aero_structural import load_geometry
+    return load_geometry(cq.Workplane("XY").box(200, 1200, 60).translate((0, 600, 0)), forward=(-1, 0, 0))
+
+
+@pytest.mark.parametrize("backend", ["internal", "calculix"])
+def test_fsi_box_beam_with_shear_web(backend):
+    """Cantilever box beam, tip load: skin alone and with a tied internal web, against beam theory."""
+    from aero_structural.fsi_stress import AirframeStructure, FSIStress
+    if backend == "calculix" and not HAVE_CCX:
+        pytest.skip("CalculiX (ccx) not installed")
+    geom = _box_beam()
+    L, b, h, t, tw, E, P = 1.2, 0.2, 0.06, 0.001, 0.010, 70e9, 200.0
+    mat = {"E": E, "nu": 0.3, "sigma_y": 300e6, "rho": 2700.0}
+    got = {}
+    for web in (False, True):
+        structure = None
+        if web:
+            structure = AirframeStructure(geom)
+            m = structure.add_spar((0.0, 0.0), (0.0, L), tw)
+            assert m.kind == "spar" and m.area == pytest.approx(L * h, rel=1e-6)
+        fsi = FSIStress(geom, structure, mat, t, mesh_size=0.02, backend=backend)
+        assert fsi.material.yield_strength == 300e6 and fsi.material.E == E
+        assert fsi.fix_root(("y", 0.0)) > 10
+        st = fsi.study
+        tip = np.abs(st.nodes[:, 1] - L) < 1e-6
+        if web:
+            assert fsi.tie_info["tied_nodes"] > 50 and fsi.tie_info["max_gap"] < 1e-9
+            tip &= ~np.isin(np.arange(len(st.nodes)), st.ties[0])
+        st.F[tip, 2] += P / tip.sum()
+        res = fsi.solve()
+        inertia = 2 * b * t * (h / 2) ** 2 + 2 * t * h ** 3 / 12 + (tw * h ** 3 / 12 if web else 0.0)
+        shear_area = 2 * h * t + (h * tw if web else 0.0)
+        beam = P * L ** 3 / (3 * E * inertia) + P * L / (E / 2.6 * shear_area)
+        dz = res.summary["tip_deflection"]["right"]["dz"]
+        # linear triangles make a 3-element-deep web about 6 % too stiff in bending; S6 is within 1 %
+        assert dz == pytest.approx(beam, rel=0.08 if backend == "internal" else 0.02)
+        assert res.summary["reaction_force"][2] == pytest.approx(-P, rel=1e-6)
+        assert res.safety_factor.min() == pytest.approx(300e6 / res.von_mises.max(), rel=1e-9)
+        assert res.summary["groups"]["skin"]["von_mises_p999"] > P * L * (h / 2) / inertia * 0.8
+        got[web] = dz
+        if web:
+            assert set(res.summary["groups"]) == {"skin", "spars"} and res.summary["members"][0]["name"] == "spar"
+            assert res.summary["structural_mass"] == pytest.approx(2700 * (geom.wetted_area * t + L * h * tw), rel=0.01)
+    assert got[True] < 0.75 * got[False]
+
+
+def test_fsi_load_transfer_supports_and_export(tmp_path):
+    from aero_structural.fsi_stress import AirframeStructure, FSIStress, make_material
+    geom = load_sample("uav")
+    structure = AirframeStructure(geom)
+    made = structure.wing_box("wing", ribs=3, spars=(0.3,), rib_thickness=0.001, spar_thickness=0.002)
+    assert sum(m.kind == "rib" for m in made) == 6 and sum(m.kind == "spar" for m in made) >= 2
+    with pytest.raises(ValueError):
+        structure.add_rib(y=50.0, thickness=0.001)                       # outside the airframe
+    cond = FlightCondition(velocity=60.0, altitude=1000.0, alpha=4.0)
+    load = SurfaceLoad.from_function(geom, lambda x, n: 3000.0 * n[:, 2] + 40.0 * (x[:, 0] - 1.0))
+    fsi = FSIStress(geom, structure, "AL2024-T3", 0.0012, mesh_size=0.04, backend="internal")
+    assert fsi.study.skin.sum() > 0 and (fsi.group > 0).sum() > 50
+    n_hp = fsi.add_hardpoint((float(geom.bbox[0][0] + 0.45 * (geom.bbox[1][0] - geom.bbox[0][0])), 0.0, 0.0), 0.12, "pylon")
+    assert n_hp > 3
+    c = fsi.apply_cfd(load, load_factor=2.0)
+    assert c["ok"] and c["applied_error"] < 1e-9 and c["applied_moment_error"] < 1e-9 and c["raw_error"] < 0.1
+    assert c["loaded_fraction"] > 0.97 and np.allclose(c["applied_force"], c["cfd_force"], atol=1e-6)
+    assert np.allclose(fsi.study.F[np.unique(fsi.study.tris[fsi.group > 0])][~np.isin(
+        np.unique(fsi.study.tris[fsi.group > 0]), np.unique(fsi.study.tris[fsi.group == 0]))], 0.0)   # members unloaded
+    res = fsi.solve()
+    s = res.summary
+    assert np.allclose(s["reaction_force"], -np.array(c["cfd_force"]), rtol=1e-5, atol=1e-3)
+    assert s["supports"]["hardpoints"][0]["name"] == "pylon" and not s["supports"]["free_flight"]
+    assert set(s["groups"]) == {"skin", "ribs", "spars"} and s["safety_factor"] > 0
+    tips = s["tip_deflection"]
+    assert set(tips) == {"right", "left"} and tips["right"]["dz"] == pytest.approx(tips["left"]["dz"], rel=0.1)
+    assert abs(tips["right"]["dz"]) > 1e-4 and abs(tips["right"]["y"]) > 1.0
+    files = fsi.export(res, str(tmp_path))
+    assert {"von_mises", "safety_factor", "displacement", "deformed", "internal", "json"} <= set(files)
+    assert all(open(files[k], "rb").read(4) == b"glTF" for k in ("von_mises", "safety_factor", "deformed", "internal"))
+    doc = json.load(open(files["json"]))
+    assert doc["meta"]["deformation_scale"] >= 1.0 and len(doc["displacement_vectors"]) == len(res.nodes)
+    assert len(doc["meta"]["group"]) == len(res.tris) and doc["meta"]["summary"]["conservation"]["ok"]
+    assert not np.allclose(res.deformed(10.0), res.nodes)
+    with pytest.raises(ValueError):
+        make_material(E=70e9, rho=2700.0)                                # yield strength missing
+    assert make_material({"E": 70e9, "sigma_y": 250e6, "rho": 2700.0}).nu == 0.33
+
+
+def test_assembly_ribs_and_spars_are_internal_structure():
+    import cadquery as cq
+    from aero_structural import load_geometry
+    from aero_structural.fsi_stress import AirframeStructure
+    assy = cq.Assembly(name="panel")
+    assy.add(cq.Workplane().box(300, 1000, 40), name="wing")
+    assy.add(cq.Workplane().box(280, 2, 60).translate((0, 200, 0)), name="rib_1")          # 2 mm plate, oversize
+    assy.add(cq.Workplane().box(3, 900, 60), name="Spar front")
+    geom = load_geometry(assy)
+    assert geom.patch_names == ["wing"] and [i["name"] for i in geom.internal] == ["rib_1", "Spar_front"]
+    assert geom.is_closed() and geom.wetted_area == pytest.approx(2 * (0.3 * 1.0 + 0.3 * 0.04 + 1.0 * 0.04), rel=1e-6)
+    s = AirframeStructure(geom)
+    rib, spar = s.members
+    assert rib.kind == "rib" and rib.thickness == pytest.approx(0.002, rel=1e-6)
+    assert rib.area == pytest.approx(0.28 * 0.04, rel=1e-6)                                # trimmed to the skin
+    assert spar.kind == "spar" and spar.thickness == pytest.approx(0.003, rel=1e-6)
+    assert spar.area == pytest.approx(0.9 * 0.04, rel=1e-6)

@@ -197,6 +197,23 @@ class AeroStructuralStudy:
             displacement=result.displacement)["displacement"]})
         return out
 
+    def fsi(self, material="AL7075-T6", skin_thickness: float = 0.0015, structure=None, load_factor: float = 1.5,
+            root_plane=None, hardpoints=(), total_mass: float | None = None, mesh_size: float | None = None,
+            backend: str = "auto", mapping: str = "nearest", wing_box: dict | None = None, outdir: str | None = None):
+        """One-way FSI stress and deflection under this study's CFD load (:mod:`aero_structural.fsi_stress`).
+
+        ``structure``: an ``AirframeStructure``; or ``wing_box`` = keyword arguments of
+        ``AirframeStructure.wing_box``.  Rib / spar bodies of the CAD assembly are always included.
+        Returns ``(FSIResult, exported files)``."""
+        from . import fsi_stress
+        if structure is None and (wing_box is not None or self.geom.internal):
+            structure = fsi_stress.AirframeStructure(self.geom)
+            if wing_box is not None:
+                structure.wing_box(**wing_box)
+        outdir = outdir or os.path.join(self.workdir, "fsi")
+        return fsi_stress.run_fsi(self.geom, self.surface_load(), material, skin_thickness, structure, load_factor,
+                                  root_plane, hardpoints, total_mass, mesh_size, backend, mapping, outdir=outdir)
+
     def sweep(self, alphas, callback=None) -> list:
         """Angle-of-attack sweep on the mesh of this study (which must have been run)."""
         out = []
