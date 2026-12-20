@@ -425,6 +425,15 @@ def test_api_fallback_flow(tmp_path, monkeypatch):
     surf = client.get(f"/api/aero/jobs/{jid}/surface").json()
     assert {"cp", "mach", "wall_shear"} <= set(surf["fields"])
     assert client.get(f"/api/aero/jobs/{jid}/export/cp.glb").content[:4] == b"glTF"
+    rep = client.get(f"/api/aero/jobs/{jid}/report").json()
+    assert rep == job["result"]["report"] and rep["source"] == "panel"
+    assert rep["drag"] == pytest.approx(rep["CD"] * rep["q"] * rep["S_ref"])
+    assert rep["CD_pressure"] + rep["CD_viscous"] == pytest.approx(rep["CD"], rel=1e-6)
+    assert [c["name"] for c in rep["components"]] == ["fuselage", "nozzle"]
+    disp = client.get(f"/api/aero/jobs/{jid}/surface?mesh=display").json()
+    assert {"cp", "mach", "cf", "cf_x"} <= set(disp["fields"])
+    assert client.get(f"/api/aero/jobs/{jid}/export/display_cf.glb").content[:4] == b"glTF"
+    assert "report" in client.get(f"/api/aero/jobs/{jid}/export/display_fields.json").json()["meta"]
     assert client.get(f"/api/aero/jobs/{jid}/export/nope.glb").status_code == 404
     sid = client.post("/api/aero/stress", json={"cfd_job_id": jid, "material": "AL2024-T3", "thickness_mm": 1.5,
                                                 "mesh_size_mm": 30, "backend": "internal"}).json()["job_id"]
@@ -452,6 +461,14 @@ def test_openfoam_body_drag_and_loads(body, tmp_path):
     integ = post.integrate_surface(surf, aero["reference"]["cofr"])
     forces = post.read_forces(study.case_dir)
     assert integ["total"] == pytest.approx(forces["total"][-1], rel=2e-3, abs=1e-3 * abs(forces["total"][-1]).max())
+    rep = study.report()
+    assert rep.component_source == "force_objects" and rep.drag == pytest.approx(aero["drag"], rel=1e-6)
+    assert abs(rep.closure["drag"]) < 5e-3 and rep.closure["component_drag_max"] < 0.03
+    assert rep.drag_pressure + rep.drag_viscous == pytest.approx(rep.drag, rel=1e-3)
+    assert sum(c.drag_share for c in rep.components) == pytest.approx(1.0, rel=1e-3)
+    assert rep.drag_viscous > 0 and 0.2 < rep.mach_max < 0.5 and rep.wave_drag_onset is False
+    ex = study.export_aero()
+    assert all(os.path.getsize(ex[k]) > 1000 for k in ("display_cp", "display_mach", "display_cf", "display_cf_x"))
     res = study.stress("AL7075-T6", 0.001, mesh_size=0.03, backend="internal")
     assert res.summary["loads"][0]["loaded_fraction"] > 0.99
     assert res.summary["applied_force"][0] == pytest.approx(1.5 * aero["drag"], rel=0.02)
@@ -542,3 +559,55 @@ def test_async_run_telemetry_and_cancel(tmp_path):
     assert {"mesh", "solve"} <= {e["stage"] for e in seen if e["type"] == "stage"}
     left = subprocess.run(["pgrep", "-f", f"-case {case}"], capture_output=True, text=True).stdout
     assert not left.strip()
+
+
+# ----------------------------------------------------------------------------------------------
+# spec section 3: drag breakdown and post-processing (aero_structural/post_aero.py)
+# ----------------------------------------------------------------------------------------------
+def test_post_aero_breakdown_and_contours(tmp_path):
+    import cadquery as cq
+    from aero_structural import load_geometry, post_aero
+    geom = load_geometry({"wing": cq.Workplane().box(200, 900, 20), "fuselage": cq.Workplane().box(1000, 100, 100)})
+    volume = (200 * 900 * 20 + 1000 * 100 * 100 - 200 * 100 * 20) * 1e-9
+    cond = FlightCondition(mach=0.5, altitude=5000.0, alpha=0.0)
+    q, k, tau0, s_ref = cond.q, -4000.0, 12.0, 0.18
+    v = geom.vertices[geom.triangles]
+    cen = v.mean(1)
+    nrm = 0.5 * np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])           # outward
+    area = np.linalg.norm(nrm, axis=1)
+    p = k * (cen[:, 0] - cen[:, 0].min())                                # linear in x: force = -grad(p) * volume
+    surf = {"points": geom.vertices, "triangles": geom.triangles, "tri_cell": np.arange(len(area)), "centres": cen,
+            "area_vectors": -nrm, "areas": area, "p": p, "tau": np.tile([tau0, 0.0, 0.0], (len(area), 1)),
+            "cp": p / q, "q": q}
+    dp, dv = -k * volume, tau0 * area.sum()
+    summary = {"Cd": (dp + dv) / (q * s_ref), "Cl": 0.02, "CmPitch": -0.01, "solver": "synthetic"}
+    rep = post_aero.build_report(summary, surf, cond.to_dict(), {"area": s_ref, "length": 0.2, "span": 0.9}, geom)
+    assert rep.drag_pressure == pytest.approx(dp, rel=1e-6) and rep.drag_viscous == pytest.approx(dv, rel=1e-9)
+    assert rep.CD == pytest.approx(rep.CD_pressure + rep.CD_viscous) and abs(rep.closure["drag"]) < 1e-9
+    assert rep.lift == pytest.approx(0.02 * q * s_ref) and rep.L_over_D == pytest.approx(0.02 / rep.CD)
+    assert rep.Cm == -0.01 and rep.component_source == "wall_fields"
+    areas = geom.patch_areas()
+    comp = {c.name: c for c in rep.components}
+    assert set(comp) == {"wing", "fuselage"}
+    for n, c in comp.items():
+        assert c.wetted_area == pytest.approx(areas[n], rel=1e-9)
+        assert c.drag_viscous == pytest.approx(tau0 * areas[n], rel=1e-9) and c.mean_cf == pytest.approx(tau0 / q)
+    assert sum(c.drag for c in rep.components) == pytest.approx(rep.drag, rel=1e-9)
+    assert "CD,p" in rep.table() and "fuselage" in rep.table()
+    # critical Cp at M 0.5 is -2.133 (isentropic); nothing supersonic here
+    assert rep.critical_cp == pytest.approx(-2.133, abs=2e-3) and rep.wave_drag_onset is False
+
+    disp = post_aero.display_fields(surf, geom, cond.to_dict())
+    assert len(disp["fields"]["cp"]) == len(geom.vertices)
+    assert np.allclose(disp["fields"]["cf"], tau0 / q) and np.allclose(disp["fields"]["cf_x"], tau0 / q)
+    assert disp["fields"]["cp"].min() >= surf["cp"].min() - 1e-12 and disp["fields"]["cp"].max() <= 1e-12
+    out = post_aero.export_contours(str(tmp_path), surf, geom, cond.to_dict(), report=rep)
+    assert open(out["cp"], "rb").read(4) == b"glTF" and {"cp", "mach", "cf", "cf_x", "json"} <= set(out)
+    doc = json.load(open(out["json"]))
+    assert doc["location"] == "vertex" and doc["meta"]["patch_names"] == geom.patch_names
+    assert doc["meta"]["report"]["CD"] == pytest.approx(rep.CD)
+    # a half model gives the same full-vehicle numbers
+    half = cen[:, 1] > 1e-9
+    hs = {kk: (vv[half] if isinstance(vv, np.ndarray) and len(vv) == len(area) else vv) for kk, vv in surf.items()}
+    wf = post_aero.wall_forces(hs, cond.u_inf, q, symmetry=True)
+    assert wf["total"]["drag_viscous"] == pytest.approx(tau0 * area[np.abs(cen[:, 1]) > 1e-9].sum(), rel=1e-9)

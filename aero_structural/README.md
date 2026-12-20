@@ -37,6 +37,7 @@ Mount in the platform app with `app.include_router(aero_structural.api.router)` 
 | `conditions.py`, `atmosphere.py` | ISA atmosphere, wind axes, Reynolds number, wall spacing |
 | `geometry.py` | STEP / IGES / BREP / STL import, tagged patches, patch exchange format, reference areas |
 | `openfoam_runner.py` | section 2 entry point: `generate_case`, async `OpenFOAMRun` / `run_case` with live residuals and CL, CD, Cm, cancellation |
+| `post_aero.py` | section 3: `aero_report` (L, D, CL, CD, L/D, Cm, CD,p / CD,v, per-component drag) and Cp, local Mach, skin-friction contours on the display mesh |
 | `openfoam/case.py` | case writer (blockMesh, snappyHexMesh, fields, numerics, function objects) |
 | `openfoam/runner.py` | subprocess orchestration, residual streaming, native / bashrc / Docker |
 | `openfoam/post.py` | coefficients, per-patch forces, residuals, sampled surface |
@@ -65,6 +66,26 @@ patch; names are sanitised (`Vertical Fin #1` gives `Vertical_Fin_1`). Bodies ar
 `constant/triSurface/airframe.stl`, one `solid` per patch. Coefficients are read from the `forceCoeffs`
 output as it is written and paired with the residuals of the same iteration. The same records feed the
 `/api/aero/jobs/{id}/stream` events and the page.
+
+## Drag breakdown and contours
+
+```python
+from aero_structural import aero_report
+rep = aero_report("case", geometry)      # or study.report() after study.run_cfd()
+print(rep.table())                        # rep.model_dump() is what /api/aero/jobs/{id}/report returns
+```
+
+Totals come from the `forceCoeffs` / `forces` function objects (mean over the last 20 % of iterations).
+The wall fields `p` and `wallShearStress` are integrated separately and compared with them in
+`rep.closure` (0.02 % of drag on the sample UAV). `CD_pressure` is form + lift-induced + wave drag together:
+wall data cannot split these. `wave_drag_onset`, `mach_max` and `critical_cp` say whether the surface
+flow is supersonic anywhere. Components are the tagged patches.
+
+`study.export_aero()` also writes `display_cp.glb`, `display_mach.glb`, `display_cf.glb`, `display_cf_x.glb`
+(vertex colours on the CAD display mesh, inverse-distance blend of the 4 nearest CFD wall faces) and
+`display_fields.json` (raw per-vertex values, patch index per triangle, the report). Local Mach is the
+isentropic edge Mach number from the wall pressure, not valid behind strong shocks. `cf_x` is the
+streamwise skin friction; negative means reversed wall flow (separation).
 
 ## Solver selection
 

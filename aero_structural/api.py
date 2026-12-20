@@ -265,8 +265,10 @@ def run(body: SetupIn):
             job.update(stage=stage, message=msg,
                        progress=0.25 * frac if stage == "mesh" else 0.25 + 0.75 * frac if stage == "solve" else 1.0)
         aero = study.run_cfd(callback=cb, on_iteration=job["stream"].append, solver=solver)
+        report = study.report().model_dump()
         job["exports"] = study.export_aero()
-        return {"aero": aero, "history": study.history(), "fields": [k for k in job["exports"] if k != "json"],
+        return {"aero": aero, "report": report, "history": study.history(),
+                "fields": [k for k in job["exports"] if not k.endswith("json")],
                 "spec": body.spec.model_dump(),
                 "case": {**{k: meta[k] for k in ("domain", "layers", "reynolds", "estimated_cells", "condition")},
                          "solver": aero["solver"], "symmetry": study.half_model}}
@@ -348,10 +350,11 @@ def job_export(jid: str, name: str):
     ex = j.get("exports")
     if j["state"] != "done" or not ex:
         raise HTTPException(409, "job not finished")
-    key = "json" if name == "fields.json" else name[:-4] if name.endswith(".glb") else None
+    key = {"fields.json": "json", "display_fields.json": "display_json"}.get(name) or (
+        name[:-4] if name.endswith(".glb") else None)
     if key not in ex:
-        raise HTTPException(404, f"available: {[k + '.glb' for k in ex if k != 'json'] + ['fields.json']}")
-    return FileResponse(ex[key], media_type="application/json" if key == "json" else "model/gltf-binary",
+        raise HTTPException(404, f"available: {[k + '.glb' for k in ex if not k.endswith('json')] + ['fields.json', 'display_fields.json']}")
+    return FileResponse(ex[key], media_type="application/json" if key.endswith("json") else "model/gltf-binary",
                         filename=f"{j['kind']}_{name}")
 
 
@@ -365,12 +368,27 @@ def job_cancel(jid: str):
     return {"state": j["state"]}
 
 
+@router.get("/jobs/{jid}/report")
+def job_report(jid: str):
+    """Drag breakdown of a CFD job: L, D, CL, CD, L/D, Cm, pressure / viscous split, per component."""
+    j = _job(jid)
+    if j["state"] != "done" or j["kind"] != "cfd":
+        raise HTTPException(409, "no finished CFD job")
+    return j["result"]["report"]
+
+
 @router.get("/jobs/{jid}/surface")
-def job_surface(jid: str):
-    """Pressure coefficient (CFD jobs) or von Mises stress (stress jobs) on the surface."""
+def job_surface(jid: str, mesh: str = "cfd"):
+    """Surface fields per triangle.  CFD jobs: ``mesh=cfd`` (wall faces of the CFD mesh) or
+    ``mesh=display`` (CAD display mesh: cp, mach, cf, cf_x).  Stress jobs: von Mises stress."""
     j = _job(jid)
     if j["state"] != "done":
         raise HTTPException(409, "job not finished")
+    if j["kind"] == "cfd" and mesh == "display":
+        d = j["study"].display_surface()
+        tris = np.asarray(d["triangles"])
+        return {"points": _b64(d["points"], "<f4"), "triangles": _b64(tris, "<u4"),
+                "fields": {k: _b64(np.asarray(v)[tris].mean(1), "<f4") for k, v in d["fields"].items()}}
     if j["kind"] == "cfd":
         from . import export
         study = j["study"]

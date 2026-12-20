@@ -143,6 +143,23 @@ class AeroStructuralStudy:
             return self._surface
         return post.read_surface(self.case_dir)
 
+    def report(self):
+        """Lift, drag, L/D, Cm, pressure / viscous split and per-component drag (:mod:`aero_structural.post_aero`)."""
+        from . import post_aero
+        if self.aero is None:
+            raise RuntimeError("run the aerodynamics first")
+        self.aero_report = post_aero.build_report(
+            self.aero, self.surface(), self.cond.to_dict(), self.meta["reference"], self.geom, self.half_model,
+            source=self.backend)
+        with open(os.path.join(self.workdir, "aero_report.json"), "w") as f:
+            f.write(self.aero_report.model_dump_json(indent=1))
+        return self.aero_report
+
+    def display_surface(self) -> dict:
+        """Cp, local Mach and skin friction per vertex of the CAD display mesh."""
+        from . import post_aero
+        return post_aero.display_fields(self.surface(), self.geom, self.cond.to_dict(), self.half_model)
+
     @property
     def half_model(self) -> bool:
         return bool(self.backend == "openfoam" and self.meta and self.meta["symmetry"])
@@ -156,9 +173,16 @@ class AeroStructuralStudy:
         surf = self.surface()
         pts, tris, cell = export.expand_faces(surf, self.half_model)
         fields = {k: np.asarray(v)[cell] for k, v in export.aero_fields(surf, self.cond.mach).items()}
-        return export.export_surface(outdir or os.path.join(self.workdir, "export"), "aero", pts, tris, fields,
-                                     per_face=True, meta={"condition": self.cond.to_dict(),
-                                                          "solver": self.aero.get("solver") if self.aero else None})
+        outdir = outdir or os.path.join(self.workdir, "export")
+        out = export.export_surface(outdir, "aero", pts, tris, fields,
+                                    per_face=True, meta={"condition": self.cond.to_dict(),
+                                                         "solver": self.aero.get("solver") if self.aero else None})
+        # the same contours on the CAD display mesh (smooth, per vertex), with the drag report attached
+        from . import post_aero
+        disp = post_aero.export_contours(outdir, surf, self.geom, self.cond.to_dict(), self.half_model,
+                                         getattr(self, "aero_report", None))
+        out.update({("display_json" if k == "json" else "display_" + k): v for k, v in disp.items()})
+        return out
 
     def export_stress(self, result: StressResult, outdir: str | None = None) -> dict:
         """GLB for von Mises stress (MPa) and displacement (mm), and the raw fields as JSON."""

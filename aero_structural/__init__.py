@@ -15,8 +15,9 @@ from .workbench import AeroStructuralStudy
 from .schemas import SimulationSpec, FlightConditionSpec, ReferenceGeometry, MeshSettings, SolverSettings, \
     SolverRegime, PRESET_SPECS, flight_preset
 from .openfoam_runner import OpenFOAMRun, generate_case, run_case
+from .post_aero import AeroReport, aero_report
 
-__all__ = ["FlightCondition", "Geometry", "load_geometry", "named_bodies", "generate_case", "OpenFOAMRun", "run_case", "MATERIALS", "Material", "get_material",
+__all__ = ["FlightCondition", "Geometry", "load_geometry", "AeroReport", "aero_report", "named_bodies", "generate_case", "OpenFOAMRun", "run_case", "MATERIALS", "Material", "get_material",
            "SurfaceLoad", "map_to_shell", "StressStudy", "StressResult", "mesh_shell", "drag_estimate",
            "CaseSettings", "OpenFOAMRunner", "write_case", "find_openfoam", "summarise", "PRESETS",
            "AeroStructuralStudy", "SimulationSpec", "FlightConditionSpec", "ReferenceGeometry", "MeshSettings",

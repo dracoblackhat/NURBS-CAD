@@ -34,6 +34,7 @@ const DIV = [[33, 60, 170], [110, 160, 230], [245, 245, 245], [235, 140, 110], [
 const PATCH = [[110, 150, 200], [230, 160, 80], [120, 200, 140], [215, 110, 130], [160, 140, 220], [200, 200, 110], [110, 200, 210]];
 const FIELDS = {
   cp: ['Pressure coefficient', '', true], mach: ['Isentropic surface Mach', '', false], wall_shear: ['Wall shear stress', 'Pa', false],
+  cf: ['Skin-friction coefficient', '', false], cf_x: ['Streamwise skin friction (negative = reversed flow)', '', true],
   y_plus: ['Wall y+', '', false], von_mises: ['von Mises stress', 'MPa', false], membrane: ['Membrane von Mises', 'MPa', false],
   displacement: ['Displacement', 'mm', false],
 };
@@ -122,7 +123,7 @@ function legend(field, lo, hi, table, surface) {
   cv.hidden = false;
   $('legend-title').textContent = FIELDS[field][0] + (FIELDS[field][1] ? `, ${FIELDS[field][1]}` : '');
   for (let y = 0; y < cv.height; y++) { const c = ramp(1 - y / (cv.height - 1), table); ctx.fillStyle = `rgb(${c.map((v) => Math.round(255 * v)).join(',')})`; ctx.fillRect(0, y, cv.width, 1); }
-  for (let i = 0; i <= 4; i++) ticks.append(el('span', fmt(hi - (i / 4) * (hi - lo), 2)));
+  for (let i = 0; i <= 4; i++) ticks.append(el('span', fmt(hi - (i / 4) * (hi - lo), Math.abs(hi - lo) < 0.5 ? 4 : 2)));
 }
 function setFields() {
   const sel = $('field'), keep = sel.value;
@@ -249,8 +250,8 @@ async function poll(jobId, onProgress) {
     await new Promise((r) => setTimeout(r, 1000));
   }
 }
-async function surfaceOf(jobId) {
-  const s = await api(`/jobs/${jobId}/surface`);
+async function surfaceOf(jobId, display = false) {
+  const s = await api(`/jobs/${jobId}/surface${display ? '?mesh=display' : ''}`);
   const out = { points: dec(s.points, Float32Array), triangles: dec(s.triangles, Uint32Array), fields: {} };
   Object.entries(s.fields).forEach(([k, v]) => { out.fields[k] = dec(v, Float32Array); });
   if (s.displacement) out.displacement = dec(s.displacement, Float32Array);
@@ -258,21 +259,26 @@ async function surfaceOf(jobId) {
 }
 function exportLinks(jobId, fields, extra = []) {
   const p = el('p', '', 'links');
-  [...fields.map((f) => [`${f}.glb`, `${API}/jobs/${jobId}/export/${f}.glb`]), ['fields.json', `${API}/jobs/${jobId}/export/fields.json`], ...extra]
+  [...fields.map((f) => [`${f}.glb`, `${API}/jobs/${jobId}/export/${f}.glb`]), ['fields.json', `${API}/jobs/${jobId}/export/fields.json`], ...(fields.some((f) => f.startsWith('display_')) ? [['display_fields.json', `${API}/jobs/${jobId}/export/display_fields.json`]] : []), ...extra]
     .forEach(([text, href]) => { const a = el('a', text); a.href = href; p.append(a); });
   return p;
 }
 
 function aeroPanel(res, jobId) {
-  const a = res.aero, box = $('aero'); box.replaceChildren();
+  const a = res.aero, r = res.report, box = $('aero'); box.replaceChildren();
   box.append(table([
     ['Solver', a.solver + (a.fallback ? ' (fallback)' : '')],
-    ['Cd', fmt(a.Cd, 5)], ['  pressure / friction', `${fmt(a.Cd_pressure, 5)} / ${fmt(a.Cd_viscous, 5)}`],
-    ['Cl', fmt(a.Cl, 5)], ['Cm pitch / roll / yaw', `${fmt(a.CmPitch, 4)} / ${fmt(a.CmRoll, 4)} / ${fmt(a.CmYaw, 4)}`], ['Drag', `${fmt(a.drag, 2)} N`],
+    ['Lift, N / CL', `${fmt(r.lift, 1)} / ${fmt(r.CL, 5)}`], ['Drag, N / CD', `${fmt(r.drag, 2)} / ${fmt(r.CD, 5)}`],
+    ['  pressure, N / CD,p', `${fmt(r.drag_pressure, 2)} / ${fmt(r.CD_pressure, 5)}`],
+    ['  friction, N / CD,v', `${fmt(r.drag_viscous, 2)} / ${fmt(r.CD_viscous, 5)}`],
+    ['L/D', r.L_over_D === null ? '–' : fmt(r.L_over_D, 2)],
+    ['Cm pitch / roll / yaw', `${fmt(a.CmPitch, 4)} / ${fmt(a.CmRoll, 4)} / ${fmt(a.CmYaw, 4)}`],
+    ['Max local Mach', r.mach_max === null ? '–' : fmt(r.mach_max, 3)],
     ['Converged', a.converged ? 'yes' : 'no'], ['Cells', (a.mesh.cells || 0).toLocaleString()],
     ['Wall y+ (mean)', a.yplus ? fmt(a.yplus.mean, 0) : '–'], ['Handbook Cd0', fmt(a.estimate.Cd0, 5)],
   ]));
-  if (a.patches) box.append(table(Object.entries(a.patches).map(([n, p]) => [n, fmt(p.Cd, 5), fmt(p.Cl, 5), fmt(p.drag, 2)]), ['Patch', 'Cd', 'Cl', 'Drag, N']));
+  if (r.components.length) box.append(table(r.components.map((c) => [c.name, fmt(c.CD, 5), fmt(c.CD_pressure, 5), fmt(c.CD_viscous, 5), fmt(c.drag, 2), `${fmt(100 * c.drag_share, 1)} %`]), ['Component', 'CD', 'CD,p', 'CD,v', 'Drag, N', 'Share']));
+  (r.notes || []).forEach((w) => box.append(el('p', w, 'warn')));
   (a.warnings || []).forEach((w) => box.append(el('p', w, 'warn')));
   box.append(exportLinks(jobId, res.fields, a.fallback ? [] : [['OpenFOAM case', `${API}/jobs/${jobId}/case.zip`]]));
 }
@@ -286,7 +292,7 @@ $('run').addEventListener('click', async () => {
     const j = await watch(id, (p) => setStatus(`${p.stage || p.state}: ${p.message || ''}`, p.progress));
     if (j.state !== 'done') throw new Error(j.error || j.state);
     aeroPanel(j.result, id);
-    state.surfaces.cfd = await surfaceOf(id); delete state.surfaces.stress;
+    state.surfaces.cfd = await surfaceOf(id, true); delete state.surfaces.stress;
     setFields(); pick('cfd:cp');
     $('stress').disabled = !state.geom.has_cad;
     setStatus(`Aerodynamics finished: Cd ${fmt(j.result.aero.Cd, 4)}, drag ${fmt(j.result.aero.drag, 1)} N.`, 1, 'ok');

@@ -24,6 +24,8 @@ FIELD_INFO = {
     "cp": {"label": "Pressure coefficient", "unit": "", "ramp": "diverging"},
     "mach": {"label": "Isentropic surface Mach", "unit": "", "ramp": "sequential"},
     "wall_shear": {"label": "Wall shear stress", "unit": "Pa", "ramp": "sequential"},
+    "cf": {"label": "Skin-friction coefficient", "unit": "", "ramp": "sequential"},
+    "cf_x": {"label": "Streamwise skin friction", "unit": "", "ramp": "diverging"},
     "y_plus": {"label": "Wall y+", "unit": "", "ramp": "sequential"},
     "von_mises": {"label": "von Mises stress", "unit": "MPa", "ramp": "sequential"},
     "membrane": {"label": "Membrane von Mises stress", "unit": "MPa", "ramp": "sequential"},
@@ -71,6 +73,8 @@ def aero_fields(surf: dict, mach_inf: float) -> dict:
     """Per-face fields of an aerodynamic surface dict."""
     out = {"cp": surf["cp"], "mach": isentropic_mach(surf["cp"], mach_inf),
            "wall_shear": np.linalg.norm(surf["tau"], axis=1)}
+    if surf.get("q"):
+        out["cf"] = out["wall_shear"] / surf["q"]
     if surf.get("yPlus") is not None:
         out["y_plus"] = surf["yPlus"]
     return out

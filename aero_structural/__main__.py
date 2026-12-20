@@ -83,6 +83,7 @@ def main(argv=None):
     print(file=sys.stderr)
     print(f"Cd = {aero['Cd']:.5f} (pressure {aero['Cd_pressure']:.5f}, friction {aero['Cd_viscous']:.5f}), "
           f"Cl = {aero.get('Cl', 0):.5f}, drag = {aero['drag']:.2f} N, converged = {aero['converged']}")
+    print(study.report().table())
     for w in aero["warnings"]:
         print("warning:", w)
     if a.material:

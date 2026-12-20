@@ -216,7 +216,7 @@ def read_surface(case_dir: str) -> dict:
         # half model is open at y = 0; use the sign of the pressure-force agreement instead
         pass
     return {"points": pts, "triangles": tris, "tri_cell": tri_cell, "centres": cen, "area_vectors": sf,
-            "areas": area, "p": p, "tau": tau, "cp": p / cond["q"],
+            "areas": area, "p": p, "tau": tau, "cp": p / cond["q"], "q": cond["q"],
             "yPlus": data.get("yPlus"), "T": data.get("T"), "path": path}
 
 

@@ -173,7 +173,7 @@ def panel_solve(geom: Geometry, cond: FlightCondition, reference_area: float | N
     p = cp * cond.q
     surface = {"points": nodes, "triangles": tris, "tri_cell": np.arange(len(tris)), "centres": cen,
                "area_vectors": sf, "areas": area, "p": p, "tau": tau, "cp": cp, "yPlus": None, "T": None,
-               "patch": patch, "path": None}
+               "patch": patch, "path": None, "q": cond.q}
     fp = (p[:, None] * sf)
     fv = tau * area[:, None]
     d, l = cond.drag_dir, cond.lift_dir
