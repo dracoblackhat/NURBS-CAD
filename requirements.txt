@@ -2,3 +2,13 @@ cadquery>=2.4        # provides OCP (OpenCascade bindings)
 numpy
 geomdl               # optional: NurbsPatch.to_geomdl()
 pytest
+# aero_structural
+scipy
+gmsh                 # needs libglu1-mesa libxcursor1 libxft2 libxinerama1 on Linux
+vtk                  # reads the sampled OpenFOAM surface (installed with cadquery)
+fastapi
+uvicorn
+pydantic>=2
+python-multipart
+httpx                # tests
+# external programs: OpenFOAM.com v2312+ (optional, panel fallback otherwise), CalculiX ccx (optional)

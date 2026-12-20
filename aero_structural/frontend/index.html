@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aero-structural workbench</title>
+<link rel="stylesheet" href="style.css">
+<script type="importmap">{"imports": {"three": "./vendor/three.bundle.min.js"}}</script>
+</head>
+<body>
+<aside id="side">
+  <h1>Aero-structural workbench</h1>
+  <p id="env" class="muted"></p>
+
+  <section>
+    <h2>1 Geometry</h2>
+    <div class="row">
+      <label>File<input type="file" id="file" accept=".step,.stp,.iges,.igs,.brep,.brp,.stl,.zip"></label>
+    </div>
+    <div class="row three">
+      <label>Unit<select id="unit"><option>mm</option><option>m</option><option>cm</option><option>in</option><option>ft</option></select></label>
+      <label>Nose<select id="forward"><option>-x</option><option>+x</option><option>-y</option><option>+y</option><option>-z</option><option>+z</option></select></label>
+      <label>Up<select id="up"><option>+z</option><option>-z</option><option>+y</option><option>-y</option><option>+x</option><option>-x</option></select></label>
+    </div>
+    <div class="row buttons">
+      <button id="upload">Load file</button>
+      <button id="sample-uav" class="ghost">Sample UAV</button>
+      <button id="sample-body" class="ghost">Sample body</button>
+    </div>
+    <div id="geom-info" class="info"></div>
+  </section>
+
+  <section>
+    <h2>2 Flight condition</h2>
+    <div class="row">
+      <label>Envelope preset<select id="envelope"><option value="">custom</option></select></label>
+    </div>
+    <div class="row two">
+      <label>Mach<input id="mach" type="number" step="0.05" value="0.3" min="0.01" max="5"></label>
+      <label>Altitude, m<input id="altitude" type="number" step="500" value="1000"></label>
+      <label>Alpha, deg<input id="alpha" type="number" step="0.5" value="2"></label>
+      <label>Beta, deg<input id="beta" type="number" step="0.5" value="0"></label>
+    </div>
+  </section>
+
+  <section>
+    <h2>3 Mesh and solver</h2>
+    <div class="row two">
+      <label>Solver<select id="solver"><option value="auto">Auto</option><option value="openfoam">OpenFOAM</option><option value="panel">Panel fallback</option></select></label>
+      <label>Mesh preset<select id="preset"><option>draft</option><option selected>coarse</option><option>medium</option><option>fine</option></select></label>
+      <label>Iterations<input id="iterations" type="number" placeholder="preset"></label>
+      <label>Processes<input id="procs" type="number" value="4" min="1"></label>
+      <label>S ref, m²<input id="sref" type="number" step="any" placeholder="frontal area"></label>
+      <label>c ref, m<input id="cref" type="number" step="any" placeholder="body length"></label>
+      <label>b ref, m<input id="bref" type="number" step="any" placeholder="span"></label>
+      <label>y+ target<input id="yplus" type="number" value="60" min="1"></label>
+    </div>
+    <label class="check"><input type="checkbox" id="symmetry"> Half model about y = 0</label>
+    <div class="row buttons">
+      <button id="preview" class="ghost">Preview case</button>
+      <button id="run">Run aerodynamics</button>
+      <button id="cancel" class="ghost" hidden>Cancel</button>
+    </div>
+    <div id="setup-info" class="info"></div>
+  </section>
+
+  <section>
+    <h2>4 Skin stress</h2>
+    <div class="row two">
+      <label>Material<select id="material"></select></label>
+      <label>Skin thickness, mm<input id="thickness" type="number" step="0.1" value="1.5" min="0.05"></label>
+      <label>Load factor<input id="loadfactor" type="number" step="0.1" value="1.5" min="0.1"></label>
+      <label>All-up mass, kg<input id="mass" type="number" step="any" placeholder="skin only"></label>
+      <label>FE solver<select id="backend"><option value="auto">Auto</option><option value="calculix">CalculiX</option><option value="internal">Built-in</option></select></label>
+      <label>Load mapping<select id="mapping"><option value="nearest">Nearest (KD-tree)</option><option value="rbf">RBF</option></select></label>
+    </div>
+    <div class="row buttons"><button id="stress" disabled>Run stress</button></div>
+  </section>
+</aside>
+
+<main>
+  <div id="view">
+    <div id="toolbar">
+      <label>Field <select id="field"></select></label>
+      <label id="deform-wrap" hidden>Deflection x<input id="deform" type="range" min="0" max="100" value="0"><span id="deform-val">0</span></label>
+    </div>
+    <div id="legend" hidden><div id="legend-title"></div><canvas id="legend-bar" width="18" height="220"></canvas><div id="legend-ticks"></div></div>
+    <div id="status"><div id="bar"><i></i></div><span id="status-text">Load a geometry to start.</span></div>
+  </div>
+  <div id="bottom">
+    <div class="card"><h3>Aerodynamics</h3><div id="aero"></div></div>
+    <div class="card"><h3>Convergence</h3><canvas id="plot" width="520" height="200"></canvas></div>
+    <div class="card"><h3>Structure</h3><div id="struct"></div></div>
+  </div>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -18,3 +18,9 @@ check_continuity(read_shape("part_opt.step")) # G0/G1/G2 metrics across edges an
 * Continuity: G2 inside each patch comes from the B-spline itself (degree 3, simple knots). Across separate patches, only G0 is kept automatically (shared boundary control points); `check_continuity` measures G1/G2 so the optimiser can penalise it.
 
 Run tests: `pip install -r requirements.txt && pytest -q tests`
+
+## aero_structural
+
+External aerodynamics (OpenFOAM, with an analytical fallback), drag and airframe
+skin stress (CalculiX or a built-in shell solver) with a browser page. See
+[aero_structural/README.md](aero_structural/README.md).
