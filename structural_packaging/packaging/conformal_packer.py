@@ -171,7 +171,8 @@ class PackingModel:
         skin = (voxel.occupancy(self.phi_oml, self.width) - self.occ_in) * (rho * self.dV)
         frac = np.zeros(g.shape)
         sg = cfg.grid
-        for a, t in ((0, sg.spar_thickness), (1, sg.rib_thickness), (2, sg.deck_thickness)):
+        for a in range(3):
+            t = sg.thickness("xyz"[a])
             ax = g.axis(a)
             st = np.array(sg.stations("xyz"[a], self.lo[a], self.hi[a]))
             if len(st) == 0:
@@ -508,7 +509,20 @@ class PackingResult:
     keepout: np.ndarray           # same, bodies grown by their wall clearance
     names: list[str]
     meshes: dict                  # name -> {"body": (V, F), "keepout": (V, F)}
+    psi: dict = field(default_factory=dict)   # conformal name -> body level set (float32)
     files: dict = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, directory: str | Path) -> "PackingResult":
+        """Read a stage-2 export back (meshes are not reloaded)."""
+        d = Path(directory)
+        report = json.loads((d / "packing_result.json").read_text())
+        f = np.load(d / "packing_fields.npz")
+        grid = VoxelGrid(tuple(f["origin"].tolist()), tuple(f["spacing"].tolist()),
+                         tuple(f["labels"].shape))
+        psi = {k[5:]: f[k] for k in f.files if k.startswith("psi__")}
+        return cls(report, grid, f["phi_inner"], f["labels"], f["keepout"],
+                   [str(n) for n in f["names"]], {}, psi, {"dir": str(d)})
 
     @property
     def converged(self) -> bool:
@@ -618,7 +632,8 @@ def _report(model: PackingModel, bodies: list[_Body], params: dict, info: dict) 
         rep["structure_estimate"] = {
             "note": "skin plus rib/spar webs scaled by (1 - target_mass_reduction); "
                     "replaced by the real structure in later stages",
-            **st["acc"].to_dict(), "skin_mass": st["skin"].m, "web_mass": st["webs"].m}
+            **st["acc"].to_dict(), "skin_mass": st["skin"].m, "web_mass": st["webs"].m,
+            "skin": st["skin"].to_dict(), "webs": st["webs"].to_dict()}
     return rep
 
 
@@ -683,8 +698,10 @@ def pack(cfg: PipelineConfig, base_dir: str | Path | None = None,
             keepout[(b.psi <= wall) & (fine.phi_in <= 0) & (keepout == 0)] = i + 1
         out_meshes[b.item.name] = {"body": _body_mesh(fine, b, 0.0),
                                    "keepout": _body_mesh(fine, b, wall)}
+    psi = {b.item.name: np.clip(b.psi, -0.3, 0.3).astype(np.float32)
+           for b in bodies if b.kind == "conformal"}
     result = PackingResult(report, fine.grid, fine.phi_in.astype(np.float32), labels, keepout,
-                           names, out_meshes)
+                           names, out_meshes, psi)
     if out_dir is not None:
         export(result, out_dir, fine)
     return result
@@ -711,7 +728,8 @@ def export(result: PackingResult, out_dir: str | Path, model: PackingModel | Non
     np.savez_compressed(
         out / "packing_fields.npz", origin=np.array(result.grid.origin),
         spacing=np.array(result.grid.spacing), phi_inner=result.phi_inner,
-        labels=result.labels, keepout=result.keepout, names=np.array(result.names))
+        labels=result.labels, keepout=result.keepout, names=np.array(result.names),
+        **{f"psi__{k}": v for k, v in result.psi.items()})
     files["fields"] = "packing_fields.npz"
     try:
         _preview(result, out / "packing_preview.png")

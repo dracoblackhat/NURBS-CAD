@@ -14,10 +14,14 @@ _AXIS = {"x": 0, "y": 1, "z": 2}
 class RibSparGrid(Schema):
     """Axis-aligned internal structure.
 
-    Spars are planes of constant x at ``spar_spacing``, ribs planes of constant
-    y at ``rib_spacing``, optional decks planes of constant z.  One plane of
-    each family passes through ``origin``.
+    With ``rib_plane = "yz"`` (default) ribs are YZ planes (constant x) at
+    ``rib_spacing`` and spars are XZ planes (constant y) at ``spar_spacing``.
+    ``rib_plane = "xz"`` swaps the two families (chordwise wing ribs at
+    constant y, spars at constant x).  Optional decks are planes of constant z.
+    One plane of each family passes through ``origin``.
     """
+
+    rib_plane: Literal["yz", "xz"] = "yz"
 
     rib_spacing: Positive
     spar_spacing: Positive
@@ -37,8 +41,25 @@ class RibSparGrid(Schema):
                 raise ValueError(f"{label}_spacing must exceed twice {label}_thickness")
         return self
 
+    @property
+    def rib_axis(self) -> Literal["x", "y"]:
+        """Axis normal to the rib planes."""
+        return "x" if self.rib_plane == "yz" else "y"
+
+    @property
+    def spar_axis(self) -> Literal["x", "y"]:
+        return "y" if self.rib_plane == "yz" else "x"
+
+    def family(self, axis: Literal["x", "y", "z"]) -> Literal["rib", "spar", "deck"]:
+        return "deck" if axis == "z" else ("rib" if axis == self.rib_axis else "spar")
+
     def spacing(self, axis: Literal["x", "y", "z"]) -> float | None:
-        return {"x": self.spar_spacing, "y": self.rib_spacing, "z": self.deck_spacing}[axis]
+        return {"rib": self.rib_spacing, "spar": self.spar_spacing,
+                "deck": self.deck_spacing}[self.family(axis)]
+
+    def thickness(self, axis: Literal["x", "y", "z"]) -> float:
+        return {"rib": self.rib_thickness, "spar": self.spar_thickness,
+                "deck": self.deck_thickness}[self.family(axis)]
 
     def stations(self, axis: Literal["x", "y", "z"], lo: float, hi: float) -> tuple[float, ...]:
         """Plane positions on ``axis`` inside [lo, hi], in ascending order."""

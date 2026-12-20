@@ -16,6 +16,22 @@ class PointMass(Schema):
     position: Vec3
 
 
+class SlicingSettings(Schema):
+    """Settings of the Cartesian slicer and frame builder (stage 3)."""
+
+    resolution: Positive = Field(
+        0.004, description="In-plane sampling of every rib/spar section, m.")
+    min_web_depth: Positive = Field(
+        0.012, description="Ligaments narrower than this are removed from a plate, m.")
+    cradle_width: Positive = Field(0.010, description="Saddle width along the body axis, m.")
+    cradle_half_angle_deg: Annotated[float, Field(gt=10, le=90)] = 65.0
+    rail_width: Positive = 0.010
+    rail_height: Positive = 0.012
+    fastener_diameter: Positive = Field(0.005, description="Hardpoint pilot hole, m.")
+    lug_thickness: Positive = 0.004
+    fuse: bool = Field(True, description="Boolean-fuse all parts into connected solids.")
+
+
 class PackagingSettings(Schema):
     solve_voxels: Annotated[int, Field(ge=20_000, le=2_000_000)] = Field(
         150_000, description="Voxel budget of the grid the CG optimiser runs on.")

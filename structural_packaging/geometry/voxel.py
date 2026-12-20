@@ -174,7 +174,7 @@ def _point_triangle_distance(P, A, B, C) -> np.ndarray:
 
 
 def mesh_sdf(grid: VoxelGrid, V: np.ndarray, F: np.ndarray,
-             band: float | None = None) -> np.ndarray:
+             band: float | None = None, step: float | None = None) -> np.ndarray:
     """Signed distance (negative inside) from one closed mesh at every voxel centre.
 
     Within ``band`` of the surface the distance is exact to the triangles;
@@ -201,7 +201,7 @@ def mesh_sdf(grid: VoxelGrid, V: np.ndarray, F: np.ndarray,
     pts = np.column_stack([np.broadcast_to(X, grid.shape)[idx],
                            np.broadcast_to(Y, grid.shape)[idx],
                            np.broadcast_to(Z, grid.shape)[idx]])
-    samples, tri = _surface_samples(V, F, min(grid.spacing))
+    samples, tri = _surface_samples(V, F, step or min(grid.spacing))
     k = min(8, len(samples))
     _, nn = cKDTree(samples).query(pts, k=k, workers=-1)
     nn = nn.reshape(len(pts), k)
@@ -214,11 +214,43 @@ def mesh_sdf(grid: VoxelGrid, V: np.ndarray, F: np.ndarray,
     return np.where(inside, -dist, dist)
 
 
-def union_sdf(grid: VoxelGrid, meshes, band: float | None = None) -> np.ndarray:
+def points_sdf(meshes, P: np.ndarray, step: float) -> np.ndarray:
+    """Signed distance of arbitrary points to the union of closed, outward-oriented meshes.
+
+    Exact to the triangles; the sign comes from the normal of the closest triangle.
+    """
+    out = np.full(len(P), np.inf)
+    for V, F in meshes:
+        A, B, C = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+        n = np.cross(B - A, C - A)
+        area = np.linalg.norm(n, axis=1)
+        keep = area > 1e-12 * max(float(area.max()), 1e-300)
+        F, A, B, C, n = F[keep], A[keep], B[keep], C[keep], n[keep]
+        if np.einsum("ij,ij->i", A, np.cross(B, C)).sum() < 0:     # inward-oriented mesh
+            n = -n
+        samples, tri = _surface_samples(V, F, step)
+        k = min(8, len(samples))
+        _, nn = cKDTree(samples).query(P, k=k, workers=-1)
+        nn = nn.reshape(len(P), k)
+        best = np.full(len(P), np.inf)
+        best_t = np.zeros(len(P), np.int64)
+        for c in range(k):
+            t = tri[nn[:, c]]
+            d = _point_triangle_distance(P, A[t], B[t], C[t])
+            upd = d < best
+            best[upd], best_t[upd] = d[upd], t[upd]
+        centroid = (A[best_t] + B[best_t] + C[best_t]) / 3
+        side = np.einsum("ij,ij->i", P - centroid, n[best_t])
+        out = np.minimum(out, np.where(side < 0, -best, best))
+    return out
+
+
+def union_sdf(grid: VoxelGrid, meshes, band: float | None = None,
+              step: float | None = None) -> np.ndarray:
     """min over solids: exact outside, never deeper than the truth inside."""
     out = None
     for V, F in meshes:
-        d = mesh_sdf(grid, V, F, band)
+        d = mesh_sdf(grid, V, F, band, step)
         out = d if out is None else np.minimum(out, d)
     return out
 

@@ -152,7 +152,8 @@ def test_manufacturing(raw):
 
 
 def test_grid_stations():
-    g = RibSparGrid(rib_spacing=0.3, spar_spacing=0.45, origin=(1.8, 0, 0))
+    g = RibSparGrid(rib_spacing=0.3, spar_spacing=0.45, origin=(1.8, 0, 0), rib_plane="xz")
+    assert RibSparGrid(rib_spacing=0.3, spar_spacing=0.45).spacing("x") == 0.3
     assert g.stations("y", -0.65, 0.6) == (-0.6, -0.3, 0.0, 0.3, 0.6)
     assert g.stations("x", 1.8, 3.2) == (1.8, 2.25, 2.7, 3.15)
     assert g.stations("z", -1, 1) == ()

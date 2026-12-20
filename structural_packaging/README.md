@@ -70,3 +70,45 @@ Limits: conformal solids are meshes and voxel fields, not BREP; rigid items
 keep their axis alignment; a conformal region is not forced to be one
 connected piece; resolution is the voxel size, so thin wings need a high
 `export_voxels` and `z_refinement`.
+
+## Stage 3: Cartesian slicing and normal rib/spar frame
+
+`slicer/cartesian_slice.py`, `cad/normal_frame.py` (needs OCP)
+
+```
+python -m structural_packaging.cad.normal_frame \
+    examples/structural_packaging/uav_config.json --packing packing_out --out frame_out
+```
+
+`--packing` reuses a stage-2 directory when its fingerprint matches the config,
+otherwise the packer runs first. In code: `slice_structure(cfg, packing)` then
+`build_frame(cfg, packing, out_dir=...)`.
+
+1. **Slicing.** Ribs are YZ planes (constant x) at `rib_spacing`, spars XZ
+   planes (constant y) at `spar_spacing`; `grid.rib_plane = "xz"` swaps them.
+   On each plane the inner mould line is evaluated exactly from the OML
+   triangles at `slicing.resolution`, on both faces of the plate.
+2. **Cut around systems.** Per plane, `material = max(inner mould line,
+   clearance_i - distance_i)` over every placed subsystem, with clearance =
+   wall + service clearance. Ligaments under `min_web_depth` are removed. Each
+   remaining piece is classified: `full_web`, `ring_frame`, `notched_web`,
+   `upper_bridge` / `lower_bridge` (the cut spans the section), `side_frame`.
+3. **Mounts.** Cradles (saddles) under rigid cylindrical tanks and ducts on
+   every plate their axis crosses; two rails with four drilled bosses
+   (hardpoints) under other rigid boxes, between the neighbouring plates; a
+   clevis (two lugs, pin bore, root bar to the nearest plate) at the end of
+   each actuator away from its `anchor`.
+4. **Export.** Plates are extruded polygons with holes, fused with the mounts
+   by OpenCascade into watertight solids:
+   - `baseline_ribs_spars.step` (millimetres, body frame)
+   - `packaging_verification.json`: validity and free-edge count, mass
+     properties, plate table with roles, mount list, clearance of the finished
+     solid to every subsystem, depth below the OML, and the CG per fill state
+     with the real frame mass in place of the stage-2 web estimate
+   - `baseline_ribs_spars.png`
+
+Limits: plate outlines are polylines traced at `slicing.resolution`, not
+splines; no skin and no deck (XY) plates in the STEP; a conformal tank reaches
+the wall clearance everywhere, so it interrupts the plates it crosses rather
+than leaving bridges; mounts are simple parametric parts, not sized for load;
+pieces that only the skin would join stay separate solids.
