@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "name": "uav_demo",
+  "oml": {
+    "kind": "parametric",
+    "wings": [
+      {"span": 6.0, "root_chord": 1.6, "taper_ratio": 0.35, "le_sweep_deg": 35.0,
+       "dihedral_deg": 2.0, "tip_twist_deg": -2.0, "root_airfoil": "naca2412",
+       "tip_airfoil": "naca0010", "apex": [1.8, 0.0, 0.0], "n_sections": 5}
+    ],
+    "fuselage": {"length": 5.5, "max_width": 0.8, "max_height": 0.7,
+                 "nose_fraction": 0.25, "tail_fraction": 0.3, "section_exponent": 2.5}
+  },
+  "cg": {"cg_target": [2.55, 0.0, 0.0], "tolerance": [0.04, 0.01, 0.05]},
+  "subsystems": [
+    {"kind": "fuel_tank", "name": "wing_tank", "target_volume": 0.12, "priority": 2,
+     "min_wall_clearance": 0.004, "max_expansion": 1.15},
+    {"kind": "cryo_tank", "name": "lh2_tank", "priority": 1, "min_wall_clearance": 0.02,
+     "envelope": {"shape": "cylinder", "diameter": 0.45, "length": 1.2,
+                  "end_caps": "hemispherical"}},
+    {"kind": "duct", "name": "intake_duct", "target_volume": 0.05, "priority": 1,
+     "min_wall_clearance": 0.003, "inlet": [1.0, 0.0, -0.25], "outlet": [3.6, 0.0, 0.0],
+     "min_diameter": 0.18, "min_bend_radius": 0.4},
+    {"kind": "avionics", "name": "mission_computer", "density": 1200.0, "priority": 3,
+     "min_wall_clearance": 0.01, "min_service_clearance": 0.03, "heat_dissipation": 150.0,
+     "envelope": {"shape": "box", "size": [0.30, 0.25, 0.12]}},
+    {"kind": "actuator", "name": "elevon_left", "density": 3500.0, "priority": 3,
+     "min_wall_clearance": 0.003, "anchor": [3.4, -1.5, 0.0], "max_anchor_distance": 0.15,
+     "envelope": {"shape": "box", "size": [0.12, 0.05, 0.04]}}
+  ],
+  "grid": {"rib_spacing": 0.30, "spar_spacing": 0.45, "origin": [1.8, 0.0, 0.0],
+           "rib_thickness": 0.002, "spar_thickness": 0.003, "skin_thickness": 0.0015},
+  "material": "Ti-6Al-4V",
+  "load_cases": [
+    {"name": "pull_up_9g", "load_factor": [0, 0, 9],
+     "aero": {"mach": 0.8, "altitude": 3000, "alpha_deg": 8}},
+    {"name": "push_over_3g", "load_factor": [0, 0, -3], "fuel_fraction": 0.5,
+     "aero": {"mach": 0.8, "altitude": 3000, "alpha_deg": -4}},
+    {"name": "landing", "load_factor": [1.5, 0, 4], "fuel_fraction": 0.1, "level": "ultimate",
+     "safety_factor": 1.0}
+  ],
+  "manufacturing": {"process": "hybrid", "min_strut_thickness": 0.0008,
+                    "overhang_angle_deg": 45, "cnc_stock_allowance": 0.0005,
+                    "target_mass_reduction": 0.35, "min_yield_safety_factor": 1.5}
+}
