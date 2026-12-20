@@ -30,11 +30,11 @@ R_GAS = 287.05
 @dataclass(frozen=True)
 class SelectionRules:
     """Inlet Mach number limits between compressor section families."""
-    naca65_max: float = 0.70       # below: NACA 65-series
-    cda_max: float = 0.95          # below: controlled diffusion
-    dca_max: float = 1.20          # below: double circular arc; above: multiple circular arc
-    df_cda: float = 0.50           # a subsonic section loaded above this diffusion factor becomes a CDA
-    df_limit: float = 0.60         # Lieblein limit, flagged in warnings
+    naca65_max: float = 0.65       # below: NACA 65-series
+    cda_max: float = 0.80          # below: controlled diffusion (subsonic limit)
+    dca_max: float = 1.05          # below: double circular arc; from here up: multiple circular arc
+    df_cda: float = 0.45           # a subsonic section loaded above this diffusion factor becomes a CDA
+    df_limit: float = 0.55         # Lieblein limit, flagged in warnings
     de_haller_min: float = 0.72
     zweifel_max: float = 1.10
 

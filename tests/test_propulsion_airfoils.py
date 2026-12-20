@@ -72,8 +72,8 @@ def test_selection_rules():
     r = D.RULES
     assert D.select_family(0.5) == "naca65"
     assert D.select_family(0.5, diffusion_factor=r.df_cda + 0.02) == "cda"
-    assert D.select_family(0.85) == "cda"
-    assert D.select_family(1.05) == "dca"
+    assert D.select_family(0.75) == "cda"
+    assert D.select_family(0.95) == "dca"
     assert D.select_family(1.35) == "mca"
     assert D.select_family(0.5, turbine=True) == D.select_family(1.3, turbine=True) == "turbine"
     custom = D.SelectionRules(naca65_max=0.4)

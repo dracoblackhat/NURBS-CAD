@@ -185,6 +185,17 @@ Mass properties are those of the solids as modelled (casings solid between flow 
   is met exactly and the exit wedge follows in closed form; `throat_for_choked_flow`, `with_throat_area`).
   `from_section()` turns an auto-designed section into its generator. The CAD loft still uses `sections.loop`.
   API: `GET .../airfoils/generators`, `POST .../airfoils/generate`.
+- `airfoils/selector.py`: `design_engine_blading(geometry, mode)` blades the whole engine from the throughflow's spanwise
+  relative Mach number, turning and Lieblein diffusion factor. `mode="auto"`: NACA 65 or CDA below Mach 0.80, DCA from 0.80
+  to 1.05, MCA from 1.05 (families change along one blade; the loft blends them), turbine profiles with gauged throats on
+  HPT/LPT rows. `mode="catalogue"` with `seeds=[dict(entry="nasa_stage_37", target="hpc_1", pressure_ratio=..., mass_flow=...)]`:
+  the seeded row is morphed by SLSQP with exact JAX gradients (stagger and camber hub to tip plus t/c for compressor rotors
+  on a strip model with Carter deviation and Lieblein loss; exit angle, stagger and thickness per station for turbine
+  cascades such as `vki_ls89` and `t106a`, holding the seed's Zweifel loading and t/c) until it gives the target pressure
+  ratio at the target mass flow. Guardrails: diffusion factor above 0.55, passage choking before the design flow,
+  centrifugal root stress against a material allowable, trailing-edge thickness. The models are mean-line/strip models,
+  not CFD. API: `POST /api/propulsion/design-blading`; `/generate-cad` catalogue items take `morph`, `pressure_ratio`,
+  `mass_flow`.
 - API: `GET /api/propulsion/airfoils/families`, `POST .../airfoils/section`, `POST .../airfoils/select`,
   `GET .../airfoils/catalogue`, `GET .../airfoils/catalogue/{id}`, `POST .../airfoils/catalogue/{id}/instantiate`,
   `GET .../airfoils/surrogate/{id}`; `/generate-cad` takes `catalogue=[{entry, target, part, fit}]`; `/solve` returns the sections of

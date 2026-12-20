@@ -22,6 +22,7 @@ from ..optimizer import auto_balance_engine
 from ..airfoils import catalogue as af_catalogue
 from ..airfoils import design as af_design
 from ..airfoils import generators as af_generators
+from ..airfoils import selector as af_selector
 from ..airfoils import sections as af_sections
 from ..schemas import USE_CASES, EngineArchitecture, EngineSpec
 from ..sizing import SIZING_DEFAULTS
@@ -264,6 +265,9 @@ class CatalogueUse(BaseModel):
     target: str = Field(..., description="stage (fan_1, hpc_2, adaptive_fan_1) or row name (fan_rotor_1)")
     part: Literal["rotor", "stator", "stage"] | None = None
     fit: Literal["axial_chord", "aspect_ratio"] = "axial_chord"
+    morph: bool = Field(False, description="morph camber, stagger and t/c onto the target (always on for turbine cascades)")
+    pressure_ratio: float | None = Field(None, gt=1.0, le=6.0, description="target; default the engine's")
+    mass_flow: float | None = Field(None, gt=0.0, description="target [kg/s]; default the engine's")
 
 
 class GenerateCadRequest(BaseModel):
@@ -319,6 +323,40 @@ def airfoil_section(req: SectionRequest):
     xc, yc, _ = af_sections.camber_line(req.family, req.camber, req.params, 61)
     return base._clean(dict(family=req.family, coordinates=xy, camber_line=np.c_[xc, yc],
                             properties=af_sections.properties(req.family, req.camber, req.tc, req.params)))
+
+
+class BladingRequest(BaseModel):
+    spec: EngineSpec
+    mode: Literal["auto", "catalogue"] = "auto"
+    seeds: list[CatalogueUse] = Field(default_factory=list, description="catalogue mode: baseline per row or stage")
+    family: Literal["naca65", "cda", "dca", "mca"] | None = Field(None, description="force one compressor family")
+    generators: bool = Field(False, description="include the generator parameters of every section")
+
+
+@router.post("/design-blading")
+def design_blading(req: BladingRequest):
+    """Physics-driven blade selection for the whole engine, with guardrails.
+
+    auto: families from the spanwise relative Mach number and loading.
+    catalogue: the seeded rows are morphed (JAX + SLSQP) onto their pressure
+    ratio and mass flow; the rest as in auto mode."""
+    try:
+        d = req.spec.design()
+        seeds = []
+        for sd in req.seeds:
+            q = sd.model_dump(exclude_none=True)
+            q.pop("morph", None)
+            if af_catalogue.get(q["entry"]).cascade is not None:
+                q.pop("part", None), q.pop("fit", None)
+            seeds.append(q)
+        out = af_selector.design_engine_blading(d["geometry"], req.mode, seeds or None, req.family)
+    except KeyError as e:
+        raise HTTPException(422, str(e).strip("'\""))
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    rows = out["rows"] if req.generators else [{k: v for k, v in r.items() if k != "generators"} for r in out["rows"]]
+    return base._clean(dict(mode=out["mode"], rows=rows, seeds=out["seeds"], warnings=out["warnings"],
+                            rules=out["rules"], guardrails=out["guardrails"], seed_hints=af_selector.SEED_HINTS))
 
 
 class GenerateRequest(BaseModel):

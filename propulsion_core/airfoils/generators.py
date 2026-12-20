@@ -703,7 +703,7 @@ def area(upper, lower):
 
 def max_thickness(upper, lower):
     """Largest gap between the sides: for each upper point the nearest lower point."""
-    d = jnp.sqrt(jnp.sum((upper[:, None, :] - lower[None, :, :]) ** 2, -1))
+    d = _ssqrt(jnp.sum((upper[:, None, :] - lower[None, :, :]) ** 2, -1))
     return jnp.max(jnp.min(d, 1))
 
 

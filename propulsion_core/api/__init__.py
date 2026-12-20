@@ -343,8 +343,13 @@ def build_cad(arch: Architecture, arch_dump: dict, params: dict, options: dict,
                 cyc, geom = dp["cycle"], dp["geometry"]
                 cat_notes = []
                 for c in catalogue or []:
-                    from ..airfoils.catalogue import instantiate_catalogue_stage
-                    r = instantiate_catalogue_stage(c["entry"], geom, c["target"], c.get("part"), c.get("fit", "axial_chord"))
+                    from ..airfoils.catalogue import get as cat_get, instantiate_catalogue_stage
+                    if c.get("morph") or cat_get(c["entry"]).cascade is not None:
+                        from ..airfoils.selector import morph_seed
+                        kw = dict(part=c.get("part"), fit=c.get("fit", "axial_chord")) if cat_get(c["entry"]).cascade is None else {}
+                        r = morph_seed(c["entry"], geom, c["target"], c.get("pressure_ratio"), c.get("mass_flow"), **kw)
+                    else:
+                        r = instantiate_catalogue_stage(c["entry"], geom, c["target"], c.get("part"), c.get("fit", "axial_chord"))
                     geom, cat_notes = r["geometry"], cat_notes + r["warnings"]
                 parts = cad.build_parts(geom, blades, airfoil, fillets)
             except (ValueError, RuntimeError, KeyError) as e:
