@@ -214,6 +214,12 @@ function plot() {
   ctx.fillStyle = '#8b98ab'; ctx.font = '11px system-ui';
   if (!recs.length) { ctx.fillText('Residuals appear here while the solver runs.', pad, H / 2); if ($('live')) $('live').textContent = ''; return; }
   const names = Object.keys(recs[recs.length - 1].residuals);
+  if (!names.length) {   // analytical fallback: one record with coefficients, no residuals
+    const r0 = recs[recs.length - 1];
+    ctx.fillText('Analytical fallback solver: no iterations.', pad, H / 2);
+    if ($('live')) $('live').textContent = r0.Cd === undefined ? '' : `CL ${r0.Cl.toFixed(4)}   CD ${r0.Cd.toFixed(4)}   Cm ${r0.Cm.toFixed(4)}`;
+    return;
+  }
   let lo = Infinity, hi = -Infinity;
   recs.forEach((r) => names.forEach((n) => { const v = r.residuals[n]; if (v > 0) { lo = Math.min(lo, Math.log10(v)); hi = Math.max(hi, Math.log10(v)); } }));
   lo = Math.floor(lo); hi = Math.ceil(hi); if (hi <= lo) hi = lo + 1;
@@ -288,7 +294,7 @@ $('run').addEventListener('click', async () => {
   if (!state.geom) return setStatus('Load a geometry first.', null, 'bad');
   try {
     $('run').disabled = true; $('cancel').hidden = false; state.residuals = []; plot();
-    const { job_id: id } = await api('/run', { json: request() });
+    const { job_id: id } = await api('/run', { json: { ...request(), fsi: null } });
     state.cfdJob = id;
     const j = await watch(id, (p) => setStatus(`${p.stage || p.state}: ${p.message || ''}`, p.progress));
     if (j.state !== 'done') throw new Error(j.error || j.state);

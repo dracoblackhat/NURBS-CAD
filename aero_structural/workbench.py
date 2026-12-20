@@ -97,7 +97,11 @@ class AeroStructuralStudy:
         if solver == "auto":
             solver = "openfoam" if self.runner.available else "panel"
         if solver == "panel":
-            return self.run_panel(callback)
+            aero = self.run_panel(callback)
+            if on_iteration:                 # one record, so status streams look the same as with OpenFOAM
+                on_iteration({"iter": 1, "time": 1.0, "residuals": {}, "Cd": aero["Cd"], "Cl": aero["Cl"],
+                              "Cm": aero["CmPitch"], "Cs": aero.get("Cs", 0.0)})
+            return aero
         self.backend = "openfoam"
         self.runner.run(self.case_dir, callback=callback, mesh=mesh, on_iteration=on_iteration)
         return self.results()

@@ -25,13 +25,13 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from .schemas import PRESET_SPECS, SimulationSpec
-from .estimate import drag_estimate
-from .geometry import load_geometry, UNIT_SCALE
-from .materials import MATERIALS
-from .openfoam import CaseSettings, OpenFOAMRunner, PRESETS, find_openfoam
-from .openfoam.case import body_levels, domain, estimate_cells, plan_layers
-from .workbench import AeroStructuralStudy
+from ..schemas import PRESET_SPECS, SimulationSpec
+from ..estimate import drag_estimate
+from ..geometry import load_geometry, UNIT_SCALE
+from ..materials import MATERIALS
+from ..openfoam import CaseSettings, OpenFOAMRunner, PRESETS, find_openfoam
+from ..openfoam.case import body_levels, domain, estimate_cells, plan_layers
+from ..workbench import AeroStructuralStudy
 
 router = APIRouter(prefix="/api/aero", tags=["aero_structural"])
 
@@ -106,8 +106,8 @@ class HardpointIn(BaseModel):
     name: str | None = None
 
 
-class StressIn(BaseModel):
-    cfd_job_id: str
+class FsiIn(BaseModel):
+    """Structural part of a run: material, skin, internal structure, supports."""
     material: str = "AL7075-T6"
     thickness_mm: float = Field(2.0, gt=0)
     load_factor: float = Field(1.5, gt=0)
@@ -120,6 +120,10 @@ class StressIn(BaseModel):
     wing_box: WingBoxIn | None = None                  # internal ribs and spars of a tagged lifting surface
     root_plane: PlaneIn | None = None                  # clamp every node on this plane (root / symmetry cut)
     hardpoints: list[HardpointIn] = []                 # clamped attachment points
+
+
+class StressIn(FsiIn):
+    cfd_job_id: str
 
 
 def _geom(gid):
@@ -143,8 +147,8 @@ def _register(geom, source):
 @router.get("/status")
 def status():
     of = find_openfoam()
-    from .fem.calculix import find_ccx
-    from .geometry import STANDARD_TAGS
+    from ..fem.calculix import find_ccx
+    from ..geometry import STANDARD_TAGS
     return {"openfoam": of, "calculix": find_ccx(), "standard_tags": STANDARD_TAGS, "presets": PRESETS, "materials": {k: m.to_dict() for k, m in MATERIALS.items()},
             "units": sorted(UNIT_SCALE), "samples": ["uav", "body"], "cpus": os.cpu_count(),
             "flight_presets": sorted(PRESET_SPECS)}
@@ -200,7 +204,7 @@ async def upload_patches(file: UploadFile = File(...)):
 
 @router.post("/geometry/sample/{name}")
 def sample_geometry(name: str):
-    from .samples import SAMPLES, load_sample
+    from ..samples import SAMPLES, load_sample
     if name not in SAMPLES:
         raise HTTPException(404, "unknown sample")
     return _register(load_sample(name), f"sample:{name}")
@@ -277,35 +281,51 @@ def _start(kind, fn):
     return {"job_id": jid}
 
 
-@router.post("/run")
-def run(body: SetupIn):
-    g = _geom(body.geometry_id)
-    cond = body.spec.condition()
-    settings = body.spec.case_settings()
-    runner = OpenFOAMRunner()
-    solver = body.engine if body.engine != "auto" else ("openfoam" if runner.available else "panel")
-    if solver == "openfoam" and not runner.available:
-        raise HTTPException(503, "OpenFOAM was not found on the server. Install OpenFOAM.com v2312 or later, set "
-                                 "AERO_OPENFOAM_BASHRC / AERO_OPENFOAM_DOCKER, or use the panel solver.")
+def run_fsi_job(job, study, body: FsiIn, base: float = 0.0, span: float = 1.0) -> dict:
+    """Structural step of a job: build the model, map the CFD load of ``study``, solve, export.
+    Stores the results on ``job`` and returns the summary."""
+    from .. import fsi_stress
 
-    def fn(job):
-        study = AeroStructuralStudy(g, cond, os.path.join(DATA, "runs", job["id"]), runner)
-        job["study"] = study
-        job["runner"] = runner
-        meta = study.setup(settings)
+    def tick(msg, frac):
+        job.update(stage="stress", message=msg, progress=base + span * frac)
+    tick("meshing the structure", 0.1)
+    structure = None
+    if body.wing_box is not None or study.geom.internal:
+        structure = fsi_stress.AirframeStructure(study.geom)
+        if body.wing_box is not None:
+            wb = body.wing_box
+            structure.wing_box(wb.patch, wb.ribs, tuple(wb.spars), wb.rib_thickness_mm * 1e-3,
+                               wb.spar_thickness_mm * 1e-3, wb.carry_through)
+    material = body.custom_material.model_dump() if body.custom_material else body.material
+    fsi = fsi_stress.FSIStress(study.geom, structure, material, body.thickness_mm * 1e-3,
+                               body.mesh_size_mm * 1e-3 if body.mesh_size_mm else None, body.backend, body.mapping)
+    if body.support_plane_x is not None:
+        fsi.fix(plane=("x", body.support_plane_x))
+    if body.root_plane is not None:
+        fsi.fix_root((body.root_plane.axis, body.root_plane.value))
+    for hp in body.hardpoints:
+        fsi.add_hardpoint(hp.point, hp.radius, hp.name)
+    tick("mapping the CFD load", 0.3)
+    fsi.apply_cfd(study.surface_load(), body.load_factor)
+    if body.total_mass:
+        fsi.set_total_mass(body.total_mass)
+    tick("solving", 0.5)
+    res = fsi.solve()
+    res.summary["load_factor"] = body.load_factor
+    job["stress_result"] = res.stress
+    job["fsi_result"] = res
+    job["study"] = study
+    job["stress_exports"] = fsi.export(res, os.path.join(study.workdir, "export_" + job["id"]))
+    return res.summary
 
-        def cb(stage, frac, msg):
-            job.update(stage=stage, message=msg,
-                       progress=0.25 * frac if stage == "mesh" else 0.25 + 0.75 * frac if stage == "solve" else 1.0)
-        aero = study.run_cfd(callback=cb, on_iteration=job["stream"].append, solver=solver)
-        report = study.report().model_dump()
-        job["exports"] = study.export_aero()
-        return {"aero": aero, "report": report, "history": study.history(),
-                "fields": [k for k in job["exports"] if not k.endswith("json")],
-                "spec": body.spec.model_dump(),
-                "case": {**{k: meta[k] for k in ("domain", "layers", "reynolds", "estimated_cells", "condition")},
-                         "solver": aero["solver"], "symmetry": study.half_model}}
-    return _start("cfd", fn)
+
+def check_fsi(study_geom, body: FsiIn):
+    if study_geom.shape is None:
+        raise HTTPException(422, "stress analysis needs CAD geometry (STEP, IGES or BREP), not STL")
+    if body.custom_material is None and body.material.upper() not in MATERIALS:
+        raise HTTPException(422, f"unknown material; known: {sorted(MATERIALS)}")
+    if body.wing_box is not None and body.wing_box.patch not in study_geom.patch_names:
+        raise HTTPException(422, f"wing box: no patch {body.wing_box.patch!r}; patches: {study_geom.patch_names}")
 
 
 @router.post("/stress")
@@ -314,44 +334,12 @@ def stress(body: StressIn):
     if cfd["kind"] != "cfd" or cfd["state"] != "done":
         raise HTTPException(409, "the CFD job has not finished")
     study = cfd["study"]
-    if study.geom.shape is None:
-        raise HTTPException(422, "stress analysis needs CAD geometry (STEP, IGES or BREP), not STL")
-    if body.custom_material is None and body.material.upper() not in MATERIALS:
-        raise HTTPException(422, f"unknown material; known: {sorted(MATERIALS)}")
-    if body.wing_box is not None and body.wing_box.patch not in study.geom.patch_names:
-        raise HTTPException(422, f"wing box: no patch {body.wing_box.patch!r}; patches: {study.geom.patch_names}")
+    check_fsi(study.geom, body)
 
     def fn(job):
-        from . import fsi_stress
-        job.update(stage="stress", message="meshing the structure", progress=0.1)
-        structure = None
-        if body.wing_box is not None or study.geom.internal:
-            structure = fsi_stress.AirframeStructure(study.geom)
-            if body.wing_box is not None:
-                wb = body.wing_box
-                structure.wing_box(wb.patch, wb.ribs, tuple(wb.spars), wb.rib_thickness_mm * 1e-3,
-                                   wb.spar_thickness_mm * 1e-3, wb.carry_through)
-        material = body.custom_material.model_dump() if body.custom_material else body.material
-        fsi = fsi_stress.FSIStress(study.geom, structure, material, body.thickness_mm * 1e-3,
-                                   body.mesh_size_mm * 1e-3 if body.mesh_size_mm else None, body.backend, body.mapping)
-        if body.support_plane_x is not None:
-            fsi.fix(plane=("x", body.support_plane_x))
-        if body.root_plane is not None:
-            fsi.fix_root((body.root_plane.axis, body.root_plane.value))
-        for hp in body.hardpoints:
-            fsi.add_hardpoint(hp.point, hp.radius, hp.name)
-        job.update(message="mapping the CFD load", progress=0.3)
-        fsi.apply_cfd(study.surface_load(), body.load_factor)
-        if body.total_mass:
-            fsi.set_total_mass(body.total_mass)
-        job.update(message="solving", progress=0.5)
-        res = fsi.solve()
-        res.summary["load_factor"] = body.load_factor
-        job["stress_result"] = res.stress
-        job["fsi_result"] = res
-        job["study"] = study
-        job["exports"] = fsi.export(res, os.path.join(study.workdir, "export_" + job["id"]))
-        return {"stress": res.summary, "fields": [k for k in job["exports"] if k != "json"]}
+        summary = run_fsi_job(job, study, body)
+        job["exports"] = job["stress_exports"]
+        return {"stress": summary, "fields": [k for k in job["exports"] if k != "json"]}
     return _start("stress", fn)
 
 
@@ -412,7 +400,7 @@ def job_export(jid: str, name: str):
     ex = j.get("exports")
     if j["state"] != "done" or not ex:
         raise HTTPException(409, "job not finished")
-    key = {"fields.json": "json", "display_fields.json": "display_json"}.get(name) or (
+    key = {"fields.json": "json", "display_fields.json": "display_json", "stress_fields.json": "stress_json"}.get(name) or (
         name[:-4] if name.endswith(".glb") else None)
     if key not in ex:
         raise HTTPException(404, f"available: {[k + '.glb' for k in ex if not k.endswith('json')] + ['fields.json', 'display_fields.json']}")
@@ -446,13 +434,15 @@ def job_surface(jid: str, mesh: str = "cfd"):
     j = _job(jid)
     if j["state"] != "done":
         raise HTTPException(409, "job not finished")
+    if j["kind"] == "cfd" and mesh in ("structure", "internal") and j.get("stress_result") is None:
+        raise HTTPException(404, "this job has no structural results")
     if j["kind"] == "cfd" and mesh == "display":
         d = j["study"].display_surface()
         tris = np.asarray(d["triangles"])
         return {"points": _b64(d["points"], "<f4"), "triangles": _b64(tris, "<u4"),
                 "fields": {k: _b64(np.asarray(v)[tris].mean(1), "<f4") for k, v in d["fields"].items()}}
-    if j["kind"] == "cfd":
-        from . import export
+    if j["kind"] == "cfd" and mesh not in ("structure", "internal"):
+        from .. import export
         study = j["study"]
         surf = study.surface()
         pts, tris, cell = export.expand_faces(surf, study.half_model)
@@ -503,7 +493,7 @@ def job_case(jid: str):
 
 def mount_static(app, path: str = "/aero"):
     from fastapi.staticfiles import StaticFiles
-    app.mount(path, StaticFiles(directory=os.path.join(os.path.dirname(__file__), "frontend"), html=True),
+    app.mount(path, StaticFiles(directory=os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend"), html=True),
               name="aero_structural")
 
 
@@ -518,3 +508,6 @@ def create_app():
         return RedirectResponse("/aero/")
     mount_static(app)
     return app
+
+
+from . import aero_router  # noqa: E402,F401  (adds POST /run, GET /status/{job_id}, GET /results/{job_id})

@@ -417,7 +417,7 @@ def test_api_fallback_flow(tmp_path, monkeypatch):
     assert set(presets) == {"subsonic_cruise", "transonic_maneuver", "supersonic_mach3_dash", "high_aoa_landing"}
     dash = client.post("/api/aero/setup", json={"geometry_id": g["id"], "spec": presets["supersonic_mach3_dash"]})
     assert dash.status_code == 200 and dash.json()["solver"] == "sonicFoam"
-    jid = client.post("/api/aero/run", json=req).json()["job_id"]
+    jid = client.post("/api/aero/run", json={**req, "fsi": None}).json()["job_id"]
     events = client.get(f"/api/aero/jobs/{jid}/stream").text
     assert "event: end" in events and '"state": "done"' in events
     job = client.get(f"/api/aero/jobs/{jid}").json()

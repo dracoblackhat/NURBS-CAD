@@ -46,7 +46,7 @@ Mount in the platform app with `app.include_router(aero_structural.api.router)` 
 | `loads.py` | surface loads and KD-tree / RBF mapping onto the structural mesh |
 | `structure.py`, `fem/` | gmsh shell mesh, CalculiX S6 backend, built-in MITC3 shell solver, inertia relief |
 | `export.py` | GLB with vertex colours and JSON fields |
-| `api.py`, `frontend/` | FastAPI router and Three.js page |
+| `api/__init__.py`, `api/aero_router.py`, `frontend/` | FastAPI router (geometry, jobs, exports; pipeline `run` / `status` / `results`) and Three.js page |
 
 ## Case generator and runner
 
@@ -87,6 +87,18 @@ flow is supersonic anywhere. Components are the tagged patches.
 `display_fields.json` (raw per-vertex values, patch index per triangle, the report). Local Mach is the
 isentropic edge Mach number from the wall pressure, not valid behind strong shocks. `cf_x` is the
 streamwise skin friction; negative means reversed wall flow (separation).
+
+## Pipeline API
+
+| Route | Purpose |
+|---|---|
+| `POST /api/aero/geometry` (or `/geometry/patches`, `/geometry/sample/{name}`) | upload the CAD part / assembly, returns `id` |
+| `POST /api/aero/run` | body `{geometry_id, spec, engine, fsi}`: write the case, run CFD, then the FSI stress step; returns `{job_id}`. `fsi` omitted = structural defaults, `fsi: null` = aerodynamics only |
+| `GET /api/aero/status/{job_id}` | JSON: state, progress, residual history and `CL` / `CD` / `Cm` history (`?since=n`). With `?stream=true` or `Accept: text/event-stream`: live `residual`, `progress`, `end` events |
+| `GET /api/aero/results/{job_id}` | `coefficients`, `forces`, `drag_breakdown`, `stress` (peak von Mises, safety factor, tip deflection, force conservation) and `overlays` (`cp`, `mach`, `cf`, `von_mises`, `displacement`, `safety_factor`, `deformed`: GLB URL, range, unit) plus `fields_json` URLs |
+
+`engine: "auto"` uses OpenFOAM when it is installed and the analytical panel solver otherwise, so the whole
+pipeline (and `pytest`) runs on machines without OpenFOAM or CalculiX. `tests/test_aero_router.py` needs neither.
 
 ## One-way FSI stress
 
