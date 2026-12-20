@@ -119,9 +119,8 @@ def _side(e1, r1, h1, e2, r2, h2, t1, t2, body, n_edge, upper: bool):
 
 def _finish(upper, lower, origin):
     """Shift the nose to the origin and make the shared end points identical."""
-    upper = upper - origin
-    lower = lower - origin
-    lower = lower.at[0].set(upper[0]).at[-1].set(upper[-1])
+    upper = (upper - origin).at[0].set(0.0)
+    lower = (lower - origin).at[0].set(0.0).at[-1].set(upper[-1])
     return upper, lower
 
 

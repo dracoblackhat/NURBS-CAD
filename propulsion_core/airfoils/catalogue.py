@@ -173,10 +173,36 @@ def list_entries() -> list[dict]:
             for e in CATALOGUE.values()]
 
 
-def get(entry_id: str) -> Entry:
-    if entry_id not in CATALOGUE:
+def resolve(entry_id: str) -> str:
+    """Canonical id of an entry; ids are case-insensitive (``NASA_ROTOR_37``)."""
+    key = str(entry_id).strip().lower()
+    if key not in CATALOGUE:
         raise KeyError(f"unknown catalogue entry '{entry_id}'; choose from {sorted(CATALOGUE)}")
-    return CATALOGUE[entry_id]
+    return key
+
+
+def get(entry_id: str) -> Entry:
+    return CATALOGUE[resolve(entry_id)]
+
+
+def groups() -> dict[str, list[str]]:
+    """Entry ids by family: nasa_rotors, nasa_stages, nasa_e3, vki, t106."""
+    out = dict(nasa_rotors=[], nasa_stages=[], nasa_e3=[], vki=[], t106=[], other=[])
+    for k in sorted(CATALOGUE):
+        key = ("nasa_rotors" if k.startswith("nasa_rotor") else "nasa_stages" if k.startswith("nasa_stage")
+               else "nasa_e3" if "_e3_" in k else "vki" if k.startswith("vki") else "t106" if k.startswith("t106")
+               else "other")
+        out[key].append(k)
+    return {k: v for k, v in out.items() if v}
+
+
+def group(name: str) -> list[Entry]:
+    """Entries of one family, e.g. ``group("NASA_E3")``."""
+    g = groups()
+    key = str(name).strip().lower()
+    if key not in g:
+        raise KeyError(f"unknown catalogue group '{name}'; groups are {sorted(g)}")
+    return [CATALOGUE[k] for k in g[key]]
 
 
 def to_dict(entry: Entry) -> dict:
@@ -201,7 +227,7 @@ def reconstruct(entry_id: str, n_span: int = 5) -> dict:
     if kind == "cascade":
         a_in, a_out = _v(e, "inlet_angle"), -_v(e, "exit_angle")
         sol = _v(e, "chord") / _v(e, "pitch")
-        mach = 0.15 if entry_id == "vki_ls89" else 0.3
+        mach = 0.15 if e.id == "vki_ls89" else 0.3
         s = section_for(a_in, a_out, mach, sol, 0.5, True, False)
         if "le_radius_over_chord" in e.design:
             s["params"] = dict(le_factor=math.sqrt(_v(e, "le_radius_over_chord") / 1.1019) / s["tc"])
@@ -556,6 +582,7 @@ def instantiate_catalogue_stage(entry_id: str, geometry: dict, target: str, part
     mean radius. Returns dict(geometry=<copy with the rows replaced>, rows,
     similarity, warnings); the returned geometry goes straight to
     ``cad_ocp.build_parts``."""
+    entry_id = resolve(entry_id)
     e = get(entry_id)
     if not e.rows:
         raise ValueError(f"'{entry_id}' has no blade rows to instantiate (design data only)")

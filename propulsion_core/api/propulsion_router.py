@@ -299,6 +299,127 @@ def generate_cad(req: GenerateCadRequest):
                 manifest_url=f["engine.manifest.json"], files=f)
 
 
+# ------------------------------------------- catalogue + live section preview
+@router.get("/catalogue")
+def catalogue_all():
+    """Everything the blade wizard can pick from: the NASA rotors and stages,
+    VKI LS89, T106 and E3 presets, and the section generator families."""
+    from dataclasses import asdict
+    entries = af_catalogue.list_entries()
+    for e in entries:
+        full = af_catalogue.get(e["id"])
+        e["design"] = {k: dict(value=v.value, unit=v.unit, checked=v.checked) for k, v in full.design.items()}
+        if full.flowpath is not None:
+            e["flowpath"] = full.flowpath.model_dump()
+        if full.cascade is not None:
+            e["cascade"] = dict(pitch_to_chord=full.cascade.pitch_to_chord, exit_mach_design=full.cascade.exit_mach_design,
+                                coordinates=full.cascade.coordinates.provenance)
+    gens = [dict(id=k, name=c.__name__, fields=c()._asdict(), doc=(c.__doc__ or "").strip().split("\n\n")[0])
+            for k, c in af_generators.GENERATORS.items()]
+    return base._clean(dict(entries=entries, groups=af_catalogue.groups(), generators=gens,
+                            families=[dict(id=f, label=af_sections.LABELS[f]) for f in af_sections.FAMILIES],
+                            rules=asdict(af_design.RULES), seed_hints=af_selector.SEED_HINTS,
+                            count=len(entries)))
+
+
+class PreviewRequest(BaseModel):
+    """Either flow conditions (the auto-designer picks and sizes the section) or
+    explicit generator ``params``; both may be given (params override)."""
+    family: Literal["auto", "naca65", "cda", "dca", "mca", "turbine"] = "auto"
+    flow_in: float | None = Field(None, ge=-80, le=80, description="inlet flow angle [deg], positive against rotation")
+    flow_out: float | None = Field(None, ge=-80, le=80)
+    mach: float = Field(0.7, ge=0.05, le=2.5, description="inlet Mach number seen by the blade")
+    solidity: float = Field(1.2, gt=0.2, le=4)
+    span: float = Field(0.5, ge=0, le=1)
+    turbine: bool = False
+    rotor: bool = True
+    chord: float = Field(1.0, gt=0)
+    params: dict[str, float | list[float] | None] = Field(default_factory=dict)
+    n: int = Field(121, ge=41, le=401)
+
+
+def _camber_thickness(up: np.ndarray, lo: np.ndarray):
+    """Camber line and thickness from the two sides: for every upper point the
+    nearest lower point; the mid point is on the camber line, the gap is the thickness."""
+    d = np.linalg.norm(up[:, None, :] - lo[None, :, :], axis=2)
+    j = d.argmin(1)
+    cam = 0.5 * (up + lo[j])
+    t = d[np.arange(len(up)), j]
+    chord_vec = up[-1] - up[0]
+    c = float(np.linalg.norm(chord_vec))
+    xc = (cam - up[0]) @ chord_vec / c ** 2
+    order = np.argsort(xc)
+    return cam[order], xc[order], t[order], c
+
+
+_COORD_JIT: dict = {}
+
+
+def _fast_coordinates(family: str, g, n: int):
+    """Generator coordinates through a per-family jitted function (milliseconds once compiled)."""
+    import jax
+    import jax.numpy as jnp
+    key = (family, n, None if family != "cda" else (len(g.suction), g.stagger is None))
+    if key not in _COORD_JIT:
+        _COORD_JIT[key] = jax.jit(lambda q: q.coordinates(n))
+    q = g._replace(**{f: jnp.asarray(getattr(g, f), float) for f in g._fields if getattr(g, f) is not None})
+    up, lo = (np.array(a) for a in _COORD_JIT[key](q))
+    lo[0], lo[-1] = up[0], up[-1]          # a compiled graph may round the shared tail point twice (1e-20)
+    return up, lo
+
+
+@router.post("/preview-airfoil")
+def preview_airfoil(req: PreviewRequest):
+    """2D section for live plotting: closed upper/lower coordinates, camber line,
+    thickness distribution and the Mach / loading data behind the choice."""
+    meta: dict = dict(mach=req.mach, solidity=req.solidity, span=req.span, turbine=req.turbine, rotor=req.rotor)
+    try:
+        if req.flow_in is not None and req.flow_out is not None:
+            fam = None if req.family == "auto" else req.family
+            turbine = req.turbine or fam == "turbine"
+            sec = af_design.section_for(req.flow_in, req.flow_out, req.mach, req.solidity, req.span, turbine,
+                                        req.rotor, fam)
+            g = af_generators.from_section(sec, req.chord, req.chord / req.solidity)
+            meta.update({k: sec[k] for k in ("flow_in", "flow_out", "turning", "incidence", "deviation", "metal_in",
+                                              "metal_out", "camber", "stagger", "tc", "diffusion_factor", "de_haller",
+                                              "zweifel") if k in sec})
+            meta["selected_by"] = "mach_and_loading" if fam is None else "user"
+            meta["limits"] = dict(diffusion_factor=af_selector.GUARD.df_limit, subsonic_max=af_design.RULES.cda_max,
+                                  dca_max=af_design.RULES.dca_max)
+            if "diffusion_factor" in sec:
+                meta["diffusion_ok"] = bool(sec["diffusion_factor"] <= af_selector.GUARD.df_limit)
+            family = sec["family"]
+        else:
+            if req.family == "auto":
+                raise KeyError("family 'auto' needs flow_in and flow_out; or name a family and give its params")
+            family = req.family
+            g = af_generators.GENERATORS[family]()
+            if family not in ("turbine",) and "chord" not in req.params:
+                g = g._replace(chord=req.chord)
+            meta["selected_by"] = "user"
+        bad = set(req.params) - set(type(g)._fields)
+        if bad:
+            raise KeyError(f"{family} has no parameter {sorted(bad)}; it takes {list(type(g)._fields)}")
+        g = g._replace(**req.params)
+        if family == "cda":
+            g = g._replace(suction=np.asarray(g.suction, float), pressure=np.asarray(g.pressure, float))
+        up, lo = _fast_coordinates(family, g, req.n)
+        props = {k: (v if isinstance(v, str) else np.asarray(v).tolist()) for k, v in g.info().items()}
+    except (KeyError, TypeError) as e:
+        raise HTTPException(422, str(e).strip("'\""))
+    if not (np.isfinite(up).all() and np.isfinite(lo).all()):
+        raise HTTPException(422, "these parameters do not give a valid section")
+    cam, xc, t, chord = _camber_thickness(up, lo)
+    loop = np.r_[up, lo[-2:0:-1]]
+    props.update(max_thickness=float(t.max()), tc=float(t.max() / float(props["chord"])),
+                 area=float(0.5 * abs(np.sum(loop[:, 0] * np.roll(loop[:, 1], -1) - np.roll(loop[:, 0], -1) * loop[:, 1]))))
+    return base._clean(dict(
+        family=family, generator=type(g).__name__, parameters=g.to_dict(), upper=up, lower=lo,
+        outline=np.asarray(af_generators.outline(up, lo)), closed=True, camber_line=cam,
+        thickness=dict(x_over_c=xc, t_over_c=t / chord, max=float(t.max() / chord), at=float(xc[int(t.argmax())])),
+        properties=props, metadata=meta))
+
+
 # ------------------------------------------------------------------ airfoils
 @router.get("/airfoils/families")
 def airfoil_families():

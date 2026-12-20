@@ -206,6 +206,12 @@ Mass properties are those of the solids as modelled (casings solid between flow 
   `extras` tags, `tags.json` and `openfoam/` (`export_openfoam`: one STL per patch in metres under `constant/triSurface`,
   `snappyHexMeshDict.geometry`, `MRFProperties.zones` with the shaft speeds). `/generate-cad` takes `stacking` and
   `section_curve` and serves `engine_aero_structural.step`, `engine_openfoam.zip` and `tags.json`.
+- Wizard endpoints: `GET /api/propulsion/catalogue` (every NASA, VKI, T106 and E3 entry with its design data, the groups
+  `nasa_rotors`, `nasa_stages`, `nasa_e3`, `vki`, `t106`, and the generator families with their fields) and
+  `POST /api/propulsion/preview-airfoil` (flow angles + Mach number, or explicit generator `params`; returns upper/lower
+  coordinates, closed outline, camber line, thickness distribution, and Mach / diffusion-factor / Zweifel metadata;
+  about 15 ms once a family is compiled). Catalogue ids are case-insensitive (`NASA_ROTOR_37`).
+  Verification suite: `tests/test_propulsion_airfoils_verification.py`.
 - API: `GET /api/propulsion/airfoils/families`, `POST .../airfoils/section`, `POST .../airfoils/select`,
   `GET .../airfoils/catalogue`, `GET .../airfoils/catalogue/{id}`, `POST .../airfoils/catalogue/{id}/instantiate`,
   `GET .../airfoils/surrogate/{id}`; `/generate-cad` takes `catalogue=[{entry, target, part, fit}]`; `/solve` returns the sections of

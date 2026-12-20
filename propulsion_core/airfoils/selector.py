@@ -550,6 +550,7 @@ def morph_turbine_seed(entry_id: str, geometry: dict, target: str, pressure_rati
 def morph_seed(entry_id: str, geometry: dict, target: str, pressure_ratio: float | None = None,
                mass_flow: float | None = None, part: str | None = None, fit: str = "axial_chord") -> dict:
     """Catalogue-seeded design of one row or stage (compressor tables or turbine cascades)."""
+    entry_id = C.resolve(entry_id)
     e = C.get(entry_id)
     if e.cascade is not None:
         return morph_turbine_seed(entry_id, geometry, target, pressure_ratio, mass_flow)
