@@ -151,13 +151,14 @@ Mass properties are those of the solids as modelled (casings solid between flow 
   where the family changes along the span.
 - `catalogue.py` + `data/*.json`: 16 entries validated by pydantic schemas (`Entry`, `Datum`, `BladeTable`,
   `Cascade`, `Flowpath`, `SurrogateSchema`). `PROPULSION_CATALOGUE_DIR` names a folder with your own entries.
-  - **NASA Rotors 35, 36, 37, 38 and Stages 35 to 38** carry the 11-station blade-element tables of
-    NASA TP-1338, TP-1974, TP-1659 and TP-2001 (radii, blade angles at inlet, transition and outlet,
-    edge and maximum thickness, chord, setting angle, solidity). They were read from the text layer of
-    scanned reports: `check_table()` cross-checks camber against the angles and solidity against chord,
-    radius and blade count; `table_stations()` returns SI arrays and lists every cell it filled or derived.
-    Rotor 37 also has its design blade-element data (relative Mach, D-factor, incidence, deviation).
-    For Rotor 67 only the tip station could be read.
+  - **NASA Rotors 35, 36, 37, 38, 67 and Stages 35 to 38** carry the blade-element tables of NASA
+    TP-1338, TP-1974, TP-1659, TP-2001 and TP-1493 (radii, blade angles at inlet, transition and outlet,
+    edge and maximum thickness, chord, setting angle, solidity; 11 stations, 13 for Rotor 67),
+    transcribed from the page images of the NTRS scans. `check_table()` cross-checks camber against the
+    angles and solidity against chord, radius and blade count: all nine tables pass with no gaps.
+    `table_stations()` returns SI arrays and, for a table with gaps, lists every cell it filled or
+    derived. Rotor 37 also has its design blade-element data (relative Mach, D-factor, incidence,
+    deviation); Stage 36 has its measured overall performance at design speed.
   - `table_sections()` draws sections through a table with the MCA generator; `reconstruct()` is the
     older stand-in from overall design data.
   - **Cascades** (VKI LS89, T106A, T106C): pitch/chord, exit Mach and Reynolds envelope. The measured
@@ -166,8 +167,8 @@ Mass properties are those of the solids as modelled (casings solid between flow 
   - **E3 fan, HPC, HPT, LPT**: stage-count presets (`flowpath_preset()` gives EngineSpec fields); blade
     counts per row are not transcribed.
   - **PLAID Rotor37** data-set schema on the Rotor 37 entry (`surrogate_schema`, `load_surrogate_samples`,
-    `benchmark_surrogate(samples, predict)`), with `meanline_rotor()` as a 1D yardstick (about 6 % high in
-    pressure ratio for Rotor 37 at design). The data set itself is not bundled.
+    `benchmark_surrogate(samples, predict)`), with `meanline_rotor()` as a 1D yardstick (4 to 6 % high in
+    pressure ratio for Rotors 37 and 67 at design). The data set itself is not bundled.
   - `instantiate_catalogue_stage(entry, geometry, "fan_1")` maps a catalogue rotor, stator or stage by
     span fraction onto the engine's annulus: angles, t/c, shape and solidity are kept, chord is scaled
     (`fit="axial_chord"` or `"aspect_ratio"`), blade count follows from solidity. It reports scale,

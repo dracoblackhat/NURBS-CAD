@@ -7,11 +7,13 @@ folder with your own entries, and ``load_entry`` reads a single file.
 Every scalar is a ``Datum`` with its source and a ``checked`` flag
 (checked=False: quoted from the literature and not compared with the report).
 
-Blade rows of the NASA stages carry the spanwise blade-element table of the
-report (``BladeTable``, provenance ``published_ocr``): radii, blade angles,
-thicknesses, chord and setting angle at 11 stations. They were read from the
-text layer of scanned reports, so ``check_table`` cross-checks them and
-``table_stations`` says which cells it had to fill or derive.
+Blade rows of the NASA rigs carry the spanwise blade-element table of the
+report (``BladeTable``): radii, blade angles, thicknesses, chord and setting
+angle at 11 stations (13 for Rotor 67), transcribed from the page images of
+the NTRS scans (provenance ``published``). ``check_table`` cross-checks a
+table against itself; ``table_stations`` completes a table that has gaps
+(provenance ``published_ocr``, e.g. one you add from a poor scan) and says
+which cells it filled or derived.
 
 Measured cascade profiles (LS89, T106) are not bundled: ``attach_coordinates``
 registers a coordinate file you supply; until then ``reconstruct`` gives a
@@ -384,6 +386,8 @@ def table_stations(entry_id: str, row: str = "rotor", fill: bool = True) -> dict
             m = np.isfinite(a["kappa_in"]) & np.isfinite(a["kappa_out"])
             a["stagger"][m] = 0.5 * (a["kappa_in"] + a["kappa_out"])[m]
             note(derived, "stagger", np.flatnonzero(m))
+            a["stagger"], idx = _fill_line(span, a["stagger"])
+            note(filled, "stagger", idx)
         m = ~np.isfinite(a["kappa_out"]) & np.isfinite(a["stagger"]) & np.isfinite(a["kappa_in"])
         a["kappa_out"][m] = (2 * a["stagger"] - a["kappa_in"])[m]
         note(derived, "kappa_out", np.flatnonzero(m))

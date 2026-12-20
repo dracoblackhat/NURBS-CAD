@@ -9,6 +9,7 @@ from propulsion_core import EngineSpec
 from propulsion_core.airfoils import catalogue as C
 
 ROTORS = ["nasa_rotor_35", "nasa_rotor_36", "nasa_rotor_37", "nasa_rotor_38"]
+TABLES = [(r, "rotor") for r in ROTORS + ["nasa_rotor_67"]] + [(f"nasa_stage_{k}", "stator") for k in (35, 36, 37, 38)]
 STAGES = ["nasa_stage_35", "nasa_stage_36", "nasa_stage_37", "nasa_stage_38"]
 
 
@@ -42,7 +43,7 @@ def test_user_entries_load_from_a_folder(tmp_path):
 @pytest.mark.parametrize("entry", ROTORS)
 def test_rotor_tables_are_complete_and_self_consistent(entry):
     t = C.blade_table(entry)
-    assert t.provenance == "published_ocr" and len(t.stations) == 11 and "NASA TP-" in t.source
+    assert t.provenance == "published" and len(t.stations) == 11 and "NASA TP-" in t.source
     assert t.blades == C.get(entry).design["blades"].value
     a = C.table_stations(entry)
     assert np.all(np.diff(a["span"]) > 0) and a["span"][0] == 0 and a["span"][-1] == 1
@@ -60,36 +61,77 @@ def test_rotor_tables_are_complete_and_self_consistent(entry):
     assert u_tip == pytest.approx(C.get(entry).design["tip_speed"].value, rel=0.01)
 
 
-def test_cross_checks_catch_reading_errors():
-    for entry in ("nasa_rotor_35", "nasa_rotor_36", "nasa_rotor_38"):
-        c = C.check_table(entry)
-        assert c["ok"] and c["camber_residual_deg"] < 0.02 and c["solidity_residual"] < 0.006 and c["checked_cells"] >= 18
-    c = C.check_table("nasa_rotor_37")                          # one cell of the scan disagrees with its neighbours
-    assert not c["ok"] and len(c["issues"]) == 1 and "70 %" in c["issues"][0]
-    assert c["missing"]["r_in"] == 2
-    # a deliberately wrong chord is caught
+@pytest.mark.parametrize("entry,row", TABLES)
+def test_published_tables_pass_their_cross_checks(entry, row):
+    c = C.check_table(entry, row)
+    assert c["provenance"] == "published" and c["ok"] and not c["missing"], c["issues"]
+    assert c["camber_residual_deg"] < 0.02 and c["solidity_residual"] < 0.001 and c["checked_cells"] == 2 * c["stations"]
+    a = C.table_stations(entry, row)
+    assert a["filled"] == {} and a["derived"] == {}                      # nothing had to be completed
+
+
+def test_cross_checks_catch_a_wrong_cell():
     t = C.blade_table("nasa_rotor_35")
-    keep = t.stations[3].chord
+    keep = t.stations[3].chord, t.stations[6].camber
     try:
-        t.stations[3].chord = keep - 0.1
-        assert any("solidity" in m for m in C.check_table("nasa_rotor_35")["issues"])
+        t.stations[3].chord, t.stations[6].camber = keep[0] - 0.1, keep[1] - 0.8
+        issues = C.check_table("nasa_rotor_35")["issues"]
+        assert len(issues) == 2 and any("solidity" in m for m in issues) and any("camber" in m and "70 %" in m for m in issues)
     finally:
-        t.stations[3].chord = keep
+        t.stations[3].chord, t.stations[6].camber = keep
+    assert C.check_table("nasa_rotor_35")["ok"]
 
 
-def test_missing_cells_are_filled_and_reported():
-    a = C.table_stations("nasa_rotor_37")
-    assert a["filled"]["r_in"] == [0, 10] and a["filled"]["stagger"] == [0] and a["derived"]["chord"] == [0]
-    raw = C.table_stations("nasa_rotor_37", fill=False)
+@pytest.fixture
+def gappy():
+    """A copy of Rotor 37 with cells removed, as a table read from a poor scan would be."""
+    d = C.to_dict(C.get("nasa_stage_37"))
+    d.pop("unchecked")
+    d.update(id="gappy", name="gappy")
+    rot = C.to_dict(C.get("nasa_rotor_37"))["rows"]["rotor"]
+    rot["provenance"] = "published_ocr"
+    st = rot["stations"]                                              # tip first
+    for i in (0, 10):
+        st[i]["r_in"] = st[i]["r_out"] = None
+    st[10]["chord"] = st[10]["stagger"] = st[10]["camber"] = None
+    d["rows"]["rotor"] = rot
+    sta = d["rows"]["stator"]
+    for q in sta["stations"]:
+        q["chord"] = q["stagger"] = q["solidity"] = q["camber"] = None
+    sta["stations"][10]["kappa_out"] = None
+    C.register(C.Entry.model_validate(d))
+    yield "gappy"
+    C.CATALOGUE.pop("gappy", None)
+
+
+def test_missing_cells_are_filled_and_reported(gappy):
+    a = C.table_stations(gappy)
+    full = C.table_stations("nasa_rotor_37")
+    assert a["filled"]["r_in"] == [0, 10] and a["filled"]["stagger"] == [0] and a["derived"]["chord"] == [0] and a["derived"]["camber"] == [0]
+    raw = C.table_stations(gappy, fill=False)
     assert np.isnan(raw["r_in"][[0, 10]]).all() and np.isfinite(raw["r_in"][1:10]).all()
-    assert a["r_in"][-1] == pytest.approx(0.2525, abs=0.002) and a["r_in"][0] == pytest.approx(0.1775, abs=0.002)
-    s = C.table_stations("nasa_stage_35", "stator")
-    assert set(s["derived"]) >= {"chord", "stagger"} and len(s["derived"]["chord"]) == 11
+    # the fills land close to the printed values
+    assert a["r_in"] == pytest.approx(full["r_in"], abs=1.5e-3) and a["chord"][0] == pytest.approx(full["chord"][0], rel=0.01)
+    assert a["stagger"][0] == pytest.approx(full["stagger"][0], abs=0.5) and a["camber"][0] == pytest.approx(full["camber"][0])
+    assert C.check_table(gappy)["missing"]["r_in"] == 2
+    s = C.table_stations(gappy, "stator")
+    ref = C.table_stations("nasa_stage_37", "stator")
+    assert len(s["derived"]["chord"]) == 11 and len(s["derived"]["stagger"]) == 10 and s["filled"]["stagger"] == [0] and s["derived"]["kappa_out"] == [0]
+    assert np.isfinite(s["kappa_out"]).all() and np.isfinite(s["stagger"]).all()
     height = s["r"][-1] - s["r"][0]
-    assert height / s["chord"][0] == pytest.approx(1.26, abs=0.08)
-    s37 = C.table_stations("nasa_stage_37", "stator")
-    assert "chord" not in s37["derived"] and len(s37["derived"]["kappa_out"]) == 11
-    assert np.all(np.abs(s37["kappa_out"]) < 8)                 # stators turn the flow back to axial
+    assert height / s["chord"][0] == pytest.approx(1.26, abs=0.02)          # from the stator aspect ratio
+    assert s["chord"].mean() == pytest.approx(ref["chord"].mean(), rel=0.08)
+    assert np.abs(s["stagger"] - ref["stagger"]).max() < 2.0              # chord angle of a circular arc
+
+
+def test_rotor_67_table():
+    a = C.table_stations("nasa_rotor_67")
+    assert len(a["span"]) == 13 and a["blades"] == 22
+    assert a["r_in"][0] / a["r_in"][-1] == pytest.approx(0.375, abs=0.001)          # inlet hub/tip ratio of the report
+    assert a["kappa_out"][0] == pytest.approx(-21.38) and a["camber"][0] == pytest.approx(60.74)   # hub turns past axial
+    assert (a["r"][-1] - a["r"][0]) / a["chord"].mean() == pytest.approx(1.56, abs=0.06)
+    m = C.meanline_rotor("nasa_rotor_67")
+    assert m["tip_relative_mach"] == pytest.approx(1.38, abs=0.04) and m["pressure_ratio"] == pytest.approx(1.629, rel=0.06)
 
 
 @pytest.mark.parametrize("stage", STAGES)
@@ -115,8 +157,7 @@ def test_sections_from_table_follow_the_published_angles():
     assert np.linalg.norm(xy[i] - xy[j]) == pytest.approx(tip["chord"], rel=0.01)
     five = C.table_sections("nasa_rotor_38", spans=[0, 0.25, 0.5, 0.75, 1.0], with_coordinates=False)["sections"]
     assert [q["span"] for q in five] == [0, 0.25, 0.5, 0.75, 1.0] and "coordinates" not in five[0]
-    with pytest.raises(ValueError):
-        C.table_sections("nasa_rotor_67")                       # only the tip station of this table could be read
+    assert len(C.table_sections("nasa_rotor_67", with_coordinates=False)["sections"]) == 13
 
 
 def test_rotor_37_design_elements_and_meanline():
@@ -239,9 +280,9 @@ def test_instantiate_targets_and_errors(engine):
     r = C.instantiate_catalogue_stage("nasa_rotor_38", engine, "hpc_rotor_2")
     assert list(r["rows"]) == ["rotor"] and r["rows"]["rotor"]["name"] == "hpc_rotor_2"
     r = C.instantiate_catalogue_stage("nasa_stage_35", engine, "hpc_1", part="stator")
-    assert r["rows"]["stator"]["name"] == "hpc_stator_1" and r["similarity"]["stator"]["derived"]
+    assert r["rows"]["stator"]["name"] == "hpc_stator_1" and r["similarity"]["stator"]["derived"] == {}
     r67 = C.instantiate_catalogue_stage("nasa_rotor_67", engine, "fan_1")
-    assert r67["similarity"]["rotor"]["basis"] == "reconstruction" and any("incomplete" in w for w in r67["warnings"])
+    assert r67["similarity"]["rotor"]["basis"] == "published_table" and r67["similarity"]["rotor"]["blades_catalogue"] == 22
     with pytest.raises(KeyError):
         C.instantiate_catalogue_stage("nasa_stage_37", engine, "hpc_42")
     with pytest.raises(ValueError):
@@ -279,10 +320,10 @@ def client(tmp_path_factory):
 def test_catalogue_endpoints(client):
     lst = client.get("/api/propulsion/airfoils/catalogue").json()["entries"]
     by = {e["id"]: e for e in lst}
-    assert by["nasa_stage_37"]["rows"] == dict(rotor="published_ocr", stator="published_ocr") and by["t106c"]["has"]["cascade"]
+    assert by["nasa_stage_37"]["rows"] == dict(rotor="published", stator="published") and by["t106c"]["has"]["cascade"]
     e = client.get("/api/propulsion/airfoils/catalogue/nasa_stage_37").json()
     rot = e["rows"]["rotor"]
-    assert len(rot["stations"]["span"]) == 11 and not rot["check"]["ok"] and rot["filled"]["r_in"] == [0, 10]
+    assert len(rot["stations"]["span"]) == 11 and rot["check"]["ok"] and rot["filled"] == {}
     assert len(rot["sections"]) == 5 and rot["design_elements"]["stations"][0]["rel_mach_in"] == 1.493
     assert e["rows"]["stator"]["check"]["ok"]
     c = client.get("/api/propulsion/airfoils/catalogue/vki_ls89").json()
@@ -304,6 +345,6 @@ def test_instantiate_endpoint_and_cad_with_catalogue_rows(client):
     assert client.post("/api/propulsion/airfoils/catalogue/ge_e3_hpc/instantiate", json=dict(spec=spec, target="hpc_1")).status_code == 422
     cad = client.post("/api/propulsion/generate-cad", json=dict(spec=spec, blades="faces", catalogue=[dict(entry="nasa_rotor_67", target="fan_1", part="rotor")]))
     assert cad.status_code == 200 and cad.json()["watertight"]
-    assert any("nasa_rotor_67" in w for w in cad.json()["warnings"])
+    assert len(client.get("/api/propulsion/airfoils/catalogue/nasa_stage_36").json()["benchmarks"]) == 5
     plain = client.post("/api/propulsion/generate-cad", json=dict(spec=spec, blades="faces"))
     assert plain.json()["id"] != cad.json()["id"]
