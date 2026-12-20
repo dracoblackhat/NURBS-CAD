@@ -210,7 +210,7 @@ function plot() {
   ctx.clearRect(0, 0, W, H);
   const recs = state.residuals;
   ctx.fillStyle = '#8b98ab'; ctx.font = '11px system-ui';
-  if (!recs.length) { ctx.fillText('Residuals appear here while the solver runs.', pad, H / 2); return; }
+  if (!recs.length) { ctx.fillText('Residuals appear here while the solver runs.', pad, H / 2); if ($('live')) $('live').textContent = ''; return; }
   const names = Object.keys(recs[recs.length - 1].residuals);
   let lo = Infinity, hi = -Infinity;
   recs.forEach((r) => names.forEach((n) => { const v = r.residuals[n]; if (v > 0) { lo = Math.min(lo, Math.log10(v)); hi = Math.max(hi, Math.log10(v)); } }));
@@ -227,6 +227,9 @@ function plot() {
     recs.forEach((r) => { const v = r.residuals[n]; if (!(v > 0)) return; const x = X(r.iter), y = Y(Math.log10(v)); if (started) ctx.lineTo(x, y); else { ctx.moveTo(x, y); started = true; } });
     ctx.stroke(); ctx.fillStyle = colours[k % colours.length]; ctx.fillText(n, W - 62, 16 + 14 * k);
   });
+  const last = recs[recs.length - 1], live = $('live');
+  if (live) live.textContent = last.Cd === undefined ? `iteration ${last.iter}`
+    : `iteration ${last.iter}   CL ${last.Cl.toFixed(4)}   CD ${last.Cd.toFixed(4)}   Cm ${last.Cm.toFixed(4)}`;
 }
 
 function watch(jobId, onProgress) {

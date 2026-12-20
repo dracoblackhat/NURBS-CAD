@@ -61,6 +61,7 @@ class Geometry:
     tri_patch: np.ndarray | None = None  # (m,) patch index of each triangle
     patch_meta: dict = field(default_factory=dict)   # name -> {"type": "wall" | "engine_face" | "nozzle_exit", ...}
     zones: list = field(default_factory=list)        # rotating (MRF) zones: dicts with name, vertices, triangles, ...
+    bodies: list = field(default_factory=list)       # body names when loaded from an assembly
 
     def __post_init__(self):
         if self.tri_patch is None:
@@ -332,7 +333,7 @@ def tessellate(shape, deflection: float, angular: float = 0.3):
 
 def load_geometry(source, unit: str = "mm", forward=(-1.0, 0.0, 0.0), up=(0.0, 0.0, 1.0),
                   deflection: float | None = None, name: str | None = None, tags: dict | None = None,
-                  parts: dict | None = None) -> Geometry:
+                  parts: dict | None = None, fuse: bool = True) -> Geometry:
     """Load an airframe.
 
     ``source`` is a STEP/IGES/BREP/STL path, a cadquery object or an OCP shape.
@@ -351,6 +352,12 @@ def load_geometry(source, unit: str = "mm", forward=(-1.0, 0.0, 0.0), up=(0.0, 0
         return load_patches(source, name=name)
     scale = UNIT_SCALE[unit]
     rot = _frame(forward, up)
+    named = named_bodies(source)
+    if named is not None:
+        # an assembly (or a dict of named bodies): every body becomes a patch
+        name = name or getattr(source, "name", None) or "assembly"
+        parts = {**named, **{k: _unwrap(v) for k, v in (parts or {}).items()}}
+        source = _union(list(named.values())) if fuse else _compound(list(named.values()))
     if isinstance(source, (str, os.PathLike)):
         path = os.fspath(source)
         name = name or os.path.splitext(os.path.basename(path))[0]
@@ -388,9 +395,95 @@ def load_geometry(source, unit: str = "mm", forward=(-1.0, 0.0, 0.0), up=(0.0, 0
     if parts:
         for pname, faces in _faces_by_part(geom, parts, tr, 1e-4 * diag).items():
             geom.tag(pname, faces=faces)
+    if named is not None:
+        geom.bodies = list(named)
     for pname, faces in (tags or {}).items():
         geom.tag(pname, faces=faces)
     return geom
+
+
+def _compound(shapes):
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Compound
+    comp, builder = TopoDS_Compound(), BRep_Builder()
+    builder.MakeCompound(comp)
+    for shp in shapes:
+        builder.Add(comp, shp)
+    return comp
+
+
+def _union(shapes):
+    """Boolean union of the bodies, solid by solid (one outer skin); the plain compound when the
+    bodies are not solids or the kernel fails."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+    from OCP.TopAbs import TopAbs_SOLID
+    from OCP.TopExp import TopExp_Explorer
+    solids = []
+    for shp in shapes:
+        exp = TopExp_Explorer(shp, TopAbs_SOLID)
+        found = False
+        while exp.More():
+            solids.append(exp.Current())
+            found = True
+            exp.Next()
+        if not found:
+            return _compound(shapes)
+    try:
+        body = solids[0]
+        for other in solids[1:]:
+            op = BRepAlgoAPI_Fuse(body, other)
+            if not op.IsDone() or op.Shape().IsNull():
+                return _compound(shapes)
+            body = op.Shape()
+        return body
+    except Exception:                        # noqa: BLE001
+        return _compound(shapes)
+
+
+def patch_name(text: str) -> str:
+    """A legal patch name from a free-form body name."""
+    import re
+    out = re.sub(r"[^A-Za-z0-9_]+", "_", str(text)).strip("_") or "body"
+    if not out[0].isalpha():
+        out = "b_" + out
+    return out + "_patch" if out in ("farfield", "symmetry") else out
+
+
+def named_bodies(source) -> dict | None:
+    """Named OCP shapes of a ``cadquery.Assembly`` (in world position) or of a ``{name: shape}`` dict;
+    ``None`` for anything else.  Bodies whose names map to the same patch name share that patch."""
+    items = []
+    if isinstance(source, dict):
+        items = [(k, _unwrap(v)) for k, v in source.items()]
+    elif hasattr(source, "traverse") and hasattr(source, "loc") and hasattr(source, "children"):
+        for nm, sub in source.traverse():
+            shapes = getattr(sub, "shapes", None) or []
+            if not shapes:
+                continue
+            loc, parent = sub.loc, sub.parent
+            while parent is not None:
+                loc = parent.loc * loc
+                parent = parent.parent
+            for shp in shapes:
+                items.append((nm.split("/")[-1], shp.moved(loc).wrapped))
+    else:
+        return None
+    if not items:
+        raise ValueError("the assembly has no bodies")
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Compound
+    out = {}
+    for nm, shp in items:
+        key = patch_name(nm)
+        if key in out:                       # several bodies under one name: group them
+            comp, builder = TopoDS_Compound(), BRep_Builder()
+            builder.MakeCompound(comp)
+            builder.Add(comp, out[key])
+            builder.Add(comp, shp)
+            out[key] = comp
+        else:
+            out[key] = shp
+    return out
 
 
 def _unwrap(obj):

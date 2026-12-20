@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import time
 
@@ -81,6 +82,51 @@ class LogStream:
         return out
 
 
+class CoeffTail:
+    """Follows ``postProcessing/forceCoeffs/*/coefficient.dat`` while the solver writes it."""
+
+    KEYS = {"Cd": "Cd", "Cl": "Cl", "CmPitch": "Cm", "Cm": "Cm", "Cs": "Cs"}
+
+    def __init__(self, case_dir: str):
+        self.case_dir = case_dir
+        self._file = None
+        self._buf = ""
+        self._cols = None
+        self.rows = []                       # dicts {"time", "Cd", "Cl", "Cm", ...} in file order
+
+    def poll(self) -> None:
+        if self._file is None:
+            hits = glob.glob(os.path.join(self.case_dir, "postProcessing", "forceCoeffs", "*", "coefficient*.dat"))
+            hits += glob.glob(os.path.join(self.case_dir, "postProcessing", "forceCoeffs", "*", "forceCoeffs*.dat"))
+            if not hits:
+                return
+            self._file = open(max(hits, key=os.path.getmtime), "r", errors="ignore")
+        self._buf += self._file.read()
+        lines = self._buf.split("\n")
+        self._buf = lines.pop()
+        for line in lines:
+            if line.startswith("#"):
+                names = line[1:].split()
+                if names[:1] == ["Time"]:
+                    self._cols = names
+                continue
+            vals = line.split()
+            if not vals or self._cols is None:
+                continue
+            try:
+                row = {"time": float(vals[0])}
+                for name, v in zip(self._cols[1:], vals[1:]):
+                    if name in self.KEYS:
+                        row[self.KEYS[name]] = float(v)
+                self.rows.append(row)
+            except ValueError:
+                continue
+
+    def close(self):
+        if self._file:
+            self._file.close()
+
+
 class OpenFOAMRunner:
     """Executes the meshing and solver steps and reports progress.
 
@@ -107,38 +153,74 @@ class OpenFOAMRunner:
         if self.mode == "bashrc":
             return ["bash", "-c", f"source {shlex.quote(self.bashrc)} >/dev/null 2>&1; {command}"]
         if self.mode == "docker":
-            return ["docker", "run", "--rm", "-v", f"{os.path.abspath(case_dir)}:/case", "-w", "/case",
+            self._container = f"aero_{os.getpid()}_{int(time.time() * 1000) % 10 ** 9}"
+            return ["docker", "run", "--rm", "--name", self._container, "-v",
+                    f"{os.path.abspath(case_dir)}:/case", "-w", "/case",
                     self.image, "bash", "-lc", command]
         raise OpenFOAMNotFound(
             "OpenFOAM was not found. Install OpenFOAM.com v1912 or later, set AERO_OPENFOAM_BASHRC to its "
             "etc/bashrc, or set AERO_OPENFOAM_DOCKER to an image name. The generated case can also be run "
             "elsewhere with ./Allrun.")
 
-    def cancel(self):
+    def cancel(self, grace: float = 5.0):
+        """Stop the run: the whole process group (shell, mpirun, solver ranks) gets SIGTERM, then
+        SIGKILL after ``grace`` seconds.  ``run`` then raises ``RuntimeError("cancelled")``."""
         self._cancel = True
-        if self._proc and self._proc.poll() is None:
-            self._proc.terminate()
+        proc = self._proc
+        if proc is None or proc.poll() is not None:
+            return
+        if self.mode == "docker" and getattr(self, "_container", None):
+            subprocess.run(["docker", "kill", self._container], capture_output=True)
+        for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 2.0)):
+            try:
+                os.killpg(proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    proc.send_signal(sig)
+                except ProcessLookupError:
+                    return
+            try:
+                proc.wait(timeout=wait)
+                return
+            except subprocess.TimeoutExpired:
+                continue
 
     def _run(self, case_dir, name, command, callback=None, stage=None, total_iter=None, on_iteration=None,
              end_time=None):
         log = os.path.join(case_dir, f"log.{name}")
         stream = LogStream() if total_iter else None
+        coeffs = CoeffTail(case_dir) if total_iter else None
+        pending = []                          # log records waiting for their coefficient row
+        sent = [0]
 
-        def pump(f):
+        def emit(rec):
+            if on_iteration:
+                on_iteration(rec)
+            if callback and end_time:
+                callback(stage, min(rec["time"] / end_time, 1.0),
+                         f"step {rec['iter']}, t = {rec['time']:.3g} of {end_time:.3g} s")
+            elif callback:
+                callback(stage, min(rec["iter"] / total_iter, 1.0), f"iteration {rec['iter']} of {total_iter}")
+
+        def pump(f, final=False):
             chunk = f.read()
-            if not chunk:
-                return
-            for rec in stream.feed(chunk.decode("ascii", "ignore")):
-                if on_iteration:
-                    on_iteration(rec)
-                if callback and end_time:
-                    callback(stage, min(rec["time"] / end_time, 1.0),
-                             f"step {rec['iter']}, t = {rec['time']:.3g} of {end_time:.3g} s")
-                elif callback:
-                    callback(stage, min(rec["iter"] / total_iter, 1.0), f"iteration {rec['iter']} of {total_iter}")
+            if chunk:
+                pending.extend(stream.feed(chunk.decode("ascii", "ignore")))
+            if final:
+                pending.extend(stream.flush())
+            coeffs.poll()
+            # the n-th solver iteration pairs with the n-th coefficient row
+            while pending and (sent[0] < len(coeffs.rows) or final):
+                rec = pending.pop(0)
+                if sent[0] < len(coeffs.rows):
+                    rec.update({k: v for k, v in coeffs.rows[sent[0]].items() if k != "time"})
+                sent[0] += 1
+                emit(rec)
         with open(log, "w") as lf:
             self._proc = subprocess.Popen(self._argv(case_dir, command), cwd=case_dir, stdout=lf,
-                                          stderr=subprocess.STDOUT)
+                                          stderr=subprocess.STDOUT, start_new_session=True)
+            if self._cancel:                  # cancelled between two steps
+                self.cancel()
             with open(log, "rb") as rf:
                 while self._proc.poll() is None:
                     time.sleep(0.25)
@@ -146,10 +228,9 @@ class OpenFOAMRunner:
                         pump(rf)
                 if stream:
                     lf.flush()
-                    pump(rf)
-                    for rec in stream.flush():
-                        if on_iteration:
-                            on_iteration(rec)
+                    time.sleep(0.05)
+                    pump(rf, final=True)
+                    coeffs.close()
         rc = self._proc.returncode
         if self._cancel:
             raise RuntimeError("cancelled")
@@ -165,6 +246,7 @@ class OpenFOAMRunner:
         ``on_iteration({"iter": n, "residuals": {...}})`` streams the residuals while the solver runs."""
         if not self.available:
             self._argv(case_dir, "")
+        self._cancel = False
         with open(os.path.join(case_dir, "case.json")) as f:
             meta = json.load(f)
         cb = callback or (lambda *a: None)
@@ -172,6 +254,8 @@ class OpenFOAMRunner:
         timing = {}
 
         def step(name, command, stage, frac, **kw):
+            if self._cancel:
+                raise RuntimeError("cancelled")
             cb(stage, frac, name)
             t = time.time()
             self._run(case_dir, name, command, stage=stage, **kw)
@@ -184,7 +268,8 @@ class OpenFOAMRunner:
             try:
                 step("checkMesh", "checkMesh -latestTime", "mesh", 0.95)
             except RuntimeError:
-                pass
+                if self._cancel:
+                    raise
         if solve:
             solver = meta["solver"]
             n = int(meta.get("n_procs", 1))

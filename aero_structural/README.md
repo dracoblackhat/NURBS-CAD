@@ -36,6 +36,7 @@ Mount in the platform app with `app.include_router(aero_structural.api.router)` 
 | `schemas.py` | Pydantic v2 `SimulationSpec` (flight, reference geometry, mesh, solver) and the flight envelope presets `subsonic_cruise`, `transonic_maneuver`, `supersonic_mach3_dash`, `high_aoa_landing` |
 | `conditions.py`, `atmosphere.py` | ISA atmosphere, wind axes, Reynolds number, wall spacing |
 | `geometry.py` | STEP / IGES / BREP / STL import, tagged patches, patch exchange format, reference areas |
+| `openfoam_runner.py` | section 2 entry point: `generate_case`, async `OpenFOAMRun` / `run_case` with live residuals and CL, CD, Cm, cancellation |
 | `openfoam/case.py` | case writer (blockMesh, snappyHexMesh, fields, numerics, function objects) |
 | `openfoam/runner.py` | subprocess orchestration, residual streaming, native / bashrc / Docker |
 | `openfoam/post.py` | coefficients, per-patch forces, residuals, sampled surface |
@@ -44,6 +45,26 @@ Mount in the platform app with `app.include_router(aero_structural.api.router)` 
 | `structure.py`, `fem/` | gmsh shell mesh, CalculiX S6 backend, built-in MITC3 shell solver, inertia relief |
 | `export.py` | GLB with vertex colours and JSON fields |
 | `api.py`, `frontend/` | FastAPI router and Three.js page |
+
+## Case generator and runner
+
+```python
+from aero_structural.openfoam_runner import generate_case, OpenFOAMRun
+
+generate_case("case", assembly, "transonic_maneuver")     # cq.Assembly, {name: body}, CAD file or Geometry
+run = OpenFOAMRun("case")
+async for ev in run.events():                              # stage | iteration | done | cancelled | error
+    if ev["type"] == "iteration":
+        print(ev["iter"], ev["residuals"], ev["Cl"], ev["Cd"], ev["Cm"])
+# run.cancel() from any thread or task stops mpirun and every solver rank
+```
+
+Each named body of a `cadquery.Assembly` (nested locations applied) or of a `{name: shape}` dict becomes one
+patch; names are sanitised (`Vertical Fin #1` gives `Vertical_Fin_1`). Bodies are fused into one outer skin
+(`fuse=False` keeps them as overlapping closed bodies) and written as one multi-region ASCII STL,
+`constant/triSurface/airframe.stl`, one `solid` per patch. Coefficients are read from the `forceCoeffs`
+output as it is written and paired with the residuals of the same iteration. The same records feed the
+`/api/aero/jobs/{id}/stream` events and the page.
 
 ## Solver selection
 

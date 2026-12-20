@@ -455,3 +455,90 @@ def test_openfoam_body_drag_and_loads(body, tmp_path):
     res = study.stress("AL7075-T6", 0.001, mesh_size=0.03, backend="internal")
     assert res.summary["loads"][0]["loaded_fraction"] > 0.99
     assert res.summary["applied_force"][0] == pytest.approx(1.5 * aero["drag"], rel=0.02)
+
+
+# ----------------------------------------------------------------------------------------------
+# spec section 2: case generator and runner (aero_structural/openfoam_runner.py)
+# ----------------------------------------------------------------------------------------------
+def _assembly():
+    import cadquery as cq
+    from aero_structural.samples import uav
+    _, parts = uav(return_parts=True)
+    assy = cq.Assembly(name="uav")
+    for k, v in parts.items():
+        assy.add(v, name="Vertical Fin #1" if k == "fin" else k)
+    return assy
+
+
+def test_assembly_bodies_become_patches(tmp_path):
+    from aero_structural import load_geometry
+    from aero_structural import openfoam_runner as ofr
+    assy = _assembly()
+    geom = load_geometry(assy)
+    assert geom.patch_names == ["fuselage", "wing", "taileron", "Vertical_Fin_1"]
+    assert geom.is_closed()                                   # bodies fused into one skin
+    areas = geom.patch_areas()
+    assert all(a > 0 for a in areas.values()) and abs(sum(areas.values()) - geom.wetted_area) < 1e-9
+    meta = ofr.generate_case(str(tmp_path / "case"), assy, "transonic_maneuver")
+    assert meta["solver"] == "rhoSimpleFoam" and set(meta["wall_patches"]) == set(geom.patch_names)
+    for f in ofr.CASE_FILES + ofr.COMPRESSIBLE_FILES:
+        assert (tmp_path / "case" / f).exists(), f
+    stl = (tmp_path / "case/constant/triSurface/airframe.stl").read_text()
+    assert [ln.split()[1] for ln in stl.splitlines() if ln.startswith("solid")] == geom.patch_names
+    snappy = (tmp_path / "case/system/snappyHexMeshDict").read_text()
+    for key in ("castellatedMesh", "snap ", "addLayers", "Vertical_Fin_1"):
+        assert key in snappy
+    control = (tmp_path / "case/system/controlDict").read_text()
+    assert "forceCoeffs" in control and "yPlus" in control
+
+
+def test_assembly_locations_and_dict():
+    import cadquery as cq
+    from aero_structural import load_geometry
+    assy = cq.Assembly(name="a")
+    assy.add(cq.Workplane().box(1000, 100, 100), name="fuselage")
+    sub = cq.Assembly(name="tail", loc=cq.Location(cq.Vector(400, 0, 0)))
+    sub.add(cq.Workplane().box(100, 600, 20), name="taileron", loc=cq.Location(cq.Vector(0, 0, 40)))
+    assy.add(sub)
+    geom = load_geometry(assy, forward=(-1, 0, 0))
+    tail = geom.vertices[geom.triangles[geom.tri_patch == geom.patch_names.index("taileron")]].reshape(-1, 3)
+    assert abs(tail[:, 0].max() - 0.45) < 1e-6 and abs(tail[:, 1].max() - 0.3) < 1e-6
+    geom2 = load_geometry({"wing": cq.Workplane().box(200, 900, 20), "fuselage": cq.Workplane().box(1000, 100, 100)})
+    assert set(geom2.patch_names) == {"wing", "fuselage"} and geom2.is_closed()
+
+
+@pytest.mark.skipif(not HAVE_OPENFOAM, reason="OpenFOAM not installed")
+def test_async_run_telemetry_and_cancel(tmp_path):
+    import asyncio
+    import subprocess
+    import cadquery as cq
+    from aero_structural import openfoam_runner as ofr
+    case = str(tmp_path / "case")
+    ofr.generate_case(case, cq.Workplane().sphere(200), "high_aoa_landing")
+
+    async def main():
+        run, seen, ticks = ofr.OpenFOAMRun(case), [], 0
+
+        async def ticker():                   # the event loop stays free while OpenFOAM runs
+            nonlocal ticks
+            while True:
+                await asyncio.sleep(0.05)
+                ticks += 1
+        tick = asyncio.create_task(ticker())
+        async for ev in run.events():
+            seen.append(ev)
+            if ev["type"] == "iteration" and ev["iter"] == 20:
+                run.cancel()
+        tick.cancel()
+        return run, seen, ticks
+
+    run, seen, ticks = asyncio.run(main())
+    its = [e for e in seen if e["type"] == "iteration"]
+    assert seen[-1]["type"] == "cancelled" and run.state == "cancelled" and ticks > 20
+    assert [e["iter"] for e in its[:20]] == list(range(1, 21)) and len(its) < 60
+    for e in its[:20]:
+        assert set(ofr.RESIDUAL_FIELDS) <= set(e["residuals"])
+        assert all(k in e for k in ("Cl", "Cd", "Cm"))
+    assert {"mesh", "solve"} <= {e["stage"] for e in seen if e["type"] == "stage"}
+    left = subprocess.run(["pgrep", "-f", f"-case {case}"], capture_output=True, text=True).stdout
+    assert not left.strip()
