@@ -15,6 +15,7 @@ One place for the whole CFD step:
   yields the stages and, for every solver iteration, the residuals
   (``Ux Uy Uz p k omega`` ...) and the force coefficients (``Cl Cd Cm``).
   ``run.cancel()`` stops the whole process tree.
+  Without OpenFOAM, ``OpenFOAMRun(case, geometry=geom)`` answers with the analytical panel solver.
 
 The pieces live in :mod:`aero_structural.openfoam` (``case``, ``runner``, ``post``).
 """
@@ -70,10 +71,17 @@ class OpenFOAMRun:
     Cm), ``done`` (result), ``cancelled``, ``error`` (message).
     """
 
-    def __init__(self, case_dir: str, runner: OpenFOAMRunner | None = None, mesh: bool = True):
+    def __init__(self, case_dir: str, runner: OpenFOAMRunner | None = None, mesh: bool = True,
+                 geometry: Geometry | None = None):
+        """``geometry`` (the model the case was written from) enables the mock fallback: without an
+        OpenFOAM installation the run is answered by the analytical panel solver, with the same events
+        (one ``iteration``) and a result in the same layout, marked ``fallback``."""
         self.case_dir = case_dir
         self.runner = runner or OpenFOAMRunner()
         self.mesh = mesh
+        self.geometry = geometry
+        self.fallback = False
+        self._stop = False
         self.result = None
         self.error = None
         self.state = "idle"                  # idle | running | done | cancelled | error
@@ -91,6 +99,32 @@ class OpenFOAMRun:
             self.history.append(event)
         for sink in list(self._sinks):
             sink(event)
+
+    def _work_fallback(self):
+        from .panel import panel_solve
+        try:
+            meta = case_metadata(self.case_dir)
+            c = meta["condition"]
+            cond = FlightCondition(mach=c["mach"], altitude=c["altitude"], alpha=c["alpha"], beta=c["beta"],
+                                   delta_t=c.get("delta_t", 0.0))
+            ref = meta["reference"]
+            self._publish({"type": "stage", "stage": "solve", "progress": 0.0,
+                           "message": "OpenFOAM not found: analytical panel solver"})
+            result, self.surface = panel_solve(self.geometry, cond, ref["area"], ref["length"], ref.get("cofr"))
+            if self._stop:
+                raise RuntimeError("cancelled")
+            self._publish({"type": "iteration", "iter": 1, "time": 1.0, "residuals": {}, "Cd": result["Cd"],
+                           "Cl": result["Cl"], "Cm": result["CmPitch"], "Cs": result.get("Cs", 0.0)})
+            self.result = result
+            self.state = "done"
+            self._publish({"type": "done", "result": result})
+        except Exception as e:               # noqa: BLE001
+            if str(e) == "cancelled":
+                self.state = "cancelled"
+                self._publish({"type": "cancelled"})
+            else:
+                self.state, self.error = "error", str(e)
+                self._publish({"type": "error", "message": str(e)})
 
     def _work(self):
         try:
@@ -114,17 +148,20 @@ class OpenFOAMRun:
         """Start in a background thread; ``on_event`` is called from that thread."""
         if self.state == "running":
             raise RuntimeError("already running")
-        if not self.runner.available:
-            raise OpenFOAMNotFound("OpenFOAM was not found; see OpenFOAMRunner for the ways to point at it")
+        self.fallback = not self.runner.available
+        if self.fallback and self.geometry is None:
+            raise OpenFOAMNotFound("OpenFOAM was not found; pass geometry=... to use the analytical fallback, "
+                                   "or see OpenFOAMRunner for the ways to point at an installation")
         if on_event:
             self._sinks.append(on_event)
         self.state = "running"
-        self._thread = threading.Thread(target=self._work, daemon=True)
+        self._thread = threading.Thread(target=self._work_fallback if self.fallback else self._work, daemon=True)
         self._thread.start()
         return self
 
     def cancel(self):
         """Stop the meshing or solver processes.  Safe to call from any thread, more than once."""
+        self._stop = True
         self.runner.cancel()
 
     def join(self, timeout: float | None = None):
@@ -165,9 +202,11 @@ class OpenFOAMRun:
         return self.result
 
 
-async def run_case(case_dir: str, on_event=None, runner: OpenFOAMRunner | None = None) -> dict:
-    """Mesh and solve ``case_dir``; ``on_event`` (sync or async callable) receives every event."""
-    run = OpenFOAMRun(case_dir, runner)
+async def run_case(case_dir: str, on_event=None, runner: OpenFOAMRunner | None = None,
+                   geometry: Geometry | None = None) -> dict:
+    """Mesh and solve ``case_dir``; ``on_event`` (sync or async callable) receives every event.
+    With ``geometry`` the analytical fallback answers when OpenFOAM is not installed."""
+    run = OpenFOAMRun(case_dir, runner, geometry=geometry)
     async for ev in run.events():
         if on_event:
             out = on_event(ev)

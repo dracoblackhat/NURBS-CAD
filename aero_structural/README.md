@@ -61,6 +61,9 @@ async for ev in run.events():                              # stage | iteration |
 # run.cancel() from any thread or task stops mpirun and every solver rank
 ```
 
+Without an OpenFOAM installation `OpenFOAMRun("case", geometry=geom)` (or `run_case(..., geometry=geom)`)
+answers with the analytical panel solver through the same events, with `result["fallback"]` set.
+
 Each named body of a `cadquery.Assembly` (nested locations applied) or of a `{name: shape}` dict becomes one
 patch; names are sanitised (`Vertical Fin #1` gives `Vertical_Fin_1`). Bodies are fused into one outer skin
 (`fuse=False` keeps them as overlapping closed bodies) and written as one multi-region ASCII STL,

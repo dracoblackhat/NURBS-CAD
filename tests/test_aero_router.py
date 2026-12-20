@@ -289,3 +289,22 @@ def test_run_defaults_and_errors(client):
     assert client.post("/api/aero/run", json=bad).status_code == 422
     assert client.post("/api/aero/run", json={"geometry_id": g["id"], "spec": {"flight": {"mach": 7}}}).status_code == 422
     assert client.get("/api/aero/results/nope").status_code == 404
+
+
+def test_async_runner_mock_fallback(uav, tmp_path):
+    """openfoam_runner without an OpenFOAM installation: same event protocol from the analytical solver."""
+    import asyncio
+    from aero_structural import openfoam_runner as ofr
+    from aero_structural.openfoam import OpenFOAMRunner
+    case = str(tmp_path / "case")
+    ofr.generate_case(case, uav, "subsonic_cruise")
+    absent = OpenFOAMRunner(mode="none")
+    with pytest.raises(ofr.OpenFOAMNotFound):
+        ofr.OpenFOAMRun(case, absent).start()
+    events = []
+    result = asyncio.run(ofr.run_case(case, events.append, absent, geometry=uav))
+    kinds = [e["type"] for e in events]
+    assert kinds == ["stage", "iteration", "done"] and events[-1]["result"] is result
+    it = events[1]
+    assert it["iter"] == 1 and it["Cd"] == result["Cd"] > 0 and {"Cl", "Cm"} <= set(it)
+    assert result["fallback"] is True and result["solver"] == "panel" and result["Cd_viscous"] > 0
