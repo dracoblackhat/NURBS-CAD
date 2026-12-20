@@ -174,6 +174,17 @@ Mass properties are those of the solids as modelled (casings solid between flow 
     (`fit="axial_chord"` or `"aspect_ratio"`), blade count follows from solidity. It reports scale,
     aspect ratio, incidence on the engine's flow angles and Mach number against the rig design, and
     warns where similarity is lost. The returned geometry goes to `cad_ocp.build_parts`.
+- `airfoils/generators.py`: pure-JAX (`float64`) generators that return closed upper/lower `(x, y)` curves sharing the nose
+  and tail points, with a round leading edge and a finite trailing-edge radius. Each generator is a `NamedTuple`, so it
+  passes whole through `jax.jit`, `jax.grad` and `jax.jacfwd`:
+  `NACA65Generator` (65-010 thickness on the a = 1.0 mean line; `from_flow` applies Lieblein's incidence and deviation
+  rules, also exposed as `lieblein()`), `CDAGenerator` (independent Bernstein suction and pressure sides on a front-loaded
+  Bezier camber line; `design()` gives coefficients from t/c), `DCAGenerator` (exact circular-arc surfaces tangent to the
+  edge circles), `MCAGenerator` (two exact arcs per surface from the NASA blade-element angles KIC/KTC/KOC;
+  `from_table_station` takes a catalogue station), `TurbineCascadeGenerator` (Pritchard's eleven parameters; the throat
+  is met exactly and the exit wedge follows in closed form; `throat_for_choked_flow`, `with_throat_area`).
+  `from_section()` turns an auto-designed section into its generator. The CAD loft still uses `sections.loop`.
+  API: `GET .../airfoils/generators`, `POST .../airfoils/generate`.
 - API: `GET /api/propulsion/airfoils/families`, `POST .../airfoils/section`, `POST .../airfoils/select`,
   `GET .../airfoils/catalogue`, `GET .../airfoils/catalogue/{id}`, `POST .../airfoils/catalogue/{id}/instantiate`,
   `GET .../airfoils/surrogate/{id}`; `/generate-cad` takes `catalogue=[{entry, target, part, fit}]`; `/solve` returns the sections of

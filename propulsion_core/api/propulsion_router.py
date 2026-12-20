@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from ..optimizer import auto_balance_engine
 from ..airfoils import catalogue as af_catalogue
 from ..airfoils import design as af_design
+from ..airfoils import generators as af_generators
 from ..airfoils import sections as af_sections
 from ..schemas import USE_CASES, EngineArchitecture, EngineSpec
 from ..sizing import SIZING_DEFAULTS
@@ -318,6 +319,50 @@ def airfoil_section(req: SectionRequest):
     xc, yc, _ = af_sections.camber_line(req.family, req.camber, req.params, 61)
     return base._clean(dict(family=req.family, coordinates=xy, camber_line=np.c_[xc, yc],
                             properties=af_sections.properties(req.family, req.camber, req.tc, req.params)))
+
+
+class GenerateRequest(BaseModel):
+    family: Literal["naca65", "cda", "dca", "mca", "turbine"] = "dca"
+    params: dict[str, float | list[float] | None] = Field(default_factory=dict,
+                                                           description="generator fields; see /airfoils/generators")
+    flow: dict[str, float] | None = Field(None, description="beta1, beta2, solidity, tc: size the blade angles "
+                                                            "with Lieblein's rules (naca65, cda, dca)")
+    n: int = Field(121, ge=41, le=401)
+
+
+@router.get("/airfoils/generators")
+def airfoil_generators():
+    """Differentiable section generators: fields and defaults."""
+    return base._clean(dict(generators=[dict(id=k, fields=c()._asdict() if k != "cda" else dict(c()._asdict(), stagger=None),
+                                             doc=(c.__doc__ or "").strip().split("\n\n")[0])
+                                        for k, c in af_generators.GENERATORS.items()]))
+
+
+@router.post("/airfoils/generate")
+def airfoil_generate(req: GenerateRequest):
+    """Closed upper/lower coordinates of one section from the JAX generators."""
+    cls = af_generators.GENERATORS[req.family]
+    try:
+        if req.flow is not None:
+            if not hasattr(cls, "from_flow"):
+                raise KeyError(f"{req.family} has no flow-angle sizing; give its fields in params")
+            g = cls.from_flow(**req.flow)
+            g = g._replace(**{k: v for k, v in req.params.items() if k in cls._fields})
+            bad = set(req.params) - set(cls._fields)
+            if bad:
+                raise KeyError(f"{req.family} has no parameter {sorted(bad)}; it takes {list(cls._fields)}")
+        else:
+            g = af_generators.generate(req.family, **req.params)
+        if req.family == "cda":
+            g = g._replace(suction=np.asarray(g.suction, float), pressure=np.asarray(g.pressure, float))
+        up, lo = g.coordinates(req.n)
+        props = g.properties(req.n)
+    except (KeyError, TypeError) as e:
+        raise HTTPException(422, str(e).strip("'\""))
+    if not (np.isfinite(np.asarray(up)).all() and np.isfinite(np.asarray(lo)).all()):
+        raise HTTPException(422, "these parameters do not give a valid section")
+    return base._clean(dict(family=req.family, parameters=g.to_dict(), upper=np.asarray(up), lower=np.asarray(lo),
+                            closed=True, properties=props))
 
 
 class SelectRequest(BaseModel):
