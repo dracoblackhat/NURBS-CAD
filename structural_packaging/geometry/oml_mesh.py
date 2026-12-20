@@ -58,7 +58,8 @@ def _loft(sections: list[np.ndarray], cap_start: bool = True, cap_end: bool = Tr
     return np.vstack(verts + extra), np.vstack(tris).astype(np.int64)
 
 
-def wing_mesh(w: SweptWing) -> Mesh:
+def wing_sections(w: SweptWing) -> list[np.ndarray]:
+    """Closed section loops from one tip to the other (or root to tip)."""
     root = naca4(w.root_airfoil)
     tip = naca4(w.tip_airfoil or w.root_airfoil)
     b = w.semi_span
@@ -80,10 +81,15 @@ def wing_mesh(w: SweptWing) -> Mesh:
             w.apex[0] + y_off * math.tan(math.radians(w.le_sweep_deg)) + 0.25 * chord + xr,
             np.full(len(sec), w.apex[1] + eta * b),
             w.apex[2] + y_off * math.tan(math.radians(w.dihedral_deg)) + zr]))
-    return _loft(sections)
+    return sections
 
 
-def fuselage_mesh(f: Fuselage, n_theta: int = 64) -> Mesh:
+def wing_mesh(w: SweptWing) -> Mesh:
+    return _loft(wing_sections(w))
+
+
+def fuselage_sections(f: Fuselage, n_theta: int = 64) -> list[np.ndarray]:
+    """Section loops nose to tail; the first and last have zero radius."""
     t = 0.5 * (1 - np.cos(np.linspace(0, math.pi, f.n_sections)))
     th = np.linspace(0, 2 * math.pi, n_theta, endpoint=False)
     e = 2 / f.section_exponent
@@ -106,8 +112,12 @@ def fuselage_mesh(f: Fuselage, n_theta: int = 64) -> Mesh:
             np.full(n_theta, f.nose[0] + x),
             f.nose[1] + 0.5 * f.max_width * s * cy,
             f.nose[2] + zc + 0.5 * f.max_height * s * cz]))
+    return sections
+
+
+def fuselage_mesh(f: Fuselage, n_theta: int = 64) -> Mesh:
     # the first and last loops have zero radius; the loft closes on them
-    return _loft(sections, cap_start=False, cap_end=False)
+    return _loft(fuselage_sections(f, n_theta), cap_start=False, cap_end=False)
 
 
 # ---- CAD file ---------------------------------------------------------------

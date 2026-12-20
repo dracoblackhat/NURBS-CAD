@@ -330,8 +330,11 @@ def _hardpoints(cfg, plan: SlicePlan, packing: PackingResult) -> tuple[list, lis
                 rails.append((q, ok))
             if not all(ok for _, ok in rails):
                 continue
-            points = []
+            points, lines = [], []
             for q, _ in rails:
+                a, b = q.copy(), q.copy()
+                a[axis], b[axis] = p0.station, p1.station
+                lines.append([a.tolist(), b.tolist()])
                 lo, hi = q.copy(), q.copy()
                 lo[axis], hi[axis] = p0.station - p0.thickness / 2, p1.station + p1.thickness / 2
                 lo[other] -= st.rail_width / 2
@@ -353,7 +356,8 @@ def _hardpoints(cfg, plan: SlicePlan, packing: PackingResult) -> tuple[list, lis
                 owners.append(ko.name)
             records.append({"type": "hardpoint", "subsystem": ko.name,
                             "plates": [p0.id, p1.id], "rail_axis": "xy"[axis],
-                            "points": points, "fastener_diameter": st.fastener_diameter,
+                            "points": points, "rails": lines,
+                            "fastener_diameter": st.fastener_diameter,
                             "attached": True})
             done = True
             break
@@ -422,8 +426,10 @@ def _clevises(cfg, plan: SlicePlan, packing: PackingResult) -> tuple[list, list]
             shapes.append(_bool("cut", body, [_cylinder(bore, side, 0.4 * R,
                                                         2 * half_w + 2e-3)]))
             owners.append(ko.name)
+            root_end = q.copy()
+            root_end[axis] = target.station
             records.append({"type": "clevis", "subsystem": ko.name, "plate": target.id,
-                            "pin": q.tolist(), "pin_axis": "xy"[side], "pin_diameter": 0.8 * R,
+                            "pin": q.tolist(), "root_line": [q.tolist(), root_end.tolist()], "pin_axis": "xy"[side], "pin_diameter": 0.8 * R,
                             "lug_radius": R, "attached": True})
             done = True
             break

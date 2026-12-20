@@ -87,6 +87,7 @@ class Plate:
     v: np.ndarray                     # z
     phi: np.ndarray                   # inner mould line level set (nu, nv)
     material: np.ndarray              # plate level set after cuts and clean-up
+    sdf: np.ndarray | None = None     # outer mould line signed distance (nu, nv)
     dist: dict = field(default_factory=dict)    # subsystem name -> body distance (nu, nv)
     pieces: list[Piece] = field(default_factory=list)
     removed: list[dict] = field(default_factory=list)
@@ -287,6 +288,28 @@ def _classify(plate: Plate, kos: list[Keepout], min_area: float, tol: float):
     plate.pieces.sort(key=lambda p: (round(p.centroid[0], 6), round(p.centroid[1], 6)))
 
 
+def midsurface_loops(plate: Plate, kos: list[Keepout], min_web: float, extend: float):
+    """Plate outline for a shell model: reaches ``extend`` past the outer mould line.
+
+    The shell mid-surface of a web runs to the skin mid-surface, so the outline is
+    taken from the OML itself and pushed outward; the mesher trims it on the skin.
+    Cut-outs are the same as in the solid plate.  Returns [(outer, holes), ...].
+    """
+    res = plate.u[1] - plate.u[0]
+    material = plate.sdf.copy()
+    for ko in kos:
+        d = plate.dist.get(ko.name)
+        if d is not None:
+            material = np.maximum(material, ko.clearance + plate.thickness / 2 - d)
+    material = _clean(material, res, min_web)
+    inside = plate.sdf <= 0
+    idx = ndimage.distance_transform_edt(~inside, sampling=res, return_distances=False,
+                                         return_indices=True)
+    outward = material[idx[0], idx[1]]           # value of the nearest point inside the OML
+    fld = np.maximum(np.where(inside, material, outward), plate.sdf - extend)
+    return _trace(fld, plate.u, plate.v, 0.25 * res, (2 * min_web) ** 2)
+
+
 def slice_structure(cfg: PipelineConfig, packing: PackingResult,
                     base_dir=None, meshes=None) -> SlicePlan:
     """Slice the inner mould line on every rib and spar plane and cut around the systems."""
@@ -311,7 +334,7 @@ def slice_structure(cfg: PipelineConfig, packing: PackingResult,
             if phi.min() >= 0:
                 continue
             plate = Plate(f"{fam}_{name}{s:+.3f}".replace(".", "p"), fam, axis, s, t, u, v,
-                          phi, phi)
+                          phi, phi, sdf=sdf)
             P = plate.points()
             material = phi.copy()
             for ko in kos:

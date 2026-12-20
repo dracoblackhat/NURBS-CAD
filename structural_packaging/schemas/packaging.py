@@ -1,7 +1,7 @@
 """Settings of the conformal packer and CG solver (stage 2)."""
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field
 
@@ -30,6 +30,26 @@ class SlicingSettings(Schema):
     fastener_diameter: Positive = Field(0.005, description="Hardpoint pilot hole, m.")
     lug_thickness: Positive = 0.004
     fuse: bool = Field(True, description="Boolean-fuse all parts into connected solids.")
+
+
+class FeaSettings(Schema):
+    """Settings of the shell mesh and the stress solve (stage 4)."""
+
+    mesh_size: Positive = Field(0.05, description="Target element edge, m.")
+    mesh_size_min: Positive = Field(0.008, description="Smallest element edge, m.")
+    cap_width: Positive = Field(0.020, description="Rib/spar cap (flange) width on the skin, m.")
+    cap_thickness: Positive = Field(0.003, description="Cap thickness, m.")
+    hub_size: Positive = Field(0.008, description="Side of the square rib/spar joint post, m.")
+    root_axis: Literal["x", "y"] = Field("y", description="Normal of the clamped root plane.")
+    root_station: float | None = Field(
+        None, description="Root plane position; default 0 if the OML spans it, else its "
+                          "end nearest 0.")
+    fuel_states: Literal["full_and_empty", "case", "all"] = Field(
+        "full_and_empty", description="Fuel fills solved per load case: tank full and empty, "
+                                      "the case's own fuel_fraction, or all three.")
+    chordwise_centre: Annotated[float, Field(gt=0.1, lt=0.6)] = Field(
+        0.3, description="Chord fraction of the centre of pressure of the lift distribution.")
+    threads: Annotated[int, Field(ge=1, le=64)] = 4
 
 
 class PackagingSettings(Schema):

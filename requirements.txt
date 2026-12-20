@@ -7,3 +7,6 @@ pyyaml               # optional: YAML pipeline configs
 scipy                # structural_packaging packer
 scikit-image         # structural_packaging iso-surface export
 matplotlib           # optional: packing preview image
+gmsh                 # structural_packaging stage 4 mesher
+meshio               # structural_packaging VTU export
+# stage 4 solver: CalculiX `ccx` on PATH (Debian/Ubuntu: apt-get install calculix-ccx), or set CCX

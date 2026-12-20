@@ -112,3 +112,62 @@ splines; no skin and no deck (XY) plates in the STEP; a conformal tank reaches
 the wall clearance everywhere, so it interrupts the plates it crosses rather
 than leaving bridges; mounts are simple parametric parts, not sized for load;
 pieces that only the skin would join stay separate solids.
+
+## Stage 4: multi-G and inertial stress simulation (`mesh/`, `fea/`)
+
+    python -m structural_packaging.fea.stress_solver config.json --out out/
+
+Runs stages 2 and 3 if `out/` does not hold them for this config fingerprint,
+or call `run_fea(cfg, packing, frame, out_dir=...)`. Needs `gmsh`, `meshio`
+and the CalculiX `ccx` binary.
+
+1. **Mesh (`mesh/gmsh_model.py`).** A conformal mid-surface shell model built
+   in the gmsh OCC kernel: the OML skin, every rib and spar piece trimmed to
+   the skin, and the mounts, fragmented once so webs, skin and crossing webs
+   share nodes. Physical groups written to `structure.msh`:
+
+   | group | elements | meaning |
+   | --- | --- | --- |
+   | `OML_SKIN` | shells | skin, `oml.skin_thickness` |
+   | `AERO_LOAD` | shells | same faces, pressure-loaded side |
+   | `RIB_SPAR_WEBS` | shells | rib and spar webs, grid thickness |
+   | `FLANGES_CAPS` | beams | web-to-skin lines, `fea.cap_width` x `cap_thickness` |
+   | `JOINT_HUBS` | beams | rib/spar crossing lines, `fea.hub_size` square |
+   | `SYSTEM_MOUNTS` | beams | hardpoint rails, clevis root bars; cradle arcs are node sets on the webs |
+   | `ROOT_FIX` | lines | skin trace of the root plane, clamped in all six freedoms |
+
+   The root plane is `fea.root_axis` / `fea.root_station` (default y = 0, or
+   the lowest station for a half model). Sliver triangles left by the boolean
+   are collapsed before the mesh is raised to second order.
+2. **Loads (`fea/loads.py`).** Each load case runs at full and at empty fuel
+   (`fea.fuel_states`). Per case:
+   - the structure carries `-n g` as a body force;
+   - every placed subsystem, and every fixed mass, applies `m (-n g)` (plus
+     the angular terms about the CG when the case has rates) at its
+     attachment: hardpoint bosses, clevis pin, cradle arcs, or for conformal
+     tanks the bay walls within clearance. The nodal forces are the
+     least-norm set with the same resultant and moment about the item's CG;
+   - cases with an `aero` block get a lifting pressure on `AERO_LOAD`:
+     spanwise Schrenk (or elliptic / uniform), chordwise power law centred at
+     `fea.chordwise_centre`, acting along the surface normal and scaled so the
+     lift equals `n x` all-up weight.
+3. **Solve (`fea/calculix.py`, `fea/stress_solver.py`).** One CalculiX deck,
+   one linear static step per case: S6 shells, B32R beams. Results are read
+   from the `.frd` on the expanded 3D mesh.
+
+Outputs: `structure.msh`, `fea_model.inp` / `.frd`, `fea_<case>.vtu` (U,
+von_mises, principal stresses s1 >= s2 >= s3 and the vectors `s1_path`,
+`s3_path` = principal direction x value, for stress-path glyphs or
+streamlines), `fea_results.npz` (node and per-shell-element fields),
+`fea_von_mises.png`, and `fea_summary.json`: per case the applied loads per
+subsystem, resultant, root reaction, maximum displacement, per-group peak and
+99.9th-percentile von Mises and principal stresses, safety factor on yield
+against the required one, and the governing case.
+
+Limits: the pressure field is an analytic lift distribution, not CFD (the
+`aero_structural` module provides that); linear static, one isotropic
+material, no buckling; caps and hubs are beams on the junction lines; the
+safety factor uses the 99.9th-percentile stress because point loads at single
+nodes (clevis pin, bosses) give mesh-dependent peaks, which are reported
+separately; a conformal tank loads its bay walls evenly rather than through
+a modelled bladder.

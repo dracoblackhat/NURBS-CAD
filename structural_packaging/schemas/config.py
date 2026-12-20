@@ -14,7 +14,7 @@ from .loads import LoadCase
 from .manufacturing import ManufacturingConstraints
 from .materials import MaterialSpec
 from .oml import Oml
-from .packaging import PackagingSettings, PointMass, SlicingSettings
+from .packaging import FeaSettings, PackagingSettings, PointMass, SlicingSettings
 from .structure import RibSparGrid
 from .subsystems import Subsystem
 
@@ -40,6 +40,7 @@ class PipelineConfig(Schema):
     fixed_masses: tuple[PointMass, ...] = ()
     packaging: PackagingSettings = PackagingSettings()
     slicing: SlicingSettings = SlicingSettings()
+    fea: FeaSettings = FeaSettings()
     seed: Annotated[int, Field(ge=0)] = 0
 
     @model_validator(mode="after")
