@@ -1,0 +1,192 @@
+{
+ "id": "vki_ls89",
+ "name": "VKI LS89 turbine nozzle guide vane",
+ "kind": "turbine_cascade",
+ "application": "Highly loaded transonic HPT vane; aero-thermal (heat transfer) cascade test case",
+ "blade_family": "turbine",
+ "design": {
+  "chord": {
+   "value": 67.647,
+   "unit": "mm",
+   "source": "ERCOFTAC Knowledge Base Wiki, AC 6-06 Gas turbine nozzle cascade",
+   "checked": true
+  },
+  "pitch": {
+   "value": 57.5,
+   "unit": "mm",
+   "source": "ERCOFTAC Knowledge Base Wiki, AC 6-06 Gas turbine nozzle cascade",
+   "checked": true
+  },
+  "stagger": {
+   "value": 55.0,
+   "unit": "deg from axial",
+   "source": "ERCOFTAC Knowledge Base Wiki, AC 6-06 Gas turbine nozzle cascade",
+   "checked": true
+  },
+  "inlet_angle": {
+   "value": 0.0,
+   "unit": "deg",
+   "source": "ERCOFTAC Knowledge Base Wiki, AC 6-06 Gas turbine nozzle cascade",
+   "checked": true
+  },
+  "exit_angle": {
+   "value": 74.0,
+   "unit": "deg (about)",
+   "source": "Arts, T., Lambert de Rouvroit, M. and Rutherford, A. W., Aero-Thermal Investigation of a Highly Loaded Transonic Linear Turbine Guide Vane Cascade, VKI Technical Note 174, 1990",
+   "checked": false
+  },
+  "le_radius_over_chord": {
+   "value": 0.061,
+   "unit": "",
+   "source": "ERCOFTAC Knowledge Base Wiki, AC 6-06 Gas turbine nozzle cascade",
+   "checked": true
+  },
+  "te_radius_over_chord": {
+   "value": 0.0105,
+   "unit": "",
+   "source": "ERCOFTAC Knowledge Base Wiki, AC 6-06 Gas turbine nozzle cascade",
+   "checked": true
+  },
+  "throat": {
+   "value": 14.93,
+   "unit": "mm",
+   "source": "Arts, T., Lambert de Rouvroit, M. and Rutherford, A. W., Aero-Thermal Investigation of a Highly Loaded Transonic Linear Turbine Guide Vane Cascade, VKI Technical Note 174, 1990",
+   "checked": false
+  },
+  "exit_mach_range": {
+   "value": "0.70 to 1.10",
+   "unit": "isentropic",
+   "source": "ERCOFTAC Knowledge Base Wiki, AC 6-06 Gas turbine nozzle cascade",
+   "checked": true
+  },
+  "inlet_total_temperature": {
+   "value": 420.0,
+   "unit": "K",
+   "source": "ERCOFTAC Knowledge Base Wiki, AC 6-06 Gas turbine nozzle cascade",
+   "checked": true
+  }
+ },
+ "benchmarks": [
+  {
+   "name": "MUR43",
+   "conditions": {},
+   "results": {
+    "exit_mach_isentropic": {
+     "value": 0.84,
+     "unit": "",
+     "source": "Arts, T., Lambert de Rouvroit, M. and Rutherford, A. W., Aero-Thermal Investigation of a Highly Loaded Transonic Linear Turbine Guide Vane Cascade, VKI Technical Note 174, 1990",
+     "checked": false
+    },
+    "exit_reynolds": {
+     "value": 1000000.0,
+     "unit": "",
+     "source": "Arts, T., Lambert de Rouvroit, M. and Rutherford, A. W., Aero-Thermal Investigation of a Highly Loaded Transonic Linear Turbine Guide Vane Cascade, VKI Technical Note 174, 1990",
+     "checked": false
+    },
+    "turbulence": {
+     "value": 1.0,
+     "unit": "%",
+     "source": "Arts, T., Lambert de Rouvroit, M. and Rutherford, A. W., Aero-Thermal Investigation of a Highly Loaded Transonic Linear Turbine Guide Vane Cascade, VKI Technical Note 174, 1990",
+     "checked": false
+    }
+   },
+   "note": "Blade isentropic Mach distribution."
+  },
+  {
+   "name": "MUR129",
+   "conditions": {},
+   "results": {
+    "exit_mach_isentropic": {
+     "value": 0.84,
+     "unit": "",
+     "source": "Arts, T., Lambert de Rouvroit, M. and Rutherford, A. W., Aero-Thermal Investigation of a Highly Loaded Transonic Linear Turbine Guide Vane Cascade, VKI Technical Note 174, 1990",
+     "checked": false
+    },
+    "exit_reynolds": {
+     "value": 1130000.0,
+     "unit": "",
+     "source": "Arts, T., Lambert de Rouvroit, M. and Rutherford, A. W., Aero-Thermal Investigation of a Highly Loaded Transonic Linear Turbine Guide Vane Cascade, VKI Technical Note 174, 1990",
+     "checked": false
+    },
+    "turbulence": {
+     "value": 0.8,
+     "unit": "%",
+     "source": "Arts, T., Lambert de Rouvroit, M. and Rutherford, A. W., Aero-Thermal Investigation of a Highly Loaded Transonic Linear Turbine Guide Vane Cascade, VKI Technical Note 174, 1990",
+     "checked": false
+    }
+   },
+   "note": "Wall heat transfer, low turbulence."
+  },
+  {
+   "name": "MUR235",
+   "conditions": {},
+   "results": {
+    "exit_mach_isentropic": {
+     "value": 0.927,
+     "unit": "",
+     "source": "Arts, T., Lambert de Rouvroit, M. and Rutherford, A. W., Aero-Thermal Investigation of a Highly Loaded Transonic Linear Turbine Guide Vane Cascade, VKI Technical Note 174, 1990",
+     "checked": false
+    },
+    "exit_reynolds": {
+     "value": 1150000.0,
+     "unit": "",
+     "source": "Arts, T., Lambert de Rouvroit, M. and Rutherford, A. W., Aero-Thermal Investigation of a Highly Loaded Transonic Linear Turbine Guide Vane Cascade, VKI Technical Note 174, 1990",
+     "checked": false
+    },
+    "turbulence": {
+     "value": 6.0,
+     "unit": "%",
+     "source": "Arts, T., Lambert de Rouvroit, M. and Rutherford, A. W., Aero-Thermal Investigation of a Highly Loaded Transonic Linear Turbine Guide Vane Cascade, VKI Technical Note 174, 1990",
+     "checked": false
+    }
+   },
+   "note": "Wall heat transfer, high turbulence."
+  },
+  {
+   "name": "MUR47",
+   "conditions": {},
+   "results": {
+    "exit_mach_isentropic": {
+     "value": 1.02,
+     "unit": "",
+     "source": "Arts, T., Lambert de Rouvroit, M. and Rutherford, A. W., Aero-Thermal Investigation of a Highly Loaded Transonic Linear Turbine Guide Vane Cascade, VKI Technical Note 174, 1990",
+     "checked": false
+    }
+   },
+   "note": "Slightly transonic exit flow."
+  }
+ ],
+ "references": [
+  "Arts, T., Lambert de Rouvroit, M. and Rutherford, A. W., Aero-Thermal Investigation of a Highly Loaded Transonic Linear Turbine Guide Vane Cascade, VKI Technical Note 174, 1990",
+  "Arts, T. and Lambert de Rouvroit, M., ASME paper 90-GT-358, 1990",
+  "ERCOFTAC Knowledge Base Wiki, AC 6-06 Gas turbine nozzle cascade"
+ ],
+ "notes": "Linear cascade of 5 profiles. Blade coordinates are tabulated in TN 174.",
+ "recipe": {
+  "type": "cascade"
+ },
+ "cascade": {
+  "pitch_to_chord": 0.85,
+  "exit_mach_design": null,
+  "envelope": {
+   "exit_mach_isentropic": [
+    0.7,
+    1.1
+   ],
+   "exit_reynolds": [
+    500000.0,
+    2000000.0
+   ],
+   "checked": false,
+   "note": "Range of the published test campaigns; end points quoted from the literature, confirm against the reference."
+  },
+  "coordinates": {
+   "provenance": "not_included",
+   "points": null,
+   "note": "The measured profile is not bundled. Put the published (x, y) table in a file and attach it with attach_coordinates(entry_id, path); until then the parametric stand-in from reconstruct() is used."
+  }
+ },
+ "rows": {},
+ "flowpath": null,
+ "surrogate": null
+}

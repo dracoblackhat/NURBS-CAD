@@ -1,0 +1,37 @@
+:root {
+  --bg: #0f1419; --panel: #161c23; --panel2: #1d252e; --line: #2b3640; --fg: #d7dee6; --dim: #8796a5;
+  --acc: #3aa0ff; --good: #3ccf8e; --bad: #ff6b6b; --warn: #f5b74a;
+  font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
+body { display: flex; flex-direction: column; }
+header { display: flex; align-items: stretch; gap: 4px; padding: 0 12px; height: 40px; flex: none;
+  background: var(--panel); border-bottom: 1px solid var(--line); }
+.brand { display: flex; align-items: center; font-weight: 700; letter-spacing: .5px; color: var(--fg);
+  text-decoration: none; margin-right: 14px; }
+nav { display: flex; align-items: stretch; }
+nav .group { display: flex; align-items: center; color: var(--dim); font-size: 10px; text-transform: uppercase;
+  letter-spacing: .7px; padding: 0 6px 0 14px; }
+nav a { display: flex; align-items: center; padding: 0 11px; color: var(--dim); text-decoration: none;
+  border-bottom: 2px solid transparent; white-space: nowrap; }
+nav a:hover { color: var(--fg); }
+nav a.active { color: var(--fg); border-bottom-color: var(--acc); }
+nav a.off { opacity: .45; }
+.spacer { flex: 1; }
+.externals { display: flex; align-items: center; gap: 10px; color: var(--dim); font-size: 11px; }
+.externals i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 4px; background: var(--dim); }
+.externals .on i { background: var(--good); }
+.popout { display: flex; align-items: center; color: var(--dim); font-size: 11px; text-decoration: none; margin-left: 14px; }
+.popout:hover { color: var(--fg); }
+main { flex: 1; min-height: 0; position: relative; }
+#frames, #frames iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+#frames iframe { visibility: hidden; background: var(--bg); }
+#frames iframe.active { visibility: visible; }
+.notice { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 8px; padding: 24px; text-align: center; background: var(--bg); }
+.notice[hidden] { display: none; }
+.notice code { background: var(--panel2); padding: 6px 10px; border-radius: 4px; color: var(--warn); max-width: 80ch; overflow-wrap: anywhere; }
+.notice input { font: inherit; color: var(--fg); background: var(--panel2); border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; width: 280px; }
+.notice button { font: inherit; color: #fff; background: var(--acc); border: 0; border-radius: 4px; padding: 6px 14px; cursor: pointer; }
+@media (max-width: 1100px) { nav .group, .externals { display: none; } }

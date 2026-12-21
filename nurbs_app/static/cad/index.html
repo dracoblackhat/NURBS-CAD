@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Part Studio · NURBS-CAD</title>
+<link rel="stylesheet" href="/cad/cad.css">
+<script type="module" src="/cad/cad.js"></script>
+</head>
+<body>
+<div class="bar">
+  <select id="doc" title="Document"></select>
+  <button id="doc-new" title="New document">New</button>
+  <button id="doc-rename" title="Rename this document">Rename</button>
+  <button id="doc-delete" title="Delete this document">Delete</button>
+  <span class="sep"></span>
+  <button id="undo" title="Undo the last change" disabled>Undo</button>
+  <span class="sep"></span>
+  <button data-quick="sketch" class="tool">Sketch</button>
+  <button data-quick="extrude" class="tool">Extrude</button>
+  <button data-quick="revolve" class="tool">Revolve</button>
+  <button data-quick="hole" class="tool">Hole</button>
+  <button data-quick="fillet" class="tool">Fillet</button>
+  <button data-quick="chamfer" class="tool">Chamfer</button>
+  <button data-quick="shell" class="tool">Shell</button>
+  <button data-quick="variable" class="tool">Variable</button>
+  <select id="more" title="Every feature of the modelling engine"><option value="">More features…</option></select>
+  <span class="sep"></span>
+  <button id="import" title="Import STEP, IGES, BREP, STL, OBJ, glTF or 3DM as a body">Import</button>
+  <input id="import-file" type="file" hidden>
+  <select id="export" title="Download the model"><option value="">Export…</option></select>
+  <button id="send-cem" title="Send the model to the RCS and shape optimisation tool">Send to RCS</button>
+</div>
+<div class="work">
+  <aside id="left">
+    <h3>Features</h3>
+    <ol id="tree"></ol>
+    <p id="tree-empty" class="dim" hidden>Empty document. Start with a Sketch, or Import a CAD file.</p>
+    <h3>Bodies</h3>
+    <ul id="bodies"></ul>
+    <h3>Variables</h3>
+    <ul id="vars"></ul>
+  </aside>
+  <section id="stage">
+    <div id="view"></div>
+    <div class="overlay">
+      <button id="fit" title="Fit the model in the view">Fit</button>
+      <label class="chk"><input id="edges" type="checkbox" checked> Edges</label>
+      <label class="chk"><input id="sketches" type="checkbox" checked> Sketches</label>
+    </div>
+    <div id="status" class="statusbar"><span id="msg">Ready</span><span id="pick"></span></div>
+  </section>
+  <aside id="right" hidden>
+    <h3 id="form-title">Feature</h3>
+    <p id="form-desc" class="dim"></p>
+    <form id="form" autocomplete="off">
+      <div id="form-rows"></div>
+      <details id="form-add">
+        <summary>Add a parameter</summary>
+        <div class="row"><input id="add-name" placeholder="name"><input id="add-value" placeholder="value"><button type="button" id="add-go">Add</button></div>
+        <p id="form-hint" class="dim"></p>
+      </details>
+      <p id="form-error" class="error" hidden></p>
+      <div class="row end">
+        <button type="button" id="form-cancel">Close</button>
+        <button type="submit" class="primary" id="form-ok">Apply</button>
+      </div>
+    </form>
+    <p class="dim">Values are expressions: <code>10 mm</code>, <code>#width / 2</code>, <code>45 deg</code>. Lists and selections are JSON, for example <code>{"type": "edge", "parallel": "z"}</code>. Click a face in the view to get its name.</p>
+  </aside>
+</div>
+</body>
+</html>

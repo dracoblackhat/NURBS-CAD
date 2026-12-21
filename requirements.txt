@@ -1,4 +1,33 @@
 cadquery>=2.4        # provides OCP (OpenCascade bindings)
 numpy
+jax>=0.4.30           # curved_cem (PO solver)
+scipy>=1.10           # shape_optimizer (L-BFGS-B, B-spline bases)
 geomdl               # optional: NurbsPatch.to_geomdl()
+pyyaml               # material stack files (YAML)
 pytest
+# blueprint_3d (3-view tracer)
+pydantic>=2
+scikit-image
+pillow
+cairosvg                 # SVG blueprints
+opencv-python-headless   # optional: OpenCV silhouette / edge detection
+# webapp (browser app)
+fastapi
+uvicorn
+python-multipart
+httpx                    # tests only (TestClient)
+mcp                  # optional: MCP server for scripted features (python -m part_studio.mcp_server)
+starlette            # optional: collaboration WebSocket server (uvicorn "pdm.server:create_app" --factory)
+websockets           # optional: as above
+gmsh                 # optional: simulation meshing (needs libGLU: apt install libglu1-mesa)
+rhino3dm             # optional: Rhino 3DM import / export
+
+# propulsion_core (engine design module)
+# aero_structural
+vtk                  # reads the sampled OpenFOAM surface (installed with cadquery)
+# external programs: OpenFOAM.com v2312+ (optional, panel fallback otherwise), CalculiX ccx (optional)
+matplotlib           # optional: packing preview image
+meshio               # structural_packaging VTU export
+# stage 4 solver: CalculiX `ccx` on PATH (Debian/Ubuntu: apt-get install calculix-ccx), or set CCX
+build123d            # optional: stage 5 solid wrapped as a build123d part
+typer                # structural_packaging command line
