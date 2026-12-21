@@ -2,3 +2,17 @@ cadquery>=2.4        # provides OCP (OpenCascade bindings)
 numpy
 geomdl               # optional: NurbsPatch.to_geomdl()
 pytest
+pydantic>=2.6        # structural_packaging schemas
+pyyaml               # optional: YAML pipeline configs
+scipy                # structural_packaging packer
+scikit-image         # structural_packaging iso-surface export
+matplotlib           # optional: packing preview image
+gmsh                 # structural_packaging stage 4 mesher
+meshio               # structural_packaging VTU export
+# stage 4 solver: CalculiX `ccx` on PATH (Debian/Ubuntu: apt-get install calculix-ccx), or set CCX
+jax                  # structural_packaging stage 5 topology optimisation (float64)
+build123d            # optional: stage 5 solid wrapped as a build123d part
+typer                # structural_packaging command line
+fastapi              # structural_packaging HTTP API
+uvicorn              # structural_packaging HTTP API server
+httpx                # tests: FastAPI TestClient
