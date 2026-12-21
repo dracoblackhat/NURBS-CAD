@@ -26,3 +26,8 @@ rhino3dm             # optional: Rhino 3DM import / export
 # aero_structural
 vtk                  # reads the sampled OpenFOAM surface (installed with cadquery)
 # external programs: OpenFOAM.com v2312+ (optional, panel fallback otherwise), CalculiX ccx (optional)
+matplotlib           # optional: packing preview image
+meshio               # structural_packaging VTU export
+# stage 4 solver: CalculiX `ccx` on PATH (Debian/Ubuntu: apt-get install calculix-ccx), or set CCX
+build123d            # optional: stage 5 solid wrapped as a build123d part
+typer                # structural_packaging command line
