@@ -236,3 +236,44 @@ thickness (no out-of-plane sculpting). The overhang rule is applied along the
 plate axis nearest to the build direction. Mounts are the stage-3 OpenCascade
 solids; build123d, when installed, receives the fused result as a part
 (`reconstruct(...)["part"]`) and re-checks it, it does not rebuild the mounts.
+
+## Stage 6: post-optimisation void filling (`packaging/void_filler.py`)
+
+    python -m structural_packaging.packaging.void_filler config.json --out out/
+
+Runs stages 2 to 5 if `out/` does not hold them, then
+`fill_voids(cfg, packing, frame, fields, optimized, out_dir=...)`. It acts on
+every conformal subsystem with `max_expansion > 1`, in priority order.
+Settings are in the `void_fill` block.
+
+1. **Free space.** On a local grid of cubic voxels (`void_fill.voxel`) around
+   the stage-2 body: inside the inner mould line by the wall clearance, clear
+   of every other subsystem, and at least the subsystem's wall plus service
+   clearance from the optimised struts (plate outlines with the stage-5
+   pockets, extruded by the plate thickness) and from the mounts. The same
+   test against the solid baseline webs gives the newly opened voids.
+2. **Growth.** Each cell of the body grows outward through the free space in
+   geodesic layers, one voxel of travel along a free path per layer, up to
+   `reach`. A cell therefore passes a web only through a pocket wide enough
+   for it plus clearance on both sides. Different cells keep the clearance
+   between them.
+3. **Volume split.** The number of layers per cell is chosen to maximise the
+   total contained volume, subject to: each cell at most `max_expansion` times
+   its stage-2 volume, and the CG at every constrained fill state inside
+   `cg_margin` of the tolerance box, computed with the optimised frame mass in
+   place of the baseline frame. All cells at their cap is tried first; if the
+   CG rejects it, a seeded differential evolution plus a greedy top-up finds
+   the split.
+
+Outputs: `expanded_systems.step` (millimetres; every subsystem: exact solids
+for rigid items, faceted watertight solids for conformal ones),
+`<name>_expanded.stl` at full voxel resolution, `expanded_systems.png`, and
+`void_fill_report.json`: per subsystem and cell the volume before and after,
+the opened void volume, how much of the growth lies in space the pockets
+opened, the smallest gap to the struts, and the mass and CG per fill state
+before and after.
+
+Limits: added contents are taken as evenly filled and the dry mass is not
+increased for the larger bladder; growth is in whole voxel layers, so a cap is
+met to within one layer; conformal solids in the STEP are faceted, on a grid
+`step_decimation` voxels coarse; rigid items are not moved or resized.

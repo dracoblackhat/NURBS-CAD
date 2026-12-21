@@ -6,7 +6,7 @@ from .loads import AeroLoad, LoadCase
 from .manufacturing import ManufacturingConstraints
 from .materials import MATERIAL_PRESETS, Material, get_material
 from .packaging import (FeaSettings, PackagingSettings, PointMass, SlicingSettings,
-                        TopOptSettings)
+                        TopOptSettings, VoidFillSettings)
 from .oml import Fuselage, OmlFile, ParametricOml, SweptWing
 from .structure import RibSparGrid
 from .subsystems import (Actuator, Avionics, BoxEnvelope, CryoTank, CylinderEnvelope, Duct,
@@ -14,7 +14,7 @@ from .subsystems import (Actuator, Avionics, BoxEnvelope, CryoTank, CylinderEnve
 
 __all__ = [
     "Actuator", "AeroLoad", "Avionics", "BoxEnvelope", "CgTarget", "CryoTank",
-    "CylinderEnvelope", "Duct", "FeaSettings", "TopOptSettings", "FuelTank", "Fuselage", "G0", "LoadCase",
+    "CylinderEnvelope", "Duct", "FeaSettings", "TopOptSettings", "VoidFillSettings", "FuelTank", "Fuselage", "G0", "LoadCase",
     "MATERIAL_PRESETS", "ManufacturingConstraints", "Material", "OmlFile", "PackagingSettings", "ParametricOml", "PointMass",
     "PipelineConfig", "RibSparGrid", "SCHEMA_VERSION", "Schema", "SlicingSettings", "Subsystem", "SweptWing",
     "Vec3", "get_material",

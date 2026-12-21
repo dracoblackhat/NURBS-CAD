@@ -15,7 +15,7 @@ from .manufacturing import ManufacturingConstraints
 from .materials import MaterialSpec
 from .oml import Oml
 from .packaging import (FeaSettings, PackagingSettings, PointMass, SlicingSettings,
-                        TopOptSettings)
+                        TopOptSettings, VoidFillSettings)
 from .structure import RibSparGrid
 from .subsystems import Subsystem
 
@@ -43,6 +43,7 @@ class PipelineConfig(Schema):
     slicing: SlicingSettings = SlicingSettings()
     fea: FeaSettings = FeaSettings()
     topopt: TopOptSettings = TopOptSettings()
+    void_fill: VoidFillSettings = VoidFillSettings()
     seed: Annotated[int, Field(ge=0)] = 0
 
     @model_validator(mode="after")

@@ -92,6 +92,20 @@ class TopOptSettings(Schema):
                                            "False keeps the smoothed polylines.")
 
 
+class VoidFillSettings(Schema):
+    """Stage 6: expansion of conformal subsystems into the voids of the optimised frame."""
+
+    voxel: Positive = Field(0.008, description="Cubic voxel of the local expansion grid, m.")
+    max_voxels: Annotated[int, Field(ge=50_000, le=60_000_000)] = Field(
+        12_000_000, description="Per subsystem; the voxel is enlarged above this.")
+    reach: Positive = Field(
+        0.30, description="Largest growth distance from the stage-2 body, along free paths, m.")
+    cg_margin: Annotated[float, Field(gt=0, le=1)] = Field(
+        0.9, description="Fraction of the CG tolerance box the expanded layout may use.")
+    step_decimation: Annotated[int, Field(ge=1, le=8)] = Field(
+        4, description="The STEP solids are faceted on a grid this many voxels coarse.")
+
+
 class PackagingSettings(Schema):
     solve_voxels: Annotated[int, Field(ge=20_000, le=2_000_000)] = Field(
         150_000, description="Voxel budget of the grid the CG optimiser runs on.")

@@ -187,37 +187,8 @@ def test_taubin_and_contours():
     assert sdf[(3 + brep.PAD) * brep.UPSAMPLE, (3 + brep.PAD) * brep.UPSAMPLE] < 0
 
 
-@pytest.fixture(scope="module")
-def pipeline(tmp_path_factory):
-    pytest.importorskip("OCP")
-    pytest.importorskip("gmsh")
-    from structural_packaging.cad.normal_frame import build_frame
-    from structural_packaging.fea import calculix as cx
-    from structural_packaging.fea.stress_solver import run_fea
-    from structural_packaging.packaging.conformal_packer import pack
-    from structural_packaging.reconstruct.brep import reconstruct
-    from structural_packaging.topopt.domain import FeaData, build_domains
-    from test_normal_frame import frame_config
-    if cx.ccx_path() is None:
-        pytest.skip("CalculiX not installed")
-    out = tmp_path_factory.mktemp("topopt")
-    cfg = frame_config(
-        load_cases=[{"name": "pull", "load_factor": [0, 0, 4],
-                     "aero": {"mach": 0.5, "altitude": 2000}}],
-        fea={"mesh_size": 0.07, "mesh_size_min": 0.01, "fuel_states": "case"},
-        topopt={"iterations": 30, "workers": 2, "cell_size": 0.012, "beta_max": 4})
-    packing = pack(cfg, out_dir=out)
-    frame = build_frame(cfg, packing, out_dir=out)
-    fea = FeaData.from_result(run_fea(cfg, packing, frame, out_dir=out))
-    domains = build_domains(cfg, frame["plan"], frame["report"]["mounts"], fea)
-    top = simp.run_topopt(cfg, frame["plan"], frame["report"]["mounts"], fea, out_dir=out,
-                          domains=domains)
-    rec = reconstruct(cfg, frame, simp.load_density(out), out_dir=out)
-    return cfg, frame, domains, top, rec, out
-
-
 def test_domains(pipeline):
-    cfg, frame, domains, top, rec, out = pipeline
+    cfg, frame, domains, top, rec, out, _ = pipeline
     plan = frame["plan"]
     assert len(domains) == sum(1 for p in plan.plates if p.pieces)
     by_id = {p.id: p for p in plan.plates}
@@ -240,7 +211,7 @@ def test_domains(pipeline):
 
 
 def test_topopt_summary(pipeline):
-    cfg, frame, domains, top, rec, out = pipeline
+    cfg, frame, domains, top, rec, out, _ = pipeline
     s = top["summary"]
     assert s["format"] == "nurbs-cad.topopt" and s["config_fingerprint"] == cfg.fingerprint()
     assert s["optimised_plates"] >= 1 and s["ok"]
@@ -257,7 +228,7 @@ def test_topopt_summary(pipeline):
 
 
 def test_reconstruction(pipeline):
-    cfg, frame, domains, top, rec, out = pipeline
+    cfg, frame, domains, top, rec, out, _ = pipeline
     rep = rec["report"]
     g = rep["geometry"]
     assert g["watertight"] and g["valid"] and g["free_edges"] == 0

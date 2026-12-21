@@ -337,27 +337,46 @@ def _preview(V, F, report: dict, path: Path):
     plt.close(fig)
 
 
+def prepare_optimized(cfg: PipelineConfig, base_dir, out_dir, verbose: bool = False) -> dict:
+    """Stages 2 to 5 for ``cfg``, reusing what ``out_dir`` holds for this fingerprint.
+
+    Returns the ``prepare`` context plus ``fields`` (densities) and ``optimized``
+    (the reconstruction report).
+    """
+    from ..topopt.simp import load_density, prepare, run_topopt
+    out = Path(out_dir)
+    ctx = prepare(cfg, base_dir, out)
+    fp = cfg.fingerprint()
+
+    def current(name):
+        f = out / name
+        return f.is_file() and json.loads(f.read_text()).get("config_fingerprint") == fp
+
+    if not current("topopt_summary.json"):
+        s = run_topopt(cfg, ctx["frame"]["plan"], ctx["frame"]["report"]["mounts"], ctx["fea"],
+                       out_dir=out)["summary"]
+        if verbose:
+            print(f"topology: {s['optimised_plates']} of {s['plates']} plates optimised, "
+                  f"web mass -{100 * s['web_mass_reduction']:.1f}%")
+    ctx["fields"] = load_density(out)
+    if current("optimized_frame.json") and (out / "optimized_ribs_spars.step").is_file():
+        ctx["optimized"] = json.loads((out / "optimized_frame.json").read_text())
+        ctx["fresh"] = False
+    else:
+        ctx["optimized"] = reconstruct(cfg, ctx["frame"], ctx["fields"], out_dir=out)["report"]
+        ctx["fresh"] = True
+    return ctx
+
+
 def main(argv=None) -> int:
     import argparse
-    from ..topopt.simp import load_density, prepare, run_topopt
     ap = argparse.ArgumentParser(
         description="Topology optimisation and reconstruction (stage 5)")
     ap.add_argument("config")
     ap.add_argument("--out", default="topopt_out")
     a = ap.parse_args(argv)
     cfg = PipelineConfig.from_file(a.config)
-    ctx = prepare(cfg, Path(a.config).parent, a.out)
-    done = Path(a.out) / "topopt_summary.json"
-    if done.is_file() and json.loads(done.read_text())["config_fingerprint"] == cfg.fingerprint():
-        fields = load_density(a.out)
-    else:
-        res = run_topopt(cfg, ctx["frame"]["plan"], ctx["frame"]["report"]["mounts"], ctx["fea"],
-                         out_dir=a.out)
-        fields = load_density(a.out)
-        s = res["summary"]
-        print(f"topology: {s['optimised_plates']} of {s['plates']} plates optimised, web mass "
-              f"-{100 * s['web_mass_reduction']:.1f}%")
-    rep = reconstruct(cfg, ctx["frame"], fields, out_dir=a.out)["report"]
+    rep = prepare_optimized(cfg, Path(a.config).parent, a.out, verbose=True)["optimized"]
     g = rep["geometry"]
     print(f"{'ok' if rep['ok'] else 'CHECK FAILED'}: {rep['pockets']} pockets, "
           f"{g['solids']} solid(s), watertight {g['watertight']}, {g['mass']:.2f} kg "
