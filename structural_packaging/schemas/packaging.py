@@ -52,6 +52,46 @@ class FeaSettings(Schema):
     threads: Annotated[int, Field(ge=1, le=64)] = 4
 
 
+class TopOptSettings(Schema):
+    """Stage 5: SIMP topology optimisation of the rib and spar webs, and reconstruction."""
+
+    cell_size: Positive | None = Field(
+        None, description="Density cell edge, m. Default: twice slicing.resolution.")
+    max_elements: Annotated[int, Field(ge=500, le=400_000)] = Field(
+        80_000, description="Per plate; the cell is coarsened by whole multiples above this.")
+    iterations: Annotated[int, Field(ge=5, le=1000)] = 80
+    penal: Annotated[float, Field(ge=1, le=6)] = Field(3.0, description="SIMP exponent.")
+    filter_radius: Positive | None = Field(
+        None, description="Helmholtz filter radius, m. Default: max(min_strut_thickness, "
+                          "2.5 cells).")
+    beta_max: Annotated[float, Field(ge=1, le=64)] = Field(
+        8.0, description="Final sharpness of the smoothed Heaviside projection.")
+    rim_width: Positive = Field(
+        0.010, description="Frozen band along the inner mould line (FLANGES_CAPS), m.")
+    hub_width: Positive = Field(
+        0.016, description="Frozen band along rib/spar crossings (JOINT_HUBS), m.")
+    mount_pad: Positive = Field(
+        0.020, description="Frozen radius around mount attachments and root lugs, m.")
+    volume_fraction: Annotated[float, Field(gt=0.05, le=1)] | None = Field(
+        None, description="Kept fraction of each plate. Default: 1 - target_mass_reduction.")
+    stress_constraint: bool = True
+    stress_p: Annotated[float, Field(ge=2, le=32)] = Field(
+        8.0, description="Exponent of the p-norm stress aggregate.")
+    overhang_filter: bool | None = Field(
+        None, description="45 degree additive overhang filter. Default: on for additive "
+                          "and hybrid processes.")
+    move: Annotated[float, Field(gt=0, le=1)] = Field(0.2, description="MMA move limit.")
+    solver: Literal["direct", "cg"] = Field(
+        "direct", description="'direct': SciPy sparse factorisation behind a JAX custom "
+                              "VJP. 'cg': matrix-free conjugate gradients in JAX.")
+    workers: Annotated[int, Field(ge=1, le=64)] = Field(
+        4, description="Plates optimised in parallel processes.")
+    taubin_iterations: Annotated[int, Field(ge=0, le=500)] = 30
+    min_pocket_area: Positive = Field(1.0e-4, description="Smallest pocket cut, m^2.")
+    spline: bool = Field(True, description="Pocket outlines as periodic B-splines; "
+                                           "False keeps the smoothed polylines.")
+
+
 class PackagingSettings(Schema):
     solve_voxels: Annotated[int, Field(ge=20_000, le=2_000_000)] = Field(
         150_000, description="Voxel budget of the grid the CG optimiser runs on.")

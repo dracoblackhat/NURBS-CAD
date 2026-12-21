@@ -171,3 +171,68 @@ safety factor uses the 99.9th-percentile stress because point loads at single
 nodes (clevis pin, bosses) give mesh-dependent peaks, which are reported
 separately; a conformal tank loads its bay walls evenly rather than through
 a modelled bladder.
+
+## Stage 5: generative topology optimisation and reconstruction (`topopt/`, `reconstruct/`)
+
+    python -m structural_packaging.reconstruct.brep config.json --out out/
+
+Runs stages 2 to 4 if `out/` does not hold them for this config, then the
+optimiser, then the reconstruction. `python -m structural_packaging.topopt.simp`
+stops after the optimiser. Settings are in the `topopt` block.
+
+1. **Design domain (`topopt/domain.py`).** Each rib and spar is optimised in its
+   own plane on a grid of square density cells (`topopt.cell_size`, default
+   twice `slicing.resolution`). A cell exists only where the baseline plate is
+   solid on every sample, so the inner mould line and every keep-out with its
+   clearance are excluded outright: those cells are not in the model. Frozen
+   solid (non-design):
+   - `FLANGES_CAPS`: band `rim_width` along the inner mould line;
+   - `JOINT_HUBS`: band `hub_width` along every rib/spar crossing;
+   - `SYSTEM_MOUNTS`: cradle rims, rail ends, clevis roots (`mount_pad`);
+   - `ROOT_FIX`: lugs where the root plane meets the skin;
+   - plate regions the stage-4 mesh did not cover.
+   `OML_SKIN` is outside every plate and is left as built.
+2. **Loads.** The stage-4 shell displacements are interpolated to the plate
+   grid and turned into nodal forces with the solid-plate stiffness; the
+   forces on the frozen interfaces (where skin, crossing webs and mounts act)
+   are kept for every load case, put in exact equilibrium per connected piece,
+   and the piece is held statically determinate.
+3. **Optimiser (`topopt/simp.py`, JAX float64).** Design variables, then the
+   Helmholtz PDE filter (solved exactly by a cosine transform, radius
+   `filter_radius`), smoothed Heaviside projection (beta doubled up to
+   `beta_max`), the additive overhang filter along the in-plane build
+   direction (a cell prints only on the three cells beneath it, which is the
+   45 degree rule; plate edges count as supported), SIMP stiffness
+   (`penal`), plane-stress Q4 solve per load case. The problem is
+
+       minimise    total compliance over the load cases
+       subject to  kept fraction <= 1 - target_mass_reduction
+                   p-norm of (von Mises x required safety factor / yield) <= 1
+
+   solved by the Method of Moving Asymptotes with JAX reverse-mode
+   sensitivities. The linear solve is a SciPy sparse factorisation behind a
+   JAX custom VJP (`solver: "cg"` is a matrix-free JAX alternative). Plates
+   run in `workers` processes; results do not depend on the worker count.
+4. **Reconstruction (`reconstruct/brep.py`).** Per plate the density becomes a
+   signed distance field on a 4x finer grid; its zero level is contoured
+   (marching squares: a plate is a prism, so this is the plate's
+   marching-cubes surface in section), each void outline is Taubin-smoothed
+   and fitted with a periodic B-spline, extruded, and cut from the exact
+   stage-3 plate solid. The plates are fused with the exact stage-3 mount
+   solids (cradles, hardpoint rails and bosses, clevis lugs).
+
+Outputs: `topopt_fields.npz` (density, cell mask and frozen-group bits per
+plate), `topopt_summary.json` (per plate: kept fraction, compliance ratio,
+peak utilisation, safety factor, governing case), `topopt_density.png`,
+`optimized_ribs_spars.step` (millimetres), `optimized_ribs_spars.stl`,
+`optimized_frame.json` (watertightness, mass against the baseline,
+clearances, containment), `optimized_ribs_spars.png`.
+
+Limits: the optimisation is per plate and in-plane, with the interface loads
+of the baseline solution held fixed, so load redistribution between plates
+after material is removed is not captured; rerun stage 4 on the optimised
+frame before relying on the safety factors. The plates stay constant
+thickness (no out-of-plane sculpting). The overhang rule is applied along the
+plate axis nearest to the build direction. Mounts are the stage-3 OpenCascade
+solids; build123d, when installed, receives the fused result as a part
+(`reconstruct(...)["part"]`) and re-checks it, it does not rebuild the mounts.

@@ -583,7 +583,8 @@ def build_frame(cfg: PipelineConfig, packing: PackingResult, plan: SlicePlan | N
         "plates": [p.summary() for p in plan.plates],
         "warnings": warnings,
     }
-    result = {"report": report, "shape": assembly, "plan": plan, "plates_shape": plates_only}
+    result = {"report": report, "shape": assembly, "plan": plan, "plates_shape": plates_only,
+              "mount_shapes": mounts}
     if out_dir is not None:
         out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)

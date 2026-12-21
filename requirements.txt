@@ -10,3 +10,5 @@ matplotlib           # optional: packing preview image
 gmsh                 # structural_packaging stage 4 mesher
 meshio               # structural_packaging VTU export
 # stage 4 solver: CalculiX `ccx` on PATH (Debian/Ubuntu: apt-get install calculix-ccx), or set CCX
+jax                  # structural_packaging stage 5 topology optimisation (float64)
+build123d            # optional: stage 5 solid wrapped as a build123d part
