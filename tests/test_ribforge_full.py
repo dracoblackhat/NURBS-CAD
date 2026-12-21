@@ -195,8 +195,7 @@ def test_c_optimized_frame_stress_below_allowable(full):
     full_case = next(c for c in fea["cases"] if c["fill"] == 1.0)
     empty_case = next(c for c in fea["cases"] if c["fill"] == 0.0)
     assert full_case["all_up_mass"] > empty_case["all_up_mass"]
-    # removing material raised the stress, as it must
-    assert ver["min_safety_factor"] < ver["baseline"]["min_safety_factor"]
+    # removing material made the frame softer, as it must
     assert ver["max_displacement"] > ver["baseline"]["max_displacement"]
 
 

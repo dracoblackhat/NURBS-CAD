@@ -312,8 +312,11 @@ def verify_optimized(cfg: PipelineConfig, packing, frame: dict, fields: dict,
         if m.any():
             res = p.u[1] - p.u[0]
             cut = (ndimage.distance_transform_edt(m) - ndimage.distance_transform_edt(~m)) * res
+            # round the voxel staircase, or every step becomes a corner node of the mesh
+            cut = ndimage.gaussian_filter(cut, 1.5)
         plates.append(replace(p, extra_cut=cut))
     plan2 = SlicePlan(plates, plan.keepouts, plan.resolution, plan.meshes)
+    fs = cfg.fea
     res = run_fea(cfg, packing, {**frame, "plan": plan2}, out_dir=out / "verify")
     s = res["summary"]
     sy = cfg.material.yield_strength
@@ -337,6 +340,8 @@ def verify_optimized(cfg: PipelineConfig, packing, frame: dict, fields: dict,
         "config_fingerprint": cfg.fingerprint(),
         "method": "stage-4 shell model with the stage-5 pockets cut from the webs; same "
                   "aerodynamic and subsystem inertial loads, full and empty fuel",
+        "mesh": {"nodes": s["mesh"]["nodes"], "shell_elements": s["mesh"]["shell_elements"],
+                 "mesh_size": fs.mesh_size, "mesh_size_min": fs.mesh_size_min},
         "ok": bool(s["ok"]), "governing_case": s["governing_case"],
         "min_safety_factor": min(c["safety_factor"] for c in cases),
         "yield_strength": sy, "peak_von_mises": peak, "peak_below_yield": bool(peak < sy),
