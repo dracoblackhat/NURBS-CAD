@@ -277,3 +277,90 @@ Limits: added contents are taken as evenly filled and the dry mass is not
 increased for the larger bladder; growth is in whole voxel layers, so a cap is
 met to within one layer; conformal solids in the STEP are faceted, on a grid
 `step_decimation` voxels coarse; rigid items are not moved or resized.
+
+## Stage 7: command line, HTTP API and end-to-end verification (`pipeline.py`, `cli.py`, `api.py`)
+
+`pipeline.py` runs the stages in order in one output directory. A stage whose
+outputs are already there for the same config fingerprint is not computed
+again, so `run-all` after `simulate` only adds the later stages.
+
+    python -m structural_packaging.cli run-all examples/structural_packaging/uav_config.json --out run
+
+| Command | Runs up to | Main outputs |
+|---|---|---|
+| `pack-cg` | stage 2 | `packing_result.json`, keep-out STL |
+| `slice` | stage 3 slicing | `slices.json` |
+| `build-frame` | stage 3 frame | `baseline_ribs_spars.step`, `packaging_verification.json`, `intersections.json`, `preview_before.glb/.vtk` |
+| `simulate` | stage 4 | `fea_summary.json`, `fea_<case>.vtu` |
+| `optimize` | stage 5 | `optimized_ribs_spars.step`, `optimized_frame.json`, `optimized_verification.json`, `preview_after.glb/.vtk` |
+| `fill-voids` | stage 6 | `expanded_systems.step`, `void_fill_report.json` |
+| `run-all` | everything | all of the above, `pipeline_status.json` |
+| `serve` | | starts the HTTP API |
+
+Each command prints a JSON summary and exits with 0 when every check passed,
+1 when a stage reported a failed check, 2 on an error. `optimize` and
+`run-all` take `--no-verify` to skip the stress re-check.
+
+Added outputs:
+
+- `slices.json`: every rib (YZ plane) and spar (XZ plane) with its station,
+  thickness and, per piece, the outer polygon and holes in plate coordinates.
+- `intersections.json`: overlap of each placed subsystem with the baseline
+  plates. Rigid items: volume of the boolean common with the exact envelope.
+  Conformal items: deepest frame surface point inside the body level set.
+- `optimized_verification.json`: the stage-4 simulation solved again on the
+  optimised frame. The shell model is rebuilt with the stage-5 pockets cut
+  from the webs and loaded with the same aerodynamic and subsystem inertial
+  loads at full and empty fuel; full results are in `verify/`. It reports the
+  safety factor per case, the single highest nodal von Mises stress of the
+  whole model (`peak_von_mises`) and whether it is below yield.
+- `optimized_frame.json` now has `web_mass_reduction`: the rib and spar plates
+  alone, before and after, without the mounts.
+- `preview_before.glb/.vtk` (baseline frame and placed subsystems) and
+  `preview_after.glb/.vtk` (optimised frame and expanded subsystems). GLB is
+  y-up with one named mesh per part; the VTK file is binary polydata with a
+  `part` cell scalar.
+
+### HTTP API
+
+    python -m structural_packaging.cli serve --port 8030 --runs /data/runs
+    uvicorn structural_packaging.api:app
+
+| Endpoint | Returns |
+|---|---|
+| `POST /api/structural/runs` | body `{"config": {...}, "upto": "fill-voids", "verify": true}`; starts the run, 202 with its id |
+| `GET /api/structural/runs` | stored runs |
+| `GET /api/structural/runs/{id}` | state of every stage with its summary and the files available |
+| `GET .../{id}/slices?family=rib&plate=<id>` | 2D slice JSON |
+| `GET .../{id}/cg` | CG reports before optimisation, of the baseline frame and after void filling |
+| `GET .../{id}/reports/{name}` | `packing`, `frame`, `intersections`, `fea`, `topopt`, `optimized`, `verification`, `void_fill`, `slices`, `status` |
+| `GET .../{id}/preview/{before\|after}.{glb\|vtk}` | 3D previews |
+| `GET .../{id}/fea`, `.../fea/{case}.vtu?optimized=true` | stress fields of the baseline or the re-checked optimised frame |
+| `GET .../{id}/step/{name}.step` | `baseline_ribs_spars`, `optimized_ribs_spars`, `expanded_systems` |
+
+The run id is the first 16 hex digits of the config fingerprint, so posting
+the same config again reuses the stored outputs. The pipeline runs in a child
+process, one run at a time; the endpoints are async and only read its files.
+A result that is not there yet gives 409. Runs are kept under
+`STRUCTURAL_PACKAGING_RUNS` (default: the system temp directory).
+
+Limits: no authentication and no upload endpoint, so an OML given as a STEP or
+BREP file must be an absolute path on the server; run state is lost with the
+server process (the files stay and a new POST picks them up).
+
+### Tests
+
+`tests/test_ribforge_full.py` runs the whole pipeline once on a small fuselage
+(about 3 minutes) and checks:
+
+- (a) the CG before optimisation is inside the tolerance box, empty and fuelled;
+- (b) the exported `baseline_ribs_spars.step`, read back, has zero common
+  volume with every rigid subsystem and no surface point inside any conformal
+  one, and the check does report a subsystem moved onto a rib;
+- (c) `optimized_ribs_spars.step` removes at least 40 % of the web mass
+  (report and the two STEP volumes), and the re-solved optimised frame keeps
+  its highest von Mises stress below yield and the required safety factor
+  under all subsystem inertial loads;
+- (d) void filling raises the tank volume, keeps the CG in the box and the
+  clearance to the optimised STEP;
+- the slice JSON, both previews, every CLI command and every API endpoint.

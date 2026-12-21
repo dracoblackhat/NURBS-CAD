@@ -91,6 +91,7 @@ class Plate:
     dist: dict = field(default_factory=dict)    # subsystem name -> body distance (nu, nv)
     pieces: list[Piece] = field(default_factory=list)
     removed: list[dict] = field(default_factory=list)
+    extra_cut: np.ndarray | None = None   # level set (> 0 removed) of later cuts: stage-5 pockets
 
     @property
     def iu(self) -> int:
@@ -302,6 +303,8 @@ def midsurface_loops(plate: Plate, kos: list[Keepout], min_web: float, extend: f
         if d is not None:
             material = np.maximum(material, ko.clearance + plate.thickness / 2 - d)
     material = _clean(material, res, min_web)
+    if plate.extra_cut is not None:
+        material = np.maximum(material, plate.extra_cut)
     inside = plate.sdf <= 0
     idx = ndimage.distance_transform_edt(~inside, sampling=res, return_distances=False,
                                          return_indices=True)

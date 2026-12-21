@@ -138,6 +138,28 @@ def pocket_loops(plate: Plate, fld: dict, min_area: float, taubin_iterations: in
     return kept
 
 
+def pocket_mask(plate: Plate, fld: dict | None, min_area: float,
+                taubin_iterations: int) -> np.ndarray:
+    """Cells of the plate grid (nu, nv) that the stage-5 pockets remove."""
+    from matplotlib.path import Path as MplPath
+    cut = np.zeros(plate.material.shape, bool)
+    if fld is None:
+        return cut
+    U, V = np.meshgrid(plate.u, plate.v, indexing="ij")
+    res = plate.u[1] - plate.u[0]
+    for lp in pocket_loops(plate, fld, min_area, taubin_iterations):
+        lo, hi = lp.min(axis=0), lp.max(axis=0)
+        i0 = max(int((lo[0] - plate.u[0]) / res), 0)
+        i1 = min(int((hi[0] - plate.u[0]) / res) + 2, len(plate.u))
+        j0 = max(int((lo[1] - plate.v[0]) / res), 0)
+        j1 = min(int((hi[1] - plate.v[0]) / res) + 2, len(plate.v))
+        if i1 <= i0 or j1 <= j0:
+            continue
+        sub = np.column_stack([U[i0:i1, j0:j1].ravel(), V[i0:i1, j0:j1].ravel()])
+        cut[i0:i1, j0:j1] |= MplPath(lp).contains_points(sub).reshape(i1 - i0, j1 - j0)
+    return cut
+
+
 def _spline_prism(plate: Plate, loop: np.ndarray, width: float, spline: bool):
     """Prism of a closed outline through the plate; B-spline wire, polygon as fallback."""
     from OCP.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace,
@@ -268,6 +290,9 @@ def reconstruct(cfg: PipelineConfig, frame: dict, fields: dict,
     depth = -voxel.points_sdf(plan.meshes, P, 4 * plan.resolution) if len(P) else np.ones(1)
     skin = cfg.grid.skin_thickness
     mass = rho * pr["volume"]
+    # the rib and spar webs alone, without mounts
+    web_volume = nf._props(plates)["volume"]
+    base_web = nf._props(frame["plates_shape"])["volume"] if "plates_shape" in frame else 0.0
     report = {
         "format": FORMAT, "version": VERSION, "name": cfg.name,
         "config_fingerprint": cfg.fingerprint(),
@@ -280,6 +305,8 @@ def reconstruct(cfg: PipelineConfig, frame: dict, fields: dict,
                      "inertia_cg": (rho * pr["inertia"]).tolist(),
                      "material": cfg.material.name},
         "baseline_mass": base["mass"], "mass_reduction": 1.0 - mass / base["mass"],
+        "web_mass": rho * web_volume, "baseline_web_mass": rho * base_web,
+        "web_mass_reduction": 1.0 - web_volume / base_web if base_web > 0 else 0.0,
         "target_mass_reduction": cfg.manufacturing.target_mass_reduction,
         "pockets": pocket_count, "detached_fragments_removed": dropped,
         "outline": "periodic B-spline" if ts.spline else "smoothed polyline",
@@ -288,12 +315,13 @@ def reconstruct(cfg: PipelineConfig, frame: dict, fields: dict,
         "containment": {"skin_thickness": skin, "min_depth_below_oml": float(depth.min())},
         "plates": per_plate, "warnings": warnings,
     }
-    result = {"report": report, "shape": assembly, "part": part}
+    result = {"report": report, "shape": assembly, "part": part, "mesh": None}
     if out_dir is not None:
         out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)
         nf.write_step(assembly, out / "optimized_ribs_spars.step")
         V, F = nf._tessellate(assembly, 0.2)
+        result["mesh"] = (V, F)
         voxel.write_stl(out / "optimized_ribs_spars.stl", V, F, cfg.name)
         report["files"] = {"step": "optimized_ribs_spars.step",
                            "stl": "optimized_ribs_spars.stl",

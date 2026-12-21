@@ -34,7 +34,7 @@ from scipy import ndimage
 from ..cad import normal_frame as nf
 from ..geometry import voxel
 from ..geometry.voxel import VoxelGrid
-from ..reconstruct.brep import pocket_loops
+from ..reconstruct.brep import pocket_mask
 from ..schemas import PipelineConfig
 from ..slicer.cartesian_slice import SlicePlan
 from .conformal_packer import PackingResult, _extra_wall
@@ -48,31 +48,14 @@ class Structure:
     """Distance from points to the baseline and to the optimised rib/spar frame."""
 
     def __init__(self, cfg: PipelineConfig, plan: SlicePlan, fields: dict, mount_shapes: list):
-        from matplotlib.path import Path as MplPath
         ts = cfg.topopt
         self.plates = []
         for plate in plan.plates:
             if not plate.pieces:
                 continue
             base = plate.material <= 0
-            opt = base.copy()
-            if plate.id in fields:
-                U, V = np.meshgrid(plate.u, plate.v, indexing="ij")
-                G = np.column_stack([U.ravel(), V.ravel()])
-                res = plate.u[1] - plate.u[0]
-                for lp in pocket_loops(plate, fields[plate.id], ts.min_pocket_area,
-                                       ts.taubin_iterations):
-                    lo, hi = lp.min(axis=0), lp.max(axis=0)
-                    i0 = max(int((lo[0] - plate.u[0]) / res), 0)
-                    i1 = min(int((hi[0] - plate.u[0]) / res) + 2, len(plate.u))
-                    j0 = max(int((lo[1] - plate.v[0]) / res), 0)
-                    j1 = min(int((hi[1] - plate.v[0]) / res) + 2, len(plate.v))
-                    if i1 <= i0 or j1 <= j0:
-                        continue
-                    sub = np.column_stack([U[i0:i1, j0:j1].ravel(), V[i0:i1, j0:j1].ravel()])
-                    inside = MplPath(lp).contains_points(sub).reshape(i1 - i0, j1 - j0)
-                    opt[i0:i1, j0:j1] &= ~inside
-                del G
+            opt = base & ~pocket_mask(plate, fields.get(plate.id), ts.min_pocket_area,
+                                      ts.taubin_iterations)
             res = plate.u[1] - plate.u[0]
             self.plates.append({
                 "plate": plate,
