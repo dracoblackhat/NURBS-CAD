@@ -1,3 +1,41 @@
+# NURBS-CAD platform: one app (`nurbs_app/`)
+
+Every tool in this repository behind one server and one navigation bar. The browser CAD (Part Studio) is the
+home page; the analysis and design tools are modules next to it.
+
+```bash
+pip install -r requirements.txt
+python -m nurbs_app                                  # http://127.0.0.1:8000  (this machine only)
+python -m nurbs_app --host 0.0.0.0 --token <secret>  # serve the LAN; token asked once in the browser
+```
+
+| Tab | Page | Package | Needs |
+|---|---|---|---|
+| Part Studio (home) | `/cad/` | `nurbs_app.cad_api` over `part_studio` | OpenCascade (cadquery) |
+| RCS and shape | `/cem/` | `webapp` over `cem_shape_opt`, `blueprint_3d` | JAX |
+| Aero and skin stress | `/aero/` | `aero_structural` | OpenFOAM optional (panel fallback), CalculiX for stress |
+| Structure and packaging | `/structural/` | `structural_packaging` | Gmsh, CalculiX |
+| Propulsion | `/propulsion/` | `propulsion_core` | JAX |
+
+* **One workspace**: `NURBS_CAD_DATA` (default `./workspace`) holds every tool's files: `cad/` (Part Studio
+  documents), `models/` (RCS), `aero/`, `structural/`, `propulsion/`.
+* **Part Studio page**: documents, feature tree (edit, suppress, reorder, roll back, delete, undo), a form for
+  every feature of the engine including the bundled PartScript generators, sketches drawn in the view, face
+  picking (click a face to get its persistent name), import (STEP, IGES, BREP, STL, OBJ, glTF, 3DM), export, and
+  **Send to RCS**, which puts the current model in the RCS tool's model list. A failed feature is shown in the tree
+  with the engine's message and the rest of the model stands.
+* **A tool that cannot load** (missing package) is greyed out in the bar with the reason; the others still run.
+  `GET /api/platform/tools` reports this and which external solvers were found. CalculiX is found under
+  Homebrew's versioned name (`ccx_2.23`) and passed to the tools that need it.
+* The per-tool commands (`python -m webapp`, `python -m propulsion_core`, `python -m aero_structural serve`,
+  `python -m structural_packaging.cli serve`) still work on their own.
+* **Not in the app yet** (engines exist, no page): assemblies and mates, a PartScript editor, sketch drawing with
+  the mouse and constraint editing, configurations, PDM (versions, branches, live collaboration; the hub is served
+  at `/pdm` but nothing uses it), drawings, the Part Studio FEA (`simulation/`), Render Studio, material stacks,
+  PO-IBC / MoM-IBC solver choice, radar visibility goals and joint shape + thickness optimisation (CLI only:
+  `python main.py`). Only Part Studio to RCS is wired as a hand-off; other tools exchange files by export / import.
+* Tests: `pytest -q tests/test_nurbs_app.py`.
+
 # cem_shape_opt.cad_io
 
 Exact NURBS CAD I/O for NURBS-CAD (OpenCascade via OCP / cadquery). No tessellation anywhere.

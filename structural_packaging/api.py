@@ -39,6 +39,7 @@ from pydantic import BaseModel, ValidationError
 from . import pipeline
 from .schemas import PipelineConfig
 
+INDEX = Path(__file__).resolve().parent / "static" / "index.html"
 ID = re.compile(r"^[0-9a-f]{16}$")
 CASE = re.compile(r"^[A-Za-z0-9_.+\-]{1,120}$")
 
@@ -57,11 +58,11 @@ def _read(path: Path):
         return None
 
 
-def create_app(runs_dir: str | Path | None = None) -> FastAPI:
+def create_router(runs_dir: str | Path | None = None) -> APIRouter:
+    """The API alone, for a host app that serves several tools (``app.include_router``)."""
     root = Path(runs_dir or os.environ.get("STRUCTURAL_PACKAGING_RUNS")
                 or Path(tempfile.gettempdir()) / "structural_packaging_runs")
     root.mkdir(parents=True, exist_ok=True)
-    app = FastAPI(title="Structural packaging pipeline", version="1.0")
     router = APIRouter(prefix="/api/structural")
     jobs: dict[str, asyncio.Task] = {}
     slot = asyncio.Semaphore(1)          # one pipeline at a time: every stage uses all cores
@@ -261,15 +262,22 @@ def create_app(runs_dir: str | Path | None = None) -> FastAPI:
             raise HTTPException(404, f"unknown file; one of {', '.join(pipeline.STEP_FILES)}")
         return send(run_dir(run_id) / pipeline.STEP_FILES[name], "model/step", f"{name}.step")
 
+    router.runs_dir = root
+    router.jobs = jobs
+    return router
+
+
+def create_app(runs_dir: str | Path | None = None) -> FastAPI:
+    app = FastAPI(title="Structural packaging pipeline", version="1.0")
+    router = create_router(runs_dir)
     app.include_router(router)
 
     @app.get("/", include_in_schema=False)
     async def index():
-        return FileResponse(Path(__file__).resolve().parent / "static" / "index.html",
-                            media_type="text/html", headers={"Cache-Control": "no-cache"})
+        return FileResponse(INDEX, media_type="text/html", headers={"Cache-Control": "no-cache"})
 
-    app.state.runs_dir = root
-    app.state.jobs = jobs
+    app.state.runs_dir = router.runs_dir
+    app.state.jobs = router.jobs
     return app
 
 
