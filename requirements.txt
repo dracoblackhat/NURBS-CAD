@@ -23,3 +23,6 @@ gmsh                 # optional: simulation meshing (needs libGLU: apt install l
 rhino3dm             # optional: Rhino 3DM import / export
 
 # propulsion_core (engine design module)
+# aero_structural
+vtk                  # reads the sampled OpenFOAM surface (installed with cadquery)
+# external programs: OpenFOAM.com v2312+ (optional, panel fallback otherwise), CalculiX ccx (optional)

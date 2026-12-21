@@ -516,3 +516,9 @@ Mass properties are those of the solids as modelled (casings solid between flow 
   `GET .../airfoils/catalogue`, `GET .../airfoils/catalogue/{id}`, `POST .../airfoils/catalogue/{id}/instantiate`,
   `GET .../airfoils/surrogate/{id}`; `/generate-cad` takes `catalogue=[{entry, target, part, fit}]`; `/solve` returns the sections of
   every row. The wizard shows them under "Blade sections"; `catalogue.html` browses the catalogue.
+
+## aero_structural
+
+External aerodynamics (OpenFOAM, with an analytical fallback), drag and airframe
+skin stress (CalculiX or a built-in shell solver) with a browser page. See
+[aero_structural/README.md](aero_structural/README.md).
