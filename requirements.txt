@@ -7,7 +7,6 @@ pyyaml               # material stack files (YAML)
 pytest
 # blueprint_3d (3-view tracer)
 pydantic>=2
-scipy
 scikit-image
 pillow
 cairosvg                 # SVG blueprints
@@ -17,3 +16,8 @@ fastapi
 uvicorn
 python-multipart
 httpx                    # tests only (TestClient)
+mcp                  # optional: MCP server for scripted features (python -m part_studio.mcp_server)
+starlette            # optional: collaboration WebSocket server (uvicorn "pdm.server:create_app" --factory)
+websockets           # optional: as above
+gmsh                 # optional: simulation meshing (needs libGLU: apt install libglu1-mesa)
+rhino3dm             # optional: Rhino 3DM import / export

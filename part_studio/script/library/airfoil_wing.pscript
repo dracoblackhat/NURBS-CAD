@@ -1,0 +1,76 @@
+// NACA 4-digit airfoil wing: root and tip sections lofted into a solid.
+feature AirfoilWing {
+    name: "Airfoil wing";
+    description: "Lofted wing or fin from a NACA 4-digit section with taper, sweep, dihedral and twist";
+    category: "Generators";
+    icon: "wing";
+    param string naca = "2412" { label: "NACA 4-digit section" };
+    param length rootChord = 200 mm { min: 1 mm, label: "Root chord" };
+    param length tipChord = 120 mm { min: 1 mm, label: "Tip chord" };
+    param length span = 400 mm { min: 1 mm, label: "Span" };
+    param angle  sweep = 0 deg { min: -60 deg, max: 60 deg, label: "Leading edge sweep" };
+    param angle  dihedral = 0 deg { min: -30 deg, max: 30 deg, label: "Dihedral" };
+    param angle  twist = 0 deg { min: -20 deg, max: 20 deg, label: "Tip twist (washout)" };
+    param int    points = 30 { min: 8, max: 120, label: "Points per surface" };
+    body {
+        assert(size(naca) == 4, "the section must be four digits, for example 2412");
+        const m = digit(naca, 0) / 100;              // maximum camber
+        const p = digit(naca, 1) / 10;               // position of maximum camber
+        const t = (digit(naca, 2) * 10 + digit(naca, 3)) / 100;   // thickness
+        assert(t > 0, "thickness digits cannot be 00");
+        assert(m == 0 || p > 0, "a cambered section needs a camber position digit above 0");
+
+        var root = section("root", "top", m, p, t, rootChord, 0 mm, 0 mm, 0 deg, points);
+        const tipPlane = plane({ id: "tipPlane", kind: "offset", base: "top", offset: span });
+        var tip = section("tip", tipPlane.id, m, p, t, tipChord, span * tan(sweep), span * tan(dihedral), twist, points);
+        loft({ id: "wing", profiles: [root, tip], body_name: str("NACA ", naca, " wing") });
+        setVariable("wingArea", (rootChord + tipChord) / 2 * span);
+    }
+}
+
+function digit(string s, int i) returns int {
+    const d = "0123456789";
+    for (var k = 0; k < 10; k += 1) {
+        if (d[k] == s[i]) {
+            return k;
+        }
+    }
+    error("'", s, "' is not a NACA 4-digit code");
+}
+
+// One airfoil section as a sketch: upper and lower splines from leading to trailing edge.
+function section(string id, string planeRef, number m, number p, number t, length chord,
+                 length dx, length dy, angle twist, int n) returns sketch {
+    var upper = [];
+    var lower = [];
+    for (var i = 0; i <= n; i += 1) {
+        const x = (1 - cos(PI * i / n)) / 2;        // cosine spacing, dense at both edges
+        // closed trailing edge thickness distribution
+        const yt = 5 * t * (0.2969 * sqrt(x) - 0.1260 * x - 0.3516 * x ^ 2 + 0.2843 * x ^ 3 - 0.1036 * x ^ 4);
+        var yc = 0;
+        var slope = 0;
+        if (m > 0) {
+            if (x < p) {
+                yc = m / p ^ 2 * (2 * p * x - x ^ 2);
+                slope = 2 * m / p ^ 2 * (p - x);
+            } else {
+                yc = m / (1 - p) ^ 2 * (1 - 2 * p + 2 * p * x - x ^ 2);
+                slope = 2 * m / (1 - p) ^ 2 * (p - x);
+            }
+        }
+        const th = atan(slope);
+        upper = append(upper, place(x - yt * sin(th), yc + yt * cos(th), chord, dx, dy, twist));
+        lower = append(lower, place(x + yt * sin(th), yc - yt * cos(th), chord, dx, dy, twist));
+    }
+    var s = sketch({ plane: planeRef, id: id });
+    s.spline(upper);
+    s.spline(lower);
+    return s;
+}
+
+// unit-chord point -> sketch point: twist about the quarter chord, scale, then shift
+function place(number x, number y, length chord, length dx, length dy, angle twist) returns array {
+    const xr = 0.25 + (x - 0.25) * cos(twist) + y * sin(twist);
+    const yr = y * cos(twist) - (x - 0.25) * sin(twist);
+    return [dx + xr * chord, dy + yr * chord];
+}

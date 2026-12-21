@@ -1,0 +1,70 @@
+// Involute spur gear generator.
+feature SpurGear {
+    name: "Spur gear";
+    description: "Involute spur gear from tooth count, module and pressure angle";
+    category: "Generators";
+    icon: "gear";
+    param int    teeth = 20 { min: 6, max: 300, label: "Teeth" };
+    param length module = 2 mm { min: 0.05 mm, label: "Module" };
+    param angle  pressureAngle = 20 deg { min: 10 deg, max: 35 deg, label: "Pressure angle" };
+    param length faceWidth = 10 mm { min: 0.1 mm, label: "Face width" };
+    param length bore = 0 mm { min: 0 mm, label: "Bore diameter" };
+    param length backlash = 0 mm { min: 0 mm, label: "Backlash" };
+    param int    flankPoints = 8 { min: 3, max: 40, label: "Points per flank" };
+    body {
+        const r  = module * teeth / 2;              // pitch radius
+        const rb = r * cos(pressureAngle);          // base radius
+        const ra = r + module;                      // tip radius
+        const rf = r - 1.25 * module;               // root radius
+        assert(bore < 2 * rf - module, "bore is too large for this gear");
+
+        // half tooth angle at the pitch circle, reduced by the backlash
+        const halfPitch = PI / (2 * teeth) - (backlash / 2) / r / 2;
+        const tipHalf = halfAngle(ra, rb, halfPitch, pressureAngle);
+        assert(tipHalf > 0, "teeth come to a point: reduce the pressure angle");
+
+        const rStart = max(rb, rf);
+        var pts = [];
+        for (var i = 0; i < teeth; i += 1) {
+            const centre = 2 * PI * i / teeth;
+            var right = [];
+            var left = [];
+            if (rf < rb) {                           // radial flank below the base circle
+                const h0 = halfAngle(rb, rb, halfPitch, pressureAngle);
+                right = append(right, polar(rf, centre - h0));
+                left = append(left, polar(rf, centre + h0));
+            }
+            for (var j = 0; j <= flankPoints; j += 1) {
+                const rr = rStart + (ra - rStart) * j / flankPoints;
+                const h = halfAngle(rr, rb, halfPitch, pressureAngle);
+                right = append(right, polar(rr, centre - h));
+                left = append(left, polar(rr, centre + h));
+            }
+            pts = concat(pts, right, reverse(left));
+            pts = append(pts, polar(rf, centre + PI / teeth));      // middle of the root
+        }
+
+        var profile = sketch({ plane: "top", id: "profile" });
+        profile.polygon(pts);
+        if (bore > 0 mm) {
+            profile.circle(0 mm, 0 mm, bore / 2);
+        }
+        extrude({ id: "gear", profile: profile, depth: faceWidth, body_name: str("Gear z", teeth, " m", module / mm) });
+        setVariable("gearPitchDiameter", 2 * r);
+        print("pitch diameter", 2 * r, "tip diameter", 2 * ra, "root diameter", 2 * rf);
+    }
+}
+
+// involute function inv(a) = tan(a) - a, as a plain number
+function inv(angle a) returns number {
+    return tan(a) - a / rad;
+}
+
+// half angle (radians, plain number) subtended by the tooth at radius rr
+function halfAngle(length rr, length rb, number halfPitch, angle pressureAngle) returns number {
+    return halfPitch + inv(pressureAngle) - inv(acos(min(1, rb / rr)));
+}
+
+function polar(length radius, number a) returns array {
+    return [radius * cos(a), radius * sin(a)];
+}

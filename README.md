@@ -294,3 +294,27 @@ pc.export_template("ogive:length=900,diameter=180,nose=0.4", "ogive.step")
 * Templates: `shell`, `ellipsoid`, `sphere`, `capsule`, `teardrop`, `ogive`, `lifting_body` (dimensions in mm; nose at x = 0). `sphere` and `ellipsoid` are exact rational NURBS; the others are one bicubic patch, periodic around the axis with G2 poles (no seams), scaled so the surface bounding box equals the requested size. `smooth_body(profile, ...)` builds your own from a radius profile.
 * CLI: `--template NAME[:k=v,...]` with `--length --width --height --diameter --squareness` and `--dim KEY=VALUE`; `--save-baseline` writes the start shape.
 * CLI visibility: `--distances` (= `--ranges`) with `--range-unit {m,km,nm}`, `--radar-preset` (= `--radar`) and/or custom `--radar-power-kw --radar-gain-db --radar-rx-gain-db --radar-freq-ghz --radar-losses-db --radar-noise-figure-db --radar-bandwidth-mhz --radar-snr-min-db --radar-integration-gain-db`, `--undetected-beyond D` (= `--stealth-range`). Prints the Visibility-vs-Distance Summary (RCS, SNR, margin, status per distance, before -> after, and R_max in km / NM / m); `--visibility-detail` adds the long tables; with `--verify-mom` the same summary is printed from the MoM-IBC RCS.
+
+## Part Studio (parametric modelling core)
+
+`part_studio/` is the modelling core of the platform: multi-body Part Studios with a 2D constraint
+solver, history-based features, direct editing of imports, variables and configurations.
+Custom features are written in PartScript, a typed, unit-aware, sandboxed scripting language, and an MCP
+server (`python -m part_studio.mcp_server`) lets Claude write, test and save them.
+See [part_studio/README.md](part_studio/README.md). Tests: `pytest tests/test_part_studio*.py tests/test_assembly.py tests/test_script.py`.
+
+## PDM: version control, collaboration, releases
+
+`pdm/` keeps Part Studios and assemblies in versioned documents: automatic immutable history, versions,
+branches, feature and geometry compare, three-way merge, a real-time collaboration hub (concurrent edits,
+live cursors, comments, tasks, WebSocket server) and release management (revision schemes, approvals,
+audit trail, automatic BOM). See [pdm/README.md](pdm/README.md). Tests: `pytest tests/test_pdm.py`.
+
+## Drawings, simulation, rendering, data exchange
+
+- [`drawing/`](drawing/README.md): associative 2D drawings (orthographic, section, detail and isometric views,
+  dimensions, GD&T, surface finish, hole tables, BOM balloons) to SVG, PDF and DXF.
+- [`simulation/`](simulation/README.md): linear static stress / displacement and modal frequency analysis.
+- [`render/`](render/README.md): Render Studio, a physically based path tracer.
+- [`part_studio/exchange.py`](part_studio/README.md#import-and-export): STEP, IGES, BREP, STL, OBJ, glTF / GLB, DXF,
+  3DM; DWG through the ODA converter; proprietary formats through a pluggable translator.
