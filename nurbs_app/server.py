@@ -38,6 +38,15 @@ TOOLS = [
 ]
 
 
+_SET_HERE: dict[str, str] = {}
+
+
+def _env(name: str, value: str):
+    """Default for a tool's environment variable: the user's own setting always wins."""
+    if name not in os.environ or os.environ[name] == _SET_HERE.get(name):
+        os.environ[name] = _SET_HERE[name] = value
+
+
 def _which(*names):
     for n in names:
         p = shutil.which(n)
@@ -48,7 +57,7 @@ def _which(*names):
 
 def _find_ccx():
     """CalculiX is installed under a versioned name by Homebrew (ccx_2.23)."""
-    if os.environ.get("CCX"):
+    if os.environ.get("CCX") and os.environ["CCX"] != _SET_HERE.get("CCX"):
         return os.environ["CCX"]
     p = _which("ccx")
     if p:
@@ -68,14 +77,14 @@ def create_app(data_dir: str | None = None, token: str | None = None) -> FastAPI
     root.mkdir(parents=True, exist_ok=True)
     token = token if token is not None else os.environ.get("NURBS_CAD_TOKEN") or None
     # every tool keeps its files under the one workspace unless told otherwise
-    os.environ.setdefault("NURBS_CAD_DATA", str(root))
-    os.environ.setdefault("AERO_STRUCTURAL_DATA", str(root / "aero"))
-    os.environ.setdefault("PROPULSION_CACHE", str(root / "propulsion"))
-    os.environ.setdefault("STRUCTURAL_PACKAGING_RUNS", str(root / "structural"))
+    _env("NURBS_CAD_DATA", str(root))
+    _env("AERO_STRUCTURAL_DATA", str(root / "aero"))
+    _env("PROPULSION_CACHE", str(root / "propulsion"))
+    _env("STRUCTURAL_PACKAGING_RUNS", str(root / "structural"))
     ccx = _find_ccx()
     if ccx:
-        os.environ.setdefault("CCX", ccx)            # structural_packaging
-        os.environ.setdefault("AERO_CCX", ccx)       # aero_structural
+        _env("CCX", ccx)            # structural_packaging
+        _env("AERO_CCX", ccx)       # aero_structural
 
     status: dict[str, dict] = {}
 
@@ -126,7 +135,7 @@ def create_app(data_dir: str | None = None, token: str | None = None) -> FastAPI
 
     def structural():
         api = importlib.import_module("structural_packaging.api")
-        app.include_router(api.create_router(root / "structural"))
+        app.include_router(api.create_router())       # runs folder: STRUCTURAL_PACKAGING_RUNS
 
         @app.get("/structural/", include_in_schema=False)
         def structural_page():
