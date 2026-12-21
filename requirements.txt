@@ -21,3 +21,5 @@ starlette            # optional: collaboration WebSocket server (uvicorn "pdm.se
 websockets           # optional: as above
 gmsh                 # optional: simulation meshing (needs libGLU: apt install libglu1-mesa)
 rhino3dm             # optional: Rhino 3DM import / export
+
+# propulsion_core (engine design module)

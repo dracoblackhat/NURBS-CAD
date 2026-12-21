@@ -1,0 +1,77 @@
+{
+ "id": "ge_e3_hpc",
+ "name": "NASA/GE E3 high-pressure compressor",
+ "kind": "multistage",
+ "application": "Ten-stage 23:1 core compressor of the Energy Efficient Engine",
+ "blade_family": "cda",
+ "design": {
+  "stages": {
+   "value": 10,
+   "unit": "",
+   "source": "Cline, S. J. et al., Energy Efficient Engine High Pressure Compressor Component Performance Report, NASA CR-168245, 1983",
+   "checked": true
+  },
+  "pressure_ratio": {
+   "value": 23.0,
+   "unit": "",
+   "source": "Cline, S. J. et al., Energy Efficient Engine High Pressure Compressor Component Performance Report, NASA CR-168245, 1983",
+   "checked": true
+  },
+  "mass_flow": {
+   "value": 53.5,
+   "unit": "kg/s (corrected, maximum cruise)",
+   "source": "Cline, S. J. et al., Energy Efficient Engine High Pressure Compressor Component Performance Report, NASA CR-168245, 1983",
+   "checked": true
+  },
+  "adiabatic_efficiency_goal": {
+   "value": 0.861,
+   "unit": "",
+   "source": "Cline, S. J. et al., Energy Efficient Engine High Pressure Compressor Component Performance Report, NASA CR-168245, 1983",
+   "checked": true
+  },
+  "polytropic_efficiency": {
+   "value": 0.906,
+   "unit": "",
+   "source": "Cline, S. J. et al., Energy Efficient Engine High Pressure Compressor Component Performance Report, NASA CR-168245, 1983",
+   "checked": true
+  }
+ },
+ "benchmarks": [
+  {
+   "name": "design point goal",
+   "conditions": {},
+   "results": {
+    "pressure_ratio": {
+     "value": 23.0,
+     "unit": "",
+     "source": "Cline, S. J. et al., Energy Efficient Engine High Pressure Compressor Component Performance Report, NASA CR-168245, 1983",
+     "checked": true
+    },
+    "adiabatic_efficiency": {
+     "value": 0.861,
+     "unit": "",
+     "source": "Cline, S. J. et al., Energy Efficient Engine High Pressure Compressor Component Performance Report, NASA CR-168245, 1983",
+     "checked": true
+    }
+   },
+   "note": ""
+  }
+ ],
+ "references": [
+  "Cline, S. J. et al., Energy Efficient Engine High Pressure Compressor Component Performance Report, NASA CR-168245, 1983"
+ ],
+ "notes": "Low-aspect-ratio, long-chord blading. Front stages are transonic, rear stages subsonic.",
+ "recipe": {},
+ "flowpath": {
+  "component": "hpc",
+  "stages": 10,
+  "engine": {
+   "hpc_stages": 10
+  },
+  "blade_counts": null,
+  "note": "Stage count preset. Blade and vane counts per row are in the cited report and were not transcribed."
+ },
+ "rows": {},
+ "cascade": null,
+ "surrogate": null
+}

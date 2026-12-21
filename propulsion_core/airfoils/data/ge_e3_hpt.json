@@ -1,0 +1,33 @@
+{
+ "id": "ge_e3_hpt",
+ "name": "NASA/GE E3 high-pressure turbine",
+ "kind": "multistage",
+ "application": "Two-stage cooled HPT of the Energy Efficient Engine",
+ "blade_family": "turbine",
+ "design": {
+  "stages": {
+   "value": 2,
+   "unit": "",
+   "source": "Timko, L. P., Energy Efficient Engine High Pressure Turbine Component Test Performance Report, NASA CR-168289, 1984",
+   "checked": false
+  }
+ },
+ "benchmarks": [],
+ "references": [
+  "Timko, L. P., Energy Efficient Engine High Pressure Turbine Component Test Performance Report, NASA CR-168289, 1984"
+ ],
+ "notes": "Design data here are not re-read from the report; treat as a pointer to it.",
+ "recipe": {},
+ "flowpath": {
+  "component": "hpt",
+  "stages": 2,
+  "engine": {
+   "hpt_stages": 2
+  },
+  "blade_counts": null,
+  "note": "Stage count preset. Blade and vane counts per row are in the cited report and were not transcribed."
+ },
+ "rows": {},
+ "cascade": null,
+ "surrogate": null
+}
