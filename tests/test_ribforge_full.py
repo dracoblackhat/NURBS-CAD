@@ -366,6 +366,20 @@ def test_api_endpoints(full):
         assert vtu.status_code == 200 and b"VTKFile" in vtu.content[:200]
         assert client.get(f"{base}/{run_id}/fea/nope.vtu").status_code == 409
 
+        g = client.get(f"{base}/{run_id}/fea/pull__full.glb", params={"optimized": True})
+        assert g.status_code == 200 and g.content[:4] == b"glTF"
+        doc = preview.read_glb(out / "verify" / "stress_pull__full.glb")
+        assert {m["name"] for m in doc["meshes"]} == {"skin", "ribs_spars"}
+        assert "COLOR_0" in doc["meshes"][0]["primitives"][0]["attributes"]
+        assert 0 < doc["asset"]["extras"]["max"] <= doc["asset"]["extras"]["peak"]
+        assert client.get(f"{base}/{run_id}/fea/nope.glb").status_code == 404
+        assert client.get(f"{base}/{run_id}/config").json()["name"] == cfg.name
+        assert "log" in client.get(f"{base}/{run_id}/log").json()
+        assert client.get("/api/structural/example").json()["name"] == "uav_demo"
+        page = client.get("/")
+        assert page.status_code == 200 and "text/html" in page.headers["content-type"]
+        assert "Structural packaging" in page.text and "/api/structural" in page.text
+
         for name, fname in pipeline.STEP_FILES.items():
             s = client.get(f"{base}/{run_id}/step/{name}.step")
             assert s.status_code == 200 and s.content.startswith(b"ISO-10303-21")

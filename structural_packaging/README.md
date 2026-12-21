@@ -321,6 +321,16 @@ Added outputs:
   y-up with one named mesh per part; the VTK file is binary polydata with a
   `part` cell scalar.
 
+### Browser front end
+
+`python -m structural_packaging.cli serve --port 8030 --runs ./runs`, then open
+`http://127.0.0.1:8030/`. One self-contained page (`static/index.html`, no
+external scripts): run list, config editor with the example and a Run button,
+live stage progress, a WebGL viewer (before, after, von Mises of the baseline
+and of the re-solved optimised frame per load case, parts can be hidden), the
+four acceptance checks, 2D slice plots per rib and spar, CG tables with the
+tolerance box, and downloads. `/docs` still lists the endpoints.
+
 ### HTTP API
 
     python -m structural_packaging.cli serve --port 8030 --runs /data/runs

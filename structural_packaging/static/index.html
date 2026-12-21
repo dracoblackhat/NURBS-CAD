@@ -1,0 +1,673 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Structural packaging</title>
+<style>
+:root {
+  --bg: #0f1216; --panel: #171b21; --panel2: #1e232b; --line: #2b323c; --text: #dfe5ec;
+  --dim: #8d99a8; --accent: #4da3ff; --ok: #3fbf7f; --bad: #ef5b5b; --warn: #e6b34a;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; display: grid; grid-template-columns: 320px 1fr 400px; grid-template-rows: 44px 1fr; }
+header { grid-column: 1 / 4; display: flex; align-items: center; gap: 14px; padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--line); }
+header h1 { font-size: 14px; margin: 0; font-weight: 600; letter-spacing: .02em; }
+header .sub { color: var(--dim); }
+header .spacer { flex: 1; }
+header a { color: var(--dim); text-decoration: none; }
+header a:hover { color: var(--text); }
+aside, section.right { background: var(--panel); overflow: auto; min-height: 0; }
+aside { border-right: 1px solid var(--line); padding: 12px; }
+section.right { border-left: 1px solid var(--line); display: flex; flex-direction: column; }
+main { position: relative; min-width: 0; min-height: 0; }
+h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 16px 0 6px; font-weight: 600; }
+h2:first-child { margin-top: 0; }
+button, select, textarea, input { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--line); border-radius: 5px; }
+button { padding: 6px 10px; cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #07121f; font-weight: 600; }
+select { padding: 5px 6px; }
+textarea { width: 100%; height: 190px; resize: vertical; padding: 8px; font: 11px/1.4 ui-monospace, Menlo, Consolas, monospace; white-space: pre; }
+.row { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
+.row > select { flex: 1; min-width: 0; }
+.runs { display: flex; flex-direction: column; gap: 4px; }
+.run { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 5px; cursor: pointer; background: var(--panel2); }
+.run.sel { border-color: var(--accent); }
+.run .id { color: var(--dim); font: 11px ui-monospace, Menlo, monospace; margin-left: auto; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); flex: none; }
+.dot.done { background: var(--ok); } .dot.failed, .dot.interrupted { background: var(--bad); }
+.dot.running { background: var(--warn); animation: pulse 1s infinite; } .dot.queued { background: var(--warn); }
+@keyframes pulse { 50% { opacity: .3; } }
+.stage { display: grid; grid-template-columns: 14px 1fr auto; gap: 6px; align-items: center; padding: 4px 0; border-bottom: 1px solid var(--line); }
+.stage .t { color: var(--dim); font-variant-numeric: tabular-nums; }
+.stage .s { grid-column: 2 / 4; color: var(--dim); font-size: 12px; }
+.err { color: var(--bad); white-space: pre-wrap; font: 11px ui-monospace, Menlo, monospace; margin-top: 8px; max-height: 160px; overflow: auto; }
+.msg { color: var(--dim); margin-top: 6px; min-height: 18px; }
+canvas#gl { position: absolute; inset: 0; width: 100%; height: 100%; display: block; outline: none; }
+.toolbar { position: absolute; top: 10px; left: 10px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; right: 10px; pointer-events: none; }
+.toolbar > * { pointer-events: auto; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--panel); }
+.seg button { border: 0; border-radius: 0; background: transparent; padding: 6px 11px; }
+.seg button.on { background: var(--accent); color: #07121f; font-weight: 600; }
+.parts { position: absolute; left: 10px; bottom: 10px; background: rgba(23,27,33,.9); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; max-height: 45%; overflow: auto; }
+.parts label { display: flex; align-items: center; gap: 6px; padding: 1px 0; cursor: pointer; }
+.sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+.legend { position: absolute; right: 12px; bottom: 12px; background: rgba(23,27,33,.9); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; width: 240px; display: none; }
+.legend .bar { height: 10px; border-radius: 2px; background: linear-gradient(90deg, rgb(48,18,59), rgb(69,107,237), rgb(26,204,204), rgb(102,230,89), rgb(242,217,51), rgb(242,115,26), rgb(179,13,13)); }
+.legend .ticks { display: flex; justify-content: space-between; color: var(--dim); font-size: 11px; margin-top: 3px; }
+.empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--dim); pointer-events: none; text-align: center; padding: 40px; }
+.hint { position: absolute; right: 12px; top: 52px; color: var(--dim); font-size: 11px; pointer-events: none; }
+.tabs { display: flex; border-bottom: 1px solid var(--line); flex: none; }
+.tabs button { flex: 1; border: 0; border-radius: 0; background: transparent; padding: 10px 4px; color: var(--dim); border-bottom: 2px solid transparent; }
+.tabs button.on { color: var(--text); border-bottom-color: var(--accent); }
+.tab { display: none; padding: 12px; overflow: auto; flex: 1; min-height: 0; }
+.tab.on { display: block; }
+.card { border: 1px solid var(--line); border-radius: 6px; padding: 10px; margin-bottom: 8px; background: var(--panel2); }
+.card .head { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.badge { margin-left: auto; font-size: 11px; padding: 1px 7px; border-radius: 9px; font-weight: 600; }
+.badge.ok { background: rgba(63,191,127,.18); color: var(--ok); } .badge.bad { background: rgba(239,91,91,.18); color: var(--bad); }
+.badge.na { background: rgba(141,153,168,.18); color: var(--dim); }
+.kv { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; margin-top: 6px; color: var(--dim); }
+.kv b { color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; text-align: right; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 4px 5px; border-bottom: 1px solid var(--line); }
+th { color: var(--dim); font-weight: 500; font-size: 11px; } th:first-child, td:first-child { text-align: left; }
+canvas#slice { width: 100%; height: 300px; background: #0b0e12; border: 1px solid var(--line); border-radius: 6px; display: block; }
+canvas#cgplot { width: 100%; height: 170px; background: #0b0e12; border: 1px solid var(--line); border-radius: 6px; display: block; margin-bottom: 8px; }
+.dl a { display: flex; justify-content: space-between; padding: 7px 9px; border: 1px solid var(--line); border-radius: 5px; margin-bottom: 5px; color: var(--text); text-decoration: none; background: var(--panel2); }
+.dl a:hover { border-color: var(--accent); } .dl a span { color: var(--dim); }
+.note { color: var(--dim); font-size: 12px; margin: 6px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Structural packaging</h1><span class="sub" id="runtitle">no run selected</span>
+  <span class="spacer"></span><a href="/docs" target="_blank" rel="noopener">API</a>
+</header>
+
+<aside>
+  <h2>Runs</h2>
+  <div class="runs" id="runs"></div>
+  <h2>New run</h2>
+  <textarea id="config" spellcheck="false" placeholder="Pipeline config (JSON)"></textarea>
+  <div class="row">
+    <button id="loadexample">Load example</button>
+    <button id="loadfile">Open file</button>
+    <input type="file" id="file" accept=".json,application/json" hidden>
+  </div>
+  <div class="row">
+    <select id="upto" title="Last stage to run">
+      <option value="fill-voids">Run all stages</option>
+      <option value="pack-cg">Up to pack-cg</option>
+      <option value="slice">Up to slice</option>
+      <option value="build-frame">Up to build-frame</option>
+      <option value="simulate">Up to simulate</option>
+      <option value="optimize">Up to optimize</option>
+    </select>
+    <button class="primary" id="run">Run</button>
+  </div>
+  <div class="msg" id="msg"></div>
+  <h2>Stages</h2>
+  <div id="stages"><div class="note">Select or start a run.</div></div>
+  <div class="err" id="err"></div>
+</aside>
+
+<main>
+  <canvas id="gl" tabindex="0"></canvas>
+  <div class="empty" id="empty">Select a run on the left, or load the example and press Run.</div>
+  <div class="toolbar">
+    <div class="seg" id="modes">
+      <button data-mode="before" class="on">Before</button>
+      <button data-mode="after">After</button>
+      <button data-mode="stress0">Stress, baseline</button>
+      <button data-mode="stress1">Stress, optimised</button>
+    </div>
+    <select id="case" style="display:none" title="Load case"></select>
+    <button id="fit">Fit view</button>
+  </div>
+  <div class="hint">drag: rotate · shift-drag or right-drag: pan · wheel: zoom</div>
+  <div class="parts" id="parts" style="display:none"></div>
+  <div class="legend" id="legend">
+    <div id="legtitle">von Mises stress</div>
+    <div class="bar"></div>
+    <div class="ticks"><span>0</span><span id="legmid"></span><span id="legmax"></span></div>
+    <div class="note" id="legnote" style="margin-bottom:0"></div>
+  </div>
+</main>
+
+<section class="right">
+  <div class="tabs" id="tabs">
+    <button data-tab="checks" class="on">Checks</button>
+    <button data-tab="slices">Slices</button>
+    <button data-tab="cg">CG</button>
+    <button data-tab="files">Files</button>
+  </div>
+  <div class="tab on" id="tab-checks"><div class="note">No results yet.</div></div>
+  <div class="tab" id="tab-slices">
+    <div class="row" style="margin:0 0 8px">
+      <select id="plate"></select>
+      <button id="prevplate" title="Previous plate">‹</button><button id="nextplate" title="Next plate">›</button>
+    </div>
+    <canvas id="slice"></canvas>
+    <div class="note" id="sliceinfo"></div>
+  </div>
+  <div class="tab" id="tab-cg"><div class="note">No results yet.</div></div>
+  <div class="tab dl" id="tab-files"><div class="note">No results yet.</div></div>
+</section>
+
+<script>
+"use strict";
+const API = "/api/structural";
+const $ = id => document.getElementById(id);
+const el = (tag, attrs = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") e.className = v; else if (k === "text") e.textContent = v; else e.setAttribute(k, v);
+  }
+  for (const k of kids) e.append(k);
+  return e;
+};
+const fmt = (x, d = 3) => (x === null || x === undefined || Number.isNaN(x)) ? "–" : Number(x).toFixed(d);
+const pct = x => (x === null || x === undefined) ? "–" : (100 * x).toFixed(1) + " %";
+const mpa = x => (x === null || x === undefined) ? "–" : (x / 1e6).toFixed(0) + " MPa";
+async function getJSON(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`${r.status} ${url}`);
+  return r.json();
+}
+const tryJSON = url => getJSON(url).catch(() => null);
+
+// ------------------------------------------------------------------ 3D viewer
+const Viewer = (() => {
+  const canvas = $("gl");
+  const gl = canvas.getContext("webgl2", { antialias: true });
+  let meshes = [], cam = { az: -2.2, el: 0.45, dist: 6, target: [0, 0, 0] }, dirty = true;
+  if (!gl) { $("empty").textContent = "This browser has no WebGL2, so the 3D view is off."; return { load() {}, clear() {}, fit() {} }; }
+  const vs = `#version 300 es
+    in vec3 aPos; in vec3 aCol; uniform mat4 uMVP, uMV; out vec3 vView; out vec3 vCol;
+    void main() { vec4 p = uMV * vec4(aPos, 1.0); vView = p.xyz; vCol = aCol; gl_Position = uMVP * vec4(aPos, 1.0); }`;
+  const fs = `#version 300 es
+    precision highp float; in vec3 vView; in vec3 vCol; uniform vec4 uColor; uniform float uUseCol; out vec4 o;
+    void main() {
+      vec3 n = normalize(cross(dFdx(vView), dFdy(vView)));
+      float d = abs(dot(n, normalize(-vView)));
+      vec3 base = mix(uColor.rgb, vCol, uUseCol);
+      o = vec4(base * (0.32 + 0.68 * d), uColor.a);
+    }`;
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(prog, 0, "aPos"); gl.bindAttribLocation(prog, 1, "aCol");
+  gl.linkProgram(prog);
+  const U = n => gl.getUniformLocation(prog, n);
+  const uMVP = U("uMVP"), uMV = U("uMV"), uColor = U("uColor"), uUseCol = U("uUseCol");
+
+  const mul = (a, b) => { const o = new Float32Array(16);
+    for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) { let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k]; o[c * 4 + r] = s; }
+    return o; };
+  const persp = (fov, asp, n, f) => { const t = 1 / Math.tan(fov / 2);
+    return new Float32Array([t / asp, 0, 0, 0, 0, t, 0, 0, 0, 0, (f + n) / (n - f), -1, 0, 0, 2 * f * n / (n - f), 0]); };
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const norm = a => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  function basis() {
+    const ce = Math.cos(cam.el), dir = [ce * Math.cos(cam.az), ce * Math.sin(cam.az), Math.sin(cam.el)];
+    const eye = [cam.target[0] + cam.dist * dir[0], cam.target[1] + cam.dist * dir[1], cam.target[2] + cam.dist * dir[2]];
+    const f = norm(sub(cam.target, eye)), s = norm(cross(f, [0, 0, 1])), u = cross(s, f);
+    return { eye, f, s, u };
+  }
+  function view() {
+    const { eye, f, s, u } = basis();
+    return new Float32Array([s[0], u[0], -f[0], 0, s[1], u[1], -f[1], 0, s[2], u[2], -f[2], 0, -dot(s, eye), -dot(u, eye), dot(f, eye), 1]);
+  }
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2), w = Math.round(canvas.clientWidth * dpr), h = Math.round(canvas.clientHeight * dpr);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; dirty = true; }
+  }
+  function draw() {
+    resize();
+    if (dirty) {
+      dirty = false;
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.clearColor(0.059, 0.071, 0.086, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.DEPTH_TEST); gl.useProgram(prog);
+      const mv = view(), p = persp(0.6, canvas.width / Math.max(canvas.height, 1), cam.dist * 0.02, cam.dist * 20 + 50);
+      gl.uniformMatrix4fv(uMV, false, mv); gl.uniformMatrix4fv(uMVP, false, mul(p, mv));
+      for (const pass of [0, 1]) {
+        if (pass) { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); }
+        for (const m of meshes) {
+          if (!m.visible || (m.color[3] < 1) !== !!pass) continue;
+          gl.bindVertexArray(m.vao); gl.uniform4fv(uColor, m.color); gl.uniform1f(uUseCol, m.hasCol ? 1 : 0);
+          gl.drawElements(gl.TRIANGLES, m.count, gl.UNSIGNED_INT, 0);
+        }
+      }
+      gl.disable(gl.BLEND); gl.depthMask(true); gl.bindVertexArray(null);
+    }
+    requestAnimationFrame(draw);
+  }
+  function clear() {
+    for (const m of meshes) { gl.deleteVertexArray(m.vao); m.buffers.forEach(b => gl.deleteBuffer(b)); }
+    meshes = []; dirty = true;
+  }
+  function parseGLB(buf) {
+    const dv = new DataView(buf);
+    if (dv.getUint32(0, true) !== 0x46546C67) throw new Error("not a GLB file");
+    const jlen = dv.getUint32(12, true);
+    const doc = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 20, jlen)));
+    const bin = 20 + jlen + 8;
+    const acc = (i, Type, n) => { const a = doc.accessors[i], v = doc.bufferViews[a.bufferView];
+      return new Type(buf.slice(bin + v.byteOffset, bin + v.byteOffset + v.byteLength), 0, a.count * n); };
+    const out = [];
+    for (const mesh of doc.meshes) {
+      const pr = mesh.primitives[0], mat = doc.materials[pr.material];
+      out.push({ name: mesh.name, pos: acc(pr.attributes.POSITION, Float32Array, 3),
+        col: pr.attributes.COLOR_0 !== undefined ? acc(pr.attributes.COLOR_0, Float32Array, 3) : null,
+        idx: acc(pr.indices, Uint32Array, 1), color: mat.pbrMetallicRoughness.baseColorFactor });
+    }
+    return { parts: out, extras: (doc.asset && doc.asset.extras) || null };
+  }
+  function fit() {
+    let lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9], any = false;
+    for (const m of meshes) { if (!m.visible) continue; any = true;
+      for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], m.lo[k]); hi[k] = Math.max(hi[k], m.hi[k]); } }
+    if (!any) return;
+    cam.target = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
+    cam.dist = 0.42 * Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / Math.tan(0.3);
+    dirty = true;
+  }
+  function load(buf, keepView) {
+    const { parts, extras } = parseGLB(buf);
+    const hidden = new Set(meshes.filter(m => !m.visible).map(m => m.name));
+    clear();
+    for (const p of parts) {
+      const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+      const buffers = [];
+      const vb = gl.createBuffer(); buffers.push(vb); gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.bufferData(gl.ARRAY_BUFFER, p.pos, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      if (p.col) { const cb = gl.createBuffer(); buffers.push(cb); gl.bindBuffer(gl.ARRAY_BUFFER, cb); gl.bufferData(gl.ARRAY_BUFFER, p.col, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0); }
+      else { gl.disableVertexAttribArray(1); gl.vertexAttrib3f(1, 1, 1, 1); }
+      const ib = gl.createBuffer(); buffers.push(ib); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, p.idx, gl.STATIC_DRAW);
+      const lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9];
+      for (let i = 0; i < p.pos.length; i += 3) for (let k = 0; k < 3; k++) { const v = p.pos[i + k]; if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; }
+      meshes.push({ name: p.name, vao, buffers, count: p.idx.length, color: p.color, hasCol: !!p.col, lo, hi,
+        visible: !(keepView && hidden.has(p.name)) });
+    }
+    gl.bindVertexArray(null);
+    if (!keepView) fit();
+    dirty = true;
+    return { meshes, extras };
+  }
+  let drag = null;
+  canvas.addEventListener("contextmenu", e => e.preventDefault());
+  canvas.addEventListener("pointerdown", e => { canvas.setPointerCapture(e.pointerId);
+    drag = { x: e.clientX, y: e.clientY, pan: e.shiftKey || e.button === 2 || e.button === 1 }; });
+  canvas.addEventListener("pointerup", () => { drag = null; });
+  canvas.addEventListener("pointermove", e => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+    if (drag.pan) { const { s, u } = basis(), k = cam.dist * 0.0012;
+      for (let i = 0; i < 3; i++) cam.target[i] += (-dx * s[i] + dy * u[i]) * k; }
+    else { cam.az -= dx * 0.007; cam.el = Math.max(-1.55, Math.min(1.55, cam.el + dy * 0.007)); }
+    dirty = true;
+  });
+  canvas.addEventListener("wheel", e => { e.preventDefault(); cam.dist *= Math.exp(e.deltaY * 0.0012); dirty = true; }, { passive: false });
+  requestAnimationFrame(draw);
+  return { load, clear, fit, redraw() { dirty = true; }, get meshes() { return meshes; } };
+})();
+
+// ------------------------------------------------------------------ state
+const S = { runs: [], id: null, status: null, mode: "before", slices: null, plate: 0, timer: null, loadedKey: null, cases: null };
+
+async function refreshRuns() {
+  const data = await tryJSON(`${API}/runs`);
+  if (!data) return;
+  S.runs = data.runs;
+  const box = $("runs"); box.replaceChildren();
+  if (!S.runs.length) box.append(el("div", { class: "note", text: "No runs stored yet." }));
+  for (const r of S.runs) {
+    const row = el("div", { class: "run" + (r.id === S.id ? " sel" : "") },
+      el("span", { class: "dot " + r.state }), el("span", { text: r.name || "run" }), el("span", { class: "id", text: r.id.slice(0, 8) }));
+    row.addEventListener("click", () => selectRun(r.id));
+    box.append(row);
+  }
+}
+
+function summaryText(name, s) {
+  if (!s) return "";
+  switch (name) {
+    case "pack-cg": return `CG ${s.cg_ok ? "inside" : "outside"} the tolerance box, ${s.states.length} fill states`;
+    case "slice": return `${s.ribs} ribs, ${s.spars} spars, ${s.pieces} pieces`;
+    case "build-frame": return `${fmt(s.mass, 1)} kg, ${s.watertight ? "watertight" : "not watertight"}, ${s.intersections ? "INTERSECTS subsystems" : "no intersections"}`;
+    case "simulate": return `${s.governing_case}: safety factor ${fmt(s.safety_factor, 2)}`;
+    case "optimize": return `web mass −${pct(s.web_mass_reduction)}, frame ${fmt(s.mass, 1)} kg` + (s.safety_factor != null ? `, safety factor ${fmt(s.safety_factor, 2)}` : "");
+    case "fill-voids": return `${fmt(s.volume_before * 1000, 1)} → ${fmt(s.volume_after * 1000, 1)} l`;
+  }
+  return "";
+}
+
+function renderStages() {
+  const st = S.status, box = $("stages"); box.replaceChildren();
+  $("err").textContent = "";
+  if (!st) { box.append(el("div", { class: "note", text: "Select or start a run." })); return; }
+  $("runtitle").textContent = `${st.name || "run"} · ${st.id} · ${st.state}`;
+  const order = ["pack-cg", "slice", "build-frame", "simulate", "optimize", "fill-voids"];
+  for (const name of order) {
+    const g = (st.stages || {})[name];
+    const state = g ? g.state : "pending";
+    const row = el("div", { class: "stage" }, el("span", { class: "dot " + state }), el("span", { text: name }),
+      el("span", { class: "t", text: g && g.seconds != null ? `${g.seconds.toFixed(1)} s` : "" }));
+    if (g && g.summary) row.append(el("span", { class: "s", text: summaryText(name, g.summary) }));
+    box.append(row);
+  }
+  if (st.error) $("err").textContent = st.error;
+}
+
+async function poll() {
+  if (!S.id) return;
+  const st = await tryJSON(`${API}/runs/${S.id}`);
+  if (!st || st.id !== S.id) return;
+  const before = S.status ? JSON.stringify(S.status.files) + S.status.state : "";
+  S.status = st;
+  renderStages();
+  if (JSON.stringify(st.files) + st.state !== before) { await refreshResults(); refreshRuns(); }
+  clearTimeout(S.timer);
+  if (st.state === "running" || st.state === "queued") S.timer = setTimeout(poll, 2000);
+}
+
+async function selectRun(id) {
+  S.id = id; S.status = null; S.slices = null; S.loadedKey = null; S.cases = null;
+  Viewer.clear(); $("parts").style.display = "none"; $("legend").style.display = "none";
+  refreshRuns();
+  const cfg = await tryJSON(`${API}/runs/${id}/config`);
+  if (cfg && S.id === id) $("config").value = JSON.stringify(cfg, null, 2);
+  await poll();
+}
+
+// ------------------------------------------------------------------ results
+async function refreshResults() {
+  const id = S.id, files = (S.status && S.status.files) || { reports: [], step: [], previews: [], fea: [] };
+  const has = r => files.reports.includes(r);
+  const [pk, fr, inter, opt, ver, vf, cg] = await Promise.all([
+    has("packing") ? tryJSON(`${API}/runs/${id}/reports/packing`) : null,
+    has("frame") ? tryJSON(`${API}/runs/${id}/reports/frame`) : null,
+    has("intersections") ? tryJSON(`${API}/runs/${id}/reports/intersections`) : null,
+    has("optimized") ? tryJSON(`${API}/runs/${id}/reports/optimized`) : null,
+    has("verification") ? tryJSON(`${API}/runs/${id}/reports/verification`) : null,
+    has("void_fill") ? tryJSON(`${API}/runs/${id}/reports/void_fill`) : null,
+    has("packing") ? tryJSON(`${API}/runs/${id}/cg`) : null]);
+  if (id !== S.id) return;
+  renderChecks(pk, fr, inter, opt, ver, vf);
+  renderCG(cg);
+  renderFiles(files);
+  if (has("slices") && !S.slices) {
+    S.slices = await tryJSON(`${API}/runs/${id}/slices`);
+    if (id !== S.id) return;
+    fillPlates();
+  }
+  S.cases = await tryJSON(`${API}/runs/${id}/fea`);
+  updateModes(files);
+  loadView(false);
+}
+
+function card(title, ok, rows, note) {
+  const badge = ok === null ? el("span", { class: "badge na", text: "pending" }) : el("span", { class: "badge " + (ok ? "ok" : "bad"), text: ok ? "pass" : "fail" });
+  const kv = el("div", { class: "kv" });
+  for (const [k, v] of rows) kv.append(el("span", { text: k }), el("b", { text: v }));
+  const c = el("div", { class: "card" }, el("div", { class: "head" }, el("span", { text: title }), badge), kv);
+  if (note) c.append(el("div", { class: "note", text: note }));
+  return c;
+}
+
+function renderChecks(pk, fr, inter, opt, ver, vf) {
+  const box = $("tab-checks"); box.replaceChildren();
+  if (pk) {
+    const st = pk.states.filter(s => s.constrained);
+    const worst = Math.max(...st.map(s => Math.max(...s.cg_error.map((e, i) => Math.abs(e) / pk.cg_tolerance[i]))));
+    box.append(card("CG before optimisation", st.every(s => s.within_tolerance) && pk.converged, [
+      ["Target x, y, z (m)", pk.cg_target.map(v => fmt(v, 2)).join(", ")],
+      ["Fill states checked", String(st.length)],
+      ["Worst error / tolerance", pct(worst)]]));
+  } else box.append(card("CG before optimisation", null, []));
+  if (fr && inter) {
+    const vol = inter.subsystems.reduce((a, s) => a + (s.common_volume || 0), 0);
+    const dep = Math.max(0, ...inter.subsystems.map(s => s.penetration_depth || 0));
+    box.append(card("Subsystems clear of the baseline frame", inter.ok && fr.geometry.watertight, [
+      ["Subsystems checked", String(inter.subsystems.length)],
+      ["Common volume, rigid items", (vol * 1e9).toFixed(1) + " mm³"],
+      ["Deepest penetration, conformal", (dep * 1000).toFixed(2) + " mm"],
+      ["Baseline frame", `${fmt(fr.geometry.mass, 1)} kg, ${fr.layout.ribs} ribs, ${fr.layout.spars} spars`]]));
+  } else box.append(card("Subsystems clear of the baseline frame", null, []));
+  if (opt) {
+    const target = opt.target_mass_reduction;
+    const rows = [["Web mass", `${fmt(opt.baseline_web_mass, 1)} → ${fmt(opt.web_mass, 1)} kg`],
+      ["Web mass reduction", pct(opt.web_mass_reduction)], ["Configured target", pct(target)],
+      ["Pockets", String(opt.pockets)], ["Watertight", opt.geometry.watertight ? "yes" : "no"]];
+    let ok = opt.ok && opt.web_mass_reduction >= 0.4, note = opt.web_mass_reduction >= 0.4 ? "" : "Below the 40 % bar. The reduction follows manufacturing.target_mass_reduction in the config.";
+    if (ver) {
+      rows.push(["Peak von Mises, re-solved", mpa(ver.peak_von_mises)], ["Yield strength", mpa(ver.yield_strength)],
+        ["Safety factor (required " + fmt(ver.cases[0].required_safety_factor, 1) + ")", fmt(ver.min_safety_factor, 2)],
+        ["Governing case", ver.governing_case]);
+      ok = ok && ver.ok && ver.peak_below_yield;
+    } else note += (note ? " " : "") + "Stress re-check not available yet.";
+    box.append(card("Optimised frame: mass and stress", ok, rows, note));
+  } else box.append(card("Optimised frame: mass and stress", null, []));
+  if (vf) {
+    const gap = Math.min(...vf.subsystems.map(s => s.min_gap_to_structure)), need = Math.max(...vf.subsystems.map(s => s.clearance));
+    box.append(card("Void filling", vf.ok && vf.volume_after > vf.volume_before && vf.cg.ok, [
+      ["Expandable volume", `${fmt(vf.volume_before * 1000, 1)} → ${fmt(vf.volume_after * 1000, 1)} l`],
+      ["Gain", pct(vf.volume_gain_fraction)],
+      ["Smallest gap to struts", `${(gap * 1000).toFixed(1)} mm (needs ${(need * 1000).toFixed(0)})`],
+      ["CG, worst share of tolerance", pct(vf.cg.worst_fraction_of_tolerance)]]));
+  } else box.append(card("Void filling", null, []));
+}
+
+function renderCG(cg) {
+  const box = $("tab-cg"); box.replaceChildren();
+  if (!cg) { box.append(el("div", { class: "note", text: "No results yet." })); return; }
+  const plot = el("canvas", { id: "cgplot" }); box.append(plot);
+  const groups = [["Before optimisation", cg.pre_optimization.states, "#4da3ff"]];
+  if (cg.baseline_frame && cg.baseline_frame.states) groups.push(["Baseline frame built", cg.baseline_frame.states, "#e6b34a"]);
+  if (cg.post_void_fill && cg.post_void_fill.states) groups.push(["After void filling", cg.post_void_fill.states, "#3fbf7f"]);
+  for (const [title, states, colour] of groups) {
+    box.append(el("h2", {}, el("span", { class: "sw", style: `background:${colour};margin-right:6px` }), title));
+    const t = el("table"); t.append(el("tr", {}, ...["Fill", "Mass kg", "x m", "y m", "z m", ""].map(h => el("th", { text: h }))));
+    for (const s of states) {
+      const inside = s.within_tolerance !== undefined ? s.within_tolerance : s.cg.every((v, i) => Math.abs(v - cg.cg_target[i]) <= cg.tolerance[i]);
+      const tag = s.constrained === false ? "info" : (inside ? "in" : "OUT");
+      t.append(el("tr", {}, el("td", { text: pct(s.fill).replace(".0", "") }), el("td", { text: fmt(s.mass, 1) }),
+        ...s.cg.map(v => el("td", { text: fmt(v, 3) })), el("td", { text: tag, style: `color:${tag === "OUT" ? "var(--bad)" : tag === "in" ? "var(--ok)" : "var(--dim)"}` })));
+    }
+    box.append(t);
+  }
+  box.append(el("div", { class: "note", text: `Target ${cg.cg_target.map(v => fmt(v, 3)).join(", ")} m, tolerance ± ${cg.tolerance.map(v => fmt(v, 3)).join(", ")} m. Plot: x aft against z up, box = tolerance.` }));
+  requestAnimationFrame(() => drawCG(plot, cg, groups));
+}
+
+function setupCanvas(c) {
+  const dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+  const g = c.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+  return { g, w, h };
+}
+
+function drawCG(c, cg, groups) {
+  if (!c.clientWidth) return;
+  const { g, w, h } = setupCanvas(c);
+  const tx = cg.tolerance[0], tz = cg.tolerance[2], cx = cg.cg_target[0], cz = cg.cg_target[2];
+  let ex = tx * 1.5, ez = tz * 1.5;
+  for (const [, states] of groups) for (const s of states) { ex = Math.max(ex, Math.abs(s.cg[0] - cx) * 1.15); ez = Math.max(ez, Math.abs(s.cg[2] - cz) * 1.15); }
+  const X = x => w / 2 + (x - cx) / ex * (w / 2 - 14), Z = z => h / 2 - (z - cz) / ez * (h / 2 - 14);
+  g.strokeStyle = "#2b323c"; g.beginPath(); g.moveTo(0, h / 2); g.lineTo(w, h / 2); g.moveTo(w / 2, 0); g.lineTo(w / 2, h); g.stroke();
+  g.strokeStyle = "#8d99a8"; g.setLineDash([4, 3]); g.strokeRect(X(cx - tx), Z(cz + tz), X(cx + tx) - X(cx - tx), Z(cz - tz) - Z(cz + tz)); g.setLineDash([]);
+  for (const [, states, colour] of groups) for (const s of states) {
+    g.fillStyle = colour; g.globalAlpha = s.constrained === false ? 0.45 : 1;
+    g.beginPath(); g.arc(X(s.cg[0]), Z(s.cg[2]), 4, 0, 6.3); g.fill();
+  }
+  g.globalAlpha = 1;
+}
+
+function renderFiles(files) {
+  const box = $("tab-files"), id = S.id; box.replaceChildren();
+  const add = (label, kind, url) => box.append(el("a", { href: url, download: "" }, el("b", { text: label }), el("span", { text: kind })));
+  const names = { baseline_ribs_spars: "Baseline ribs and spars", optimized_ribs_spars: "Optimised ribs and spars", expanded_systems: "Expanded systems" };
+  if (files.step.length) box.append(el("h2", { text: "STEP" }));
+  for (const s of files.step) add(names[s] || s, "STEP", `${API}/runs/${id}/step/${s}.step`);
+  if (files.previews.length) box.append(el("h2", { text: "3D previews" }));
+  for (const p of files.previews) add(p.startsWith("before") ? "Before optimisation" : "After optimisation", p.split(".")[1].toUpperCase(), `${API}/runs/${id}/preview/${p}`);
+  if (files.fea.length) box.append(el("h2", { text: "Stress fields, baseline (ParaView)" }));
+  for (const c of files.fea) add(c.replace("__", ", "), "VTU", `${API}/runs/${id}/fea/${c}.vtu`);
+  if (S.cases && S.cases.optimized.length) box.append(el("h2", { text: "Stress fields, optimised (ParaView)" }));
+  for (const c of (S.cases ? S.cases.optimized : [])) add(c.replace("__", ", "), "VTU", `${API}/runs/${id}/fea/${c}.vtu?optimized=true`);
+  if (files.reports.length) box.append(el("h2", { text: "Reports" }));
+  for (const r of files.reports) add(r.replace("_", " "), "JSON", `${API}/runs/${id}/reports/${r}`);
+  if (!box.children.length) box.append(el("div", { class: "note", text: "No results yet." }));
+}
+
+// ------------------------------------------------------------------ slices
+function fillPlates() {
+  const sel = $("plate"); sel.replaceChildren();
+  if (!S.slices) return;
+  S.slices.plates.forEach((p, i) => sel.append(el("option", { value: String(i), text: `${p.family} ${p.normal_axis} = ${fmt(p.station, 3)} m (${p.pieces.length} piece${p.pieces.length === 1 ? "" : "s"})` })));
+  S.plate = Math.min(S.plate, S.slices.plates.length - 1); sel.value = String(S.plate);
+  drawSlice();
+}
+function drawSlice() {
+  const c = $("slice");
+  if (!S.slices || !c.clientWidth) return;
+  const p = S.slices.plates[S.plate], { g, w, h } = setupCanvas(c);
+  let lo = [1e9, 1e9], hi = [-1e9, -1e9];
+  for (const pc of p.pieces) for (const q of pc.outer)
+    for (let k = 0; k < 2; k++) { lo[k] = Math.min(lo[k], q[k]); hi[k] = Math.max(hi[k], q[k]); }
+  if (lo[0] > hi[0]) { $("sliceinfo").textContent = "This plate has no material."; return; }
+  const sc = Math.min((w - 30) / (hi[0] - lo[0]), (h - 30) / (hi[1] - lo[1]));
+  const X = u => w / 2 + (u - (lo[0] + hi[0]) / 2) * sc, Y = v => h / 2 - (v - (lo[1] + hi[1]) / 2) * sc;
+  const colours = { full_web: "#4da3ff", ring_frame: "#3fbf7f", notched_web: "#e6b34a", upper_bridge: "#c58bff", lower_bridge: "#ff8fb1", side_frame: "#5fd3d3" };
+  let area = 0;
+  for (const pc of p.pieces) {
+    g.beginPath();
+    for (const loop of [pc.outer, ...pc.holes]) { loop.forEach((q, i) => i ? g.lineTo(X(q[0]), Y(q[1])) : g.moveTo(X(q[0]), Y(q[1]))); g.closePath(); }
+    const col = colours[pc.role] || "#4da3ff";
+    g.fillStyle = col + "55"; g.strokeStyle = col; g.lineWidth = 1.2; g.fill("evenodd"); g.stroke();
+    area += pc.area;
+  }
+  const bar = Math.pow(10, Math.floor(Math.log10((hi[0] - lo[0]) / 3)));
+  g.strokeStyle = "#8d99a8"; g.fillStyle = "#8d99a8"; g.lineWidth = 1; g.beginPath(); g.moveTo(12, h - 12); g.lineTo(12 + bar * sc, h - 12); g.stroke();
+  g.font = "11px sans-serif"; g.fillText(`${bar >= 1 ? bar + " m" : bar * 1000 + " mm"}`, 12, h - 17);
+  const roles = [...new Set(p.pieces.map(pc => pc.role.replace("_", " ")))].join(", ");
+  const cut = [...new Set(p.pieces.flatMap(pc => pc.cut_by))].join(", ");
+  $("sliceinfo").textContent = `${p.id}: ${p.plane} plane, ${(p.thickness * 1000).toFixed(1)} mm thick, area ${fmt(area, 4)} m². ` +
+    `Pieces: ${roles || "none"}.` + (cut ? ` Cut around: ${cut}.` : "") + ` Axes: ${p.u_axis} across, ${p.v_axis} up.`;
+}
+
+// ------------------------------------------------------------------ viewer modes
+function updateModes(files) {
+  const have = { before: files.previews.includes("before.glb"), after: files.previews.includes("after.glb"),
+    stress0: !!(S.cases && S.cases.baseline.length), stress1: !!(S.cases && S.cases.optimized.length) };
+  for (const b of $("modes").children) b.disabled = !have[b.dataset.mode];
+  if (!have[S.mode]) S.mode = ["after", "before", "stress0"].find(m => have[m]) || S.mode;
+  for (const b of $("modes").children) b.classList.toggle("on", b.dataset.mode === S.mode);
+  $("empty").style.display = Object.values(have).some(Boolean) ? "none" : "flex";
+  if (!Object.values(have).some(Boolean)) $("empty").textContent = S.status && (S.status.state === "running" || S.status.state === "queued") ? "Running. The 3D view appears when the frame is built." : "This run has no 3D output yet.";
+  const stress = S.mode.startsWith("stress"), list = stress && S.cases ? (S.mode === "stress1" ? S.cases.optimized : S.cases.baseline) : [];
+  const sel = $("case"), old = sel.value; sel.replaceChildren();
+  for (const c of list) sel.append(el("option", { value: c, text: c.replace("__", ", ") }));
+  const gov = S.status && S.status.stages.simulate && S.status.stages.simulate.summary ? S.status.stages.simulate.summary.governing_case : null;
+  if (list.includes(old)) sel.value = old; else if (list.includes(gov)) sel.value = gov;
+  sel.style.display = stress && list.length ? "" : "none";
+}
+
+async function loadView(keepView) {
+  const id = S.id; if (!id || !S.status) return;
+  const stress = S.mode.startsWith("stress");
+  let url;
+  if (stress) { if (!$("case").value) return; url = `${API}/runs/${id}/fea/${$("case").value}.glb${S.mode === "stress1" ? "?optimized=true" : ""}`; }
+  else { if (!S.status.files.previews.includes(S.mode + ".glb")) return; url = `${API}/runs/${id}/preview/${S.mode}.glb`; }
+  const key = url + "|" + (S.status.stages["fill-voids"] ? S.status.stages["fill-voids"].state : "") + (S.status.stages["optimize"] ? S.status.stages["optimize"].state : "");
+  if (key === S.loadedKey) return;
+  S.loadedKey = key;
+  $("msg").textContent = "Loading 3D view…";
+  try {
+    const r = await fetch(url, { cache: "no-store" });
+    if (!r.ok) throw new Error(String(r.status));
+    const buf = await r.arrayBuffer();
+    if (id !== S.id || key !== S.loadedKey) return;
+    const { meshes, extras } = Viewer.load(buf, keepView);
+    const box = $("parts"); box.replaceChildren(); box.style.display = "";
+    for (const m of meshes) {
+      const cb = el("input", { type: "checkbox" }); cb.checked = m.visible;
+      cb.addEventListener("change", () => { m.visible = cb.checked; Viewer.redraw(); });
+      const c = m.color, sw = el("span", { class: "sw", style: m.hasCol ? "background:linear-gradient(90deg,#456bed,#66e659,#f2731a)" : `background:rgb(${c.slice(0, 3).map(v => Math.round(v * 255)).join(",")})` });
+      box.append(el("label", {}, cb, sw, el("span", { text: m.name.replace(/_/g, " ") })));
+    }
+    const leg = $("legend");
+    if (stress && extras) {
+      leg.style.display = "block";
+      $("legtitle").textContent = `von Mises, ${extras.case.replace("__", ", ")}`;
+      $("legmid").textContent = mpa(extras.max / 2); $("legmax").textContent = "≥ " + mpa(extras.max);
+      $("legnote").textContent = `Element means. Highest in the webs ${mpa(extras.web_max)}` + (extras.yield_strength ? `, yield ${mpa(extras.yield_strength)}.` : ".") + " Untick skin to see the webs.";
+    } else leg.style.display = "none";
+    $("msg").textContent = "";
+  } catch (e) { S.loadedKey = null; $("msg").textContent = "3D view failed to load (" + e.message + ")."; }
+}
+
+// ------------------------------------------------------------------ events
+$("modes").addEventListener("click", e => {
+  const m = e.target.dataset.mode; if (!m || e.target.disabled) return;
+  S.mode = m;
+  if (S.status) updateModes(S.status.files);
+  loadView(true);
+});
+$("case").addEventListener("change", () => loadView(true));
+$("fit").addEventListener("click", () => Viewer.fit());
+$("tabs").addEventListener("click", e => {
+  const t = e.target.dataset.tab; if (!t) return;
+  for (const b of $("tabs").children) b.classList.toggle("on", b === e.target);
+  for (const p of document.querySelectorAll(".tab")) p.classList.toggle("on", p.id === "tab-" + t);
+  if (t === "slices") drawSlice();
+  if (t === "cg" && $("cgplot") && S.id) tryJSON(`${API}/runs/${S.id}/cg`).then(renderCG);
+});
+$("plate").addEventListener("change", () => { S.plate = Number($("plate").value); drawSlice(); });
+const stepPlate = d => { if (!S.slices) return; const n = S.slices.plates.length; S.plate = (S.plate + d + n) % n; $("plate").value = String(S.plate); drawSlice(); };
+$("prevplate").addEventListener("click", () => stepPlate(-1));
+$("nextplate").addEventListener("click", () => stepPlate(1));
+window.addEventListener("resize", () => { drawSlice(); });
+$("loadexample").addEventListener("click", async () => {
+  const d = await tryJSON(`${API}/example`);
+  $("msg").textContent = d ? "Example loaded. Press Run." : "The example config was not found on the server.";
+  if (d) $("config").value = JSON.stringify(d, null, 2);
+});
+$("loadfile").addEventListener("click", () => $("file").click());
+$("file").addEventListener("change", async e => { const f = e.target.files[0]; if (f) { $("config").value = await f.text(); $("msg").textContent = f.name + " loaded."; } e.target.value = ""; });
+$("run").addEventListener("click", async () => {
+  let cfg;
+  try { cfg = JSON.parse($("config").value); } catch (e) { $("msg").textContent = "The config is not valid JSON: " + e.message; return; }
+  $("run").disabled = true; $("msg").textContent = "Starting…";
+  try {
+    const r = await fetch(`${API}/runs`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ config: cfg, upto: $("upto").value }) });
+    const body = await r.json();
+    if (!r.ok) {
+      const d = body.detail;
+      $("msg").textContent = "Config rejected: " + (Array.isArray(d) ? d.slice(0, 4).map(x => `${(x.loc || []).join(".")}: ${x.msg}`).join("; ") : JSON.stringify(d));
+      return;
+    }
+    $("msg").textContent = "Run started. A full run of the example takes about 30 minutes; stored stages are reused.";
+    S.id = body.id; S.status = null; S.slices = null; S.loadedKey = null;
+    await refreshRuns(); await poll();
+  } catch (e) { $("msg").textContent = "Could not start the run: " + e.message; }
+  finally { $("run").disabled = false; }
+});
+
+(async () => {
+  await refreshRuns();
+  if (S.runs.length) selectRun((S.runs.find(r => r.state === "done") || S.runs[0]).id);
+  setInterval(refreshRuns, 10000);
+})();
+</script>
+</body>
+</html>

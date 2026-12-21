@@ -18,6 +18,8 @@ runs in a child process (``cli.py``); the endpoints only read its files.
     GET  /api/structural/runs/{id}/fea/{case}.vtu     ?optimized=true for the re-check
     GET  /api/structural/runs/{id}/step/{name}.step   baseline_ribs_spars, optimized_ribs_spars,
                                                       expanded_systems
+    GET  /api/structural/runs/{id}/fea/{case}.glb     von Mises contour for the viewer
+    GET  /                                            the browser front end (static/index.html)
 """
 from __future__ import annotations
 
@@ -216,6 +218,43 @@ def create_app(runs_dir: str | Path | None = None) -> FastAPI:
         return send((d / "verify" if optimized else d) / f"fea_{case}.vtu",
                     "application/xml", f"{case}.vtu")
 
+    @router.get("/runs/{run_id}/fea/{case}.glb")
+    async def fea_glb(run_id: str, case: str, optimized: bool = Query(False)):
+        """Von Mises contour for the viewer (built on first request)."""
+        d = run_dir(run_id)
+        if not CASE.match(case) or ".." in case:
+            raise HTTPException(404, "unknown load case")
+        src = (d / "verify" if optimized else d) / "fea_results.npz"
+        if not src.is_file():
+            raise HTTPException(409, "the simulation has not finished")
+        dst = src.parent / f"stress_{case}.glb"
+        if not dst.is_file() or dst.stat().st_mtime < src.stat().st_mtime:
+            from . import preview
+            summary = _read(src.parent / "fea_summary.json") or {}
+            sy = (summary.get("material") or {}).get("yield_strength")
+            try:
+                await asyncio.to_thread(preview.stress_glb, src, case, dst, sy)
+            except KeyError:
+                raise HTTPException(404, "unknown load case")
+        return send(dst, "model/gltf-binary", f"stress_{case}.glb")
+
+    @router.get("/runs/{run_id}/config")
+    async def get_config(run_id: str):
+        return _read(run_dir(run_id) / "config.json")
+
+    @router.get("/runs/{run_id}/log")
+    async def get_log(run_id: str):
+        return {"log": _tail(run_dir(run_id) / "run.log", 6000) or ""}
+
+    @router.get("/example")
+    async def example():
+        """The example config shipped with the repository."""
+        data = _read(Path(__file__).resolve().parent.parent / "examples"
+                     / "structural_packaging" / "uav_config.json")
+        if data is None:
+            raise HTTPException(404, "the example config is not installed")
+        return data
+
     @router.get("/runs/{run_id}/step/{name}.step")
     async def step(run_id: str, name: str):
         if name not in pipeline.STEP_FILES:
@@ -223,6 +262,12 @@ def create_app(runs_dir: str | Path | None = None) -> FastAPI:
         return send(run_dir(run_id) / pipeline.STEP_FILES[name], "model/step", f"{name}.step")
 
     app.include_router(router)
+
+    @app.get("/", include_in_schema=False)
+    async def index():
+        return FileResponse(Path(__file__).resolve().parent / "static" / "index.html",
+                            media_type="text/html", headers={"Cache-Control": "no-cache"})
+
     app.state.runs_dir = root
     app.state.jobs = jobs
     return app
