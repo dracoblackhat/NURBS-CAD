@@ -1,0 +1,12 @@
+materials:
+  my_ram:
+    eps_r: [14.0, -0.7]
+    mu_r: {model: lorentz, inf: 1.0, delta: 3.5, f0_ghz: 6.0, gamma_ghz: 24.0}
+stacks:
+  skin:
+    layers:
+      - {material: my_ram, thickness_mm: 1.2}
+      - {material: aluminum, thickness_mm: 0.8}
+    backing: free_space
+  screen: {preset: salisbury, f0_ghz: 10}
+default: skin
