@@ -25,7 +25,7 @@ import copy
 import math
 import os
 from dataclasses import dataclass, field
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -424,10 +424,14 @@ def extract_patches(shape: TopoDS_Shape, convert_analytic: bool = True) -> List[
     return patches
 
 
-def load_cad(path: Optional[str] = None, **default_kw) -> CadModel:
+def load_cad(path: Optional[str] = None, reskin: Union[bool, dict] = False, **default_kw) -> CadModel:
     """Load a STEP/IGES file (or a GLB/glTF mesh, which is fitted with smooth
     NURBS using the :mod:`mesh_import` defaults), or build the default smooth
-    shell when ``path`` is None. Extra keyword arguments go to :func:`make_default_shell`."""
+    shell when ``path`` is None. Extra keyword arguments go to :func:`make_default_shell`.
+
+    ``reskin``: for STEP/IGES, replace the model's own faces by smooth fitted
+    skins (:func:`mesh_import.cad_to_skin`); a dict passes fit options, e.g.
+    ``reskin={"mode": "envelope"}``."""
     if path is None:
         patches = make_default_shell(**default_kw)
         return CadModel(patches=patches, shape=build_shape(patches), source="default_shell")
@@ -436,6 +440,11 @@ def load_cad(path: Optional[str] = None, **default_kw) -> CadModel:
         from .mesh_import import build_solids, fit_mesh, read_gltf
 
         patches, _ = fit_mesh(*read_gltf(path))
+        return CadModel(patches=patches, shape=build_solids(patches)[0], source=path)
+    if reskin:
+        from .mesh_import import build_solids, cad_to_skin
+
+        patches, _ = cad_to_skin(path, **(reskin if isinstance(reskin, dict) else {}))
         return CadModel(patches=patches, shape=build_solids(patches)[0], source=path)
     shape = read_shape(path)
     return CadModel(patches=extract_patches(shape), shape=shape, source=path)

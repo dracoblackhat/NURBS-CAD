@@ -59,6 +59,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--input", "-i", default=None,
                    help="STEP/IGES model (.step/.stp/.iges/.igs). Omit to use the built-in default smooth shell.")
+    p.add_argument("--reskin", nargs="?", const="components", default=None, choices=["components", "envelope"],
+                   help="STEP/IGES input: replace the model's faces by smooth fitted NURBS skins before analysis "
+                        "(components: one skin per connected body, envelope: one skin around everything)")
     p.add_argument("--template", default=None, metavar="NAME[:k=v,...]",
                    help="synthesise the baseline from a parametric smooth NURBS template instead of --input "
                         "(shell, ellipsoid, sphere, capsule, teardrop, ogive, lifting_body; see --list-templates)")
@@ -369,7 +372,9 @@ def run(args, log=print, callback=None) -> RunSummary:
         if any(getattr(args, k) is not None for k in ("length", "width", "height", "diameter", "squareness")) \
                 or args.dim:
             raise SystemExit("--length / --width / --height / --diameter / --squareness / --dim need --template")
-        model = load_cad(args.input)
+        if args.reskin and not args.input:
+            raise SystemExit("--reskin needs --input")
+        model = load_cad(args.input, reskin={"mode": args.reskin} if args.reskin else False)
     patches = model.patches
     x0, _ = pack_control_points(patches)
     log(f"model: {model.source}  ({len(patches)} NURBS patch(es), {len(x0)} control points, "
