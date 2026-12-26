@@ -192,6 +192,17 @@ print(report.format())
 * **Limits**: the skin is the outer envelope. Sharp edges are rounded, and interior parts, pockets and anything hidden from the body axis are not reproduced; the report says how much. Several bodies in `components` mode become separate, possibly overlapping solids (the PO solver has no inter-part occlusion). If the model came from CAD, a STEP export from the source is always better.
 * **Units / axes**: glTF is metres and Y-up; output is mm and Z-up (`--scale`, `--up` to change).
 * **Reader**: built in, no mesh library and no network: GLB and .gltf (embedded or sidecar buffers), node transforms, triangle lists / strips / fans, quantised attributes. Draco and meshopt compressed files are rejected with a clear message (re-export without compression).
+* **STEP / IGES re-skin**: the same fit runs on B-Rep input, to overlay one smooth skin on a model made of many trimmed faces, open surfaces or separate parts. OpenCascade tessellates the faces (`--deflection`, % of model size, coarsened automatically above 8 M triangles), faces closer than `--weld` are joined into bodies, and the report is measured against that tessellation.
+
+  ```bash
+  python -m cem_shape_opt.mesh_import airframe.step airframe_skin.step --mode envelope
+  python main.py --input airframe.step --reskin envelope ...        # re-skin on load, then analyse / optimise
+  ```
+  ```python
+  from cem_shape_opt.mesh_import import cad_to_skin
+  patches, report = cad_to_skin("airframe.step", "airframe_skin.step", mode="components")
+  model = load_cad("airframe.step", reskin={"mode": "envelope"})
+  ```
 * Tests: `pytest -q tests/test_mesh_import.py`.
 
 # Browser app (`webapp/`)
