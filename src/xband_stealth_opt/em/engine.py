@@ -247,7 +247,7 @@ class RcsEngine:
         def edge_unit(x, ki, so, ei, eo, k, ctx):
             fr = edge_frames(x, w, p.edges)
             v = vis_mask(fr["r"], fr["n1"], ki, so, ctx)
-            return stack_ri(ptd.ptd_amplitudes(fr, k, ki, so, ei, eo, v))
+            return stack_ri(ptd.ptd_amplitudes(fr, k, ki, so, ei, eo, v, sw))
 
         self._surface = jax.jit(surface_unit)
         self._surface_vjp = jax.jit(lambda G, x, *a: jax.vjp(lambda xx: surface_unit(xx, *a), x)[1](G)[0])

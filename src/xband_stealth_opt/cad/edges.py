@@ -295,7 +295,7 @@ def edge_frames(x, w, edges: FeatureEdges):
     n2 = jnp.where(free[:, None], -a.n, b.n)
     ang = jnp.arctan2(jnp.sum(b2 * a.n, -1), jnp.sum(b2 * b1, -1))
     alpha = jnp.where(free, 2 * jnp.pi, jnp.mod(ang, 2 * jnp.pi))
-    return dict(r=a.r, t=t, b1=b1, b2=b2, n1=a.n, n2=n2, alpha=alpha, dl=sp * jnp.asarray(edges.wq))
+    return dict(r=a.r, t=t, b1=b1, b2=b2, n1=a.n, n2=n2, alpha=alpha, dl=sp * jnp.asarray(edges.wq), free=free)
 
 
 def classify_edges(edges: FeatureEdges, nose: Sequence[float] = (-1.0, 0.0, 0.0), up: Sequence[float] = (0.0, 0.0, 1.0)):

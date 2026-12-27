@@ -1,3 +1,76 @@
+# xband_stealth_opt: differentiable X-band RCS solver and shape optimiser
+
+A self-contained package under `src/xband_stealth_opt/` (Python 3.13, JAX in float64, OpenCascade). It imports
+STEP / IGES, computes monostatic and bistatic RCS over 8 to 12 GHz directly on the exact NURBS faces (no facets),
+and returns exact gradients with respect to the control points. Phase 1 (this section) is the CAD evaluator and the
+validated solver; the stealth parameterisation, constraints, aerodynamics and the optimiser follow in Phases 2 and 3.
+
+```bash
+uv venv --python 3.13 .venv && uv pip install --python .venv/bin/python -e ".[dev]"   # add ",cuda" on Linux + NVIDIA
+xband-stealth-opt validate                      # 11 analytic benchmark checks
+xband-stealth-opt analyze aircraft.step --unit mm --az -180 --az 180 --az 1   # polar plots + range profile
+pytest -q tests/xband
+```
+
+```python
+import numpy as np
+from xband_stealth_opt.cad import load_cad
+from xband_stealth_opt.em.directions import Directions
+from xband_stealth_opt.em.po_ptd_solver import make_engine, solve_rcs, range_profile
+from xband_stealth_opt.schemas import SolverConfig
+
+model = load_cad("aircraft.step")                                        # millimetres -> length_scale=1e-3
+look = Directions.monostatic_grid(np.arange(-45, 46, 1.0), [-15, 0, 15])
+res = solve_rcs(model, [8e9, 10e9, 12e9], look, 1e-3, SolverConfig(two_bounce=True))
+res.dbsm("VV")                                                           # (3 freqs, 91 az, 3 el)
+
+eng = make_engine(model, [8e9, 10e9, 12e9], look, 1e-3, SolverConfig(shadow_width=0.05))
+value, grad, I = eng.value_and_grad(lambda I: (abs(I) ** 2).mean())      # grad: (n_control_points, 3)
+```
+
+| Module | What it does |
+|---|---|
+| `schemas.py` | Pydantic v2: `FrequencySweepConfig`, `ThreatSectorConfig`, `StealthDesignRules`, `AeroConstraints`, `SolverConfig`, `RunConfig` (YAML / JSON) |
+| `cad/` | STEP / IGES to exact NURBS patches with trim loops, differentiable evaluation up to second derivatives, sharp edge extraction, watertight STEP export |
+| `em/quadrature.py` | Gauss-Legendre nodes in (u, v), spacing at most lambda / 6 at the top frequency, cut into tiles |
+| `em/engine.py` | Streaming executor: fixed memory, exact two-pass gradient, one worker process per device |
+| `em/po.py` | Physical Optics, perfect conductor or surface impedance (RAM zones per face) |
+| `em/ptd.py` | Edge diffraction: PTD fringe line integrals with Ufimtsev coefficients |
+| `em/visibility.py` | Self-occlusion mask from a depth buffer per look direction |
+| `em/bounce.py` | Two-bounce term (geometrical optics then physical optics) with tube divergence from surface curvature |
+| `em/po_ptd_solver.py` | `solve_rcs`, `make_engine`, `range_profile` (HRRP) |
+| `validation.py`, `cli.py` | Benchmarks and the `validate` / `analyze` commands |
+
+**How memory stays flat.** The scattered amplitude is a sum over the surface, so the engine streams the quadrature in
+tiles and keeps only the frequency x angle result. The gradient takes two passes: one to sum the amplitudes and
+evaluate the loss, one to pull the loss sensitivity back through each tile. That is the exact chain rule. Peak memory
+is set by `SolverConfig.max_elements`, not by the aircraft or the frequency. Measured here on 4 CPU cores: the full
+F-16 skin (14.5 m, 10 faces, 32,256 control points) at 12 GHz is 29.7 million nodes, peaks at 2.2 GB and takes about
+6.5 s per look angle and frequency with shadowing on.
+
+**Several GPUs.** `SolverConfig(devices=["cuda:0", "cuda:1", "cuda:2", "cuda:3"])` (or `workers=N` on CPU) deals the
+tiles out to one process per device and adds the partial sums. Two CPU workers reproduce the single-process value and
+gradient to rounding error in the tests; the CUDA path uses the same code but has not been run on a GPU yet.
+
+**Validation** (`xband-stealth-opt validate`, also run by `tests/xband/test_em_benchmarks.py`):
+
+| Check | Result | Limit |
+|---|---|---|
+| Sphere, PO vs Mie series, 8 to 12 GHz (radius 0.25 m) | 0.11 dB | 0.5 dB |
+| Flat plate vs closed-form PO, 0 to 30 deg off normal | 0.00002 dB | 0.5 dB |
+| Edge-on plate, PTD leading edge = L^2 / pi | exact | 0.5 dB |
+| 30 deg wedge, PO + PTD vs exact diffraction coefficients (complex, both polarisations) | 0.012 | 0.03 |
+| 90 deg dihedral, two-bounce peak = 8 pi a^2 b^2 / lambda^2 | 0.11 dB | 0.5 dB |
+| Plate hidden behind a larger plate (shadowing) | 0 dB | 0.01 dB |
+| Gradient vs central differences: smooth body / sharp edges / two-bounce | 3e-10 / 6e-10 / 1e-10 | 1e-6 / 1e-5 / 1e-5 |
+| Tiled sum vs all-at-once sum, value and gradient | 7e-16 | 1e-10 |
+
+**Limits, stated plainly.** No creeping waves, no third or higher bounce, no deep-cavity (intake duct) model, no
+edge-to-edge or corner diffraction. The two-bounce term treats both surfaces as perfect conductors. PTD is exact first
+order for backscatter and on the Keller cone and the usual equivalent-current approximation elsewhere. The occlusion
+mask is refreshed every solve but carries no gradient. A radar exactly in the plane of a flat face sits on the
+grazing kink of the diffraction coefficients, where only one-sided derivatives exist.
+
 # cem_shape_opt.cad_io
 
 Exact NURBS CAD I/O for NURBS-CAD (OpenCascade via OCP / cadquery). No tessellation anywhere.

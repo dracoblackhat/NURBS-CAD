@@ -56,6 +56,10 @@ class Tiles:
     order: int
     length_scale: float
     n_nodes: int  # real (unpadded, untrimmed-away) nodes
+    un: np.ndarray = None  # (Cu, T) u parameter of every row-chunk node (padding repeats the last)
+    vn: np.ndarray = None  # (Cv, T) v parameter of every column-chunk node
+    prow: np.ndarray = None  # (n_patches, 2) first row chunk and number of row chunks of each patch
+    pcol: np.ndarray = None  # (n_patches, 2) the same for column chunks
 
     @property
     def n_tiles(self) -> int:
@@ -66,8 +70,14 @@ class Tiles:
         return Tiles(
             self.layout, self.tile, self.iu, self.bu, self.wu, self.iv, self.bv, self.wv,
             self.row[ids], self.col[ids], self.mask_id[ids], self.masks, self.pid[ids], self.sign[ids],
-            self.spacing, self.order, self.length_scale, self.n_nodes,
+            self.spacing, self.order, self.length_scale, self.n_nodes, self.un, self.vn, self.prow, self.pcol,
         )
+
+    def tile_lookup(self) -> np.ndarray:
+        """(Cu, max column chunks per patch) -> position of that tile in this set, -1 if absent."""
+        table = np.full((self.un.shape[0], int(self.pcol[:, 1].max())), -1, np.int64)
+        table[self.row, self.col - self.pcol[self.pid, 0]] = np.arange(self.n_tiles)
+        return table
 
     def batch(self, ids: Sequence[int], size: Optional[int] = None) -> GridTable:
         """Tables of the tiles ``ids``, padded with weightless tiles to ``size``."""
@@ -97,7 +107,7 @@ def _span_lengths(patch, scale: float, samples: int = 9):
     w = np.asarray(patch.weights, float)
     nu, nv = w.shape
     Nu, Nv = Nu[:, :nu], Nv[:, :nv]
-    A = np.einsum("ai,bj,ijc->abc", Nu, Nv, patch.ctrlpts * w[..., None])
+    A = np.einsum("ajc,bj->abc", np.tensordot(Nu, patch.ctrlpts * w[..., None], axes=(1, 0)), Nv, optimize=True)
     S = A / (Nu @ w @ Nv.T)[..., None] * scale
     du = np.linalg.norm(np.diff(S, axis=0), axis=-1)
     dv = np.linalg.norm(np.diff(S, axis=1), axis=-1)
@@ -157,6 +167,7 @@ def build_tiles(
 
     IU, BU, WU, IV, BV, WV = [], [], [], [], [], []
     row, col, mask_id, pid, sign = [], [], [], [], []
+    UN, VN, prow, pcol = [], [], [], []
     masks: List[np.ndarray] = [np.ones((T, T))]
     n_nodes = 0
     ru0 = cv0 = 0
@@ -175,6 +186,10 @@ def build_tiles(
         IV.append(iv.reshape(len(vc), T, W))
         BV.append(np.moveaxis(bv.reshape(3, len(vc), T, W), 0, 1))
         WV.append(wvc)
+        UN.append(uc)
+        VN.append(vc)
+        prow.append((ru0, len(uc)))
+        pcol.append((cv0, len(vc)))
         trimmed = (not getattr(p, "natural", True)) and bool(getattr(p, "wires", None))
         polys = trim_polygons(p) if trimmed else None
         s = -1.0 if p.reversed else 1.0
@@ -207,4 +222,5 @@ def build_tiles(
         np.asarray(row, np.int64), np.asarray(col, np.int64), np.asarray(mask_id, np.int64), np.stack(masks),
         np.asarray(pid, np.int64), np.asarray(sign, float),
         float(spacing), int(order), float(length_scale), n_nodes,
+        np.concatenate(UN), np.concatenate(VN), np.asarray(prow, np.int64), np.asarray(pcol, np.int64),
     )

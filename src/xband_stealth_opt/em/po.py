@@ -36,7 +36,7 @@ import jax.numpy as jnp  # noqa: E402
 from .. import _config  # noqa: F401
 from ..cad.evaluate import eval_grid  # noqa: E402
 
-__all__ = ["Nodes", "MaterialTable", "nodes_from_grid", "po_amplitudes", "sigma_from_amplitudes"]
+__all__ = ["Nodes", "MaterialTable", "nodes_from_grid", "po_amplitudes", "sigma_from_amplitudes", "soft_step"]
 
 
 class Nodes(NamedTuple):
@@ -71,6 +71,15 @@ def nodes_from_grid(x, w, grid, two_sided_patch, scale: float, second: bool = Fa
     return nodes, flat
 
 
+def soft_step(v, width: float):
+    """Lit / shadow switch on ``v`` (> 0 = lit). ``width`` 0: hard step. ``width`` > 0: a smooth (C1) ramp that is
+    exactly 0 below ``-3 width`` and exactly 1 above ``+3 width``."""
+    if width > 0:
+        t = jnp.clip(v / (6.0 * width) + 0.5, 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+    return (v > 1e-12).astype(v.dtype)  # exactly grazing counts as unlit (not left to rounding)
+
+
 def _facing(nodes: Nodes, ki, shadow_width: float):
     """Normal turned towards the radar for open sheets, n . k_i and the lit weight."""
     nk = nodes.n @ ki
@@ -78,9 +87,9 @@ def _facing(nodes: Nodes, ki, shadow_width: float):
     n = nodes.n * flip[:, None]
     nk = nk * flip
     if shadow_width > 0:
-        lit = jax.nn.sigmoid(-nk / shadow_width)
+        lit = soft_step(-nk, shadow_width)
     else:
-        lit = (nk < 0).astype(nk.dtype)
+        lit = (nk < -1e-12).astype(nk.dtype)
     return n, nk, lit
 
 

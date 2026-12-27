@@ -30,7 +30,9 @@ element dl with unit tangent t contributes
 with b_i, b_s the angles the incident and scattered directions make with the
 edge. This is exact first-order PTD for backscatter and on the Keller cone;
 off the cone (general bistatic) it is the usual equivalent-current
-approximation. A straight edge of length L seen broadside gives
+approximation. The lit / shadow weights of the two faces are the same ones
+the surface term uses, so the subtraction stays consistent when they are
+smoothed for optimisation. A straight edge of length L seen broadside gives
 sigma = L^2 |f|^2 / pi (or |g|^2), which the tests check.
 
 Not modelled: second-order diffraction (edge to edge), corner (vertex)
@@ -43,6 +45,7 @@ import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 
 from .. import _config  # noqa: F401
+from .po import soft_step  # noqa: E402
 
 __all__ = ["wedge_coefficients", "fringe_coefficients", "ptd_amplitudes"]
 
@@ -68,31 +71,63 @@ def wedge_coefficients(phi, phi0, alpha):
     return s * (a - b), s * (a + b)
 
 
-def _po_coefficients(phi, phi0, alpha):
-    lit1 = phi0 < jnp.pi
-    lit2 = phi0 > alpha - jnp.pi
-    d1 = jnp.cos(phi) + jnp.cos(phi0)
-    d2 = jnp.cos(alpha - phi) + jnp.cos(alpha - phi0)
-    f0 = jnp.where(lit1, jnp.sin(phi0) / d1, 0.0) + jnp.where(lit2, jnp.sin(alpha - phi0) / d2, 0.0)
-    g0 = -jnp.where(lit1, jnp.sin(phi) / d1, 0.0) - jnp.where(lit2, jnp.sin(alpha - phi) / d2, 0.0)
+def _po_coefficients(phi, phi0, alpha, lit1=None, lit2=None):
+    """What Physical Optics already radiates from the two faces. ``lit1`` /
+    ``lit2`` are the (possibly smooth) lit weights of the faces; default hard."""
+    if lit1 is None:
+        lit1 = (phi0 < jnp.pi).astype(phi0.dtype)
+    if lit2 is None:
+        lit2 = (phi0 > alpha - jnp.pi).astype(phi0.dtype)
+    # Each face term uses angles measured from that face and held inside its
+    # front half-space [0, pi] (nearest end). A face seen from behind then
+    # contributes nothing, and no spurious "specular from behind" pole appears
+    # while its lit weight is being smoothed through grazing incidence.
+    two_pi = 2 * jnp.pi
+
+    def front(a):
+        a = jnp.mod(a, two_pi)
+        return jnp.where(a <= jnp.pi, a, jnp.where(a < 1.5 * jnp.pi, jnp.pi, 0.0))
+
+    p1, q1 = front(phi0), front(phi)
+    p2, q2 = front(alpha - phi0), front(alpha - phi)
+
+    def safe(d):
+        return jnp.where(jnp.abs(d) < 1e-9, 1e-9, d)
+
+    d1 = safe(jnp.cos(q1) + jnp.cos(p1))
+    d2 = safe(jnp.cos(q2) + jnp.cos(p2))
+    f0 = lit1 * jnp.sin(p1) / d1 + lit2 * jnp.sin(p2) / d2
+    g0 = -lit1 * jnp.sin(q1) / d1 - lit2 * jnp.sin(q2) / d2
     return f0, g0
 
 
-def fringe_coefficients(phi, phi0, alpha):
+def fringe_coefficients(phi, phi0, alpha, lit1=None, lit2=None):
     """PTD fringe coefficients ``f1 = f - f0`` and ``g1 = g - g0`` (finite everywhere)."""
     phi0 = _away_from_boundaries(phi, phi0, alpha)
-    f, g = wedge_coefficients(phi, phi0, alpha)
-    f0, g0 = _po_coefficients(phi, phi0, alpha)
+    # the exact coefficients only exist in the wedge exterior: hold them at the nearest face beyond it
+    def hold(a):
+        return jnp.where(a <= alpha, a, jnp.where(a - alpha < 2 * jnp.pi - a, alpha, 0.0))
+
+    f, g = wedge_coefficients(hold(phi), hold(phi0), alpha)
+    f0, g0 = _po_coefficients(phi, phi0, alpha, lit1, lit2)
     return f - f0, g - g0
 
 
-def ptd_amplitudes(frames, k, k_inc, s_obs, e_inc, e_obs, vis=None, min_sin: float = 0.05):
+def ptd_amplitudes(frames, k, k_inc, s_obs, e_inc, e_obs, vis=None, shadow_width: float = 0.0, min_sin: float = 0.05):
     """Fringe amplitudes ``I`` (F, A, 2, 2) of all edge points.
 
     ``frames`` is the dict of :func:`xband_stealth_opt.cad.edges.edge_frames`;
-    ``vis`` (A, K) optional occlusion mask of the edge points.
+    ``vis`` (A, K) optional occlusion mask of the edge points. ``shadow_width``
+    > 0 smooths the lit / shadow switches with the same ramp as the surface term, so
+    the sum stays differentiable when an edge passes through grazing incidence.
     """
-    r, t, b1, n1, alpha, dl = (frames[key] for key in ("r", "t", "b1", "n1", "alpha", "dl"))
+    r, t, b1, n1, n2, alpha, dl = (frames[key] for key in ("r", "t", "b1", "n1", "n2", "alpha", "dl"))
+
+    free = frames["free"]
+
+    def step(v):
+        return soft_step(v, shadow_width)
+
     A = k_inc.shape[0]
     if vis is None:
         vis = jnp.ones((A, 1))
@@ -102,11 +137,11 @@ def ptd_amplitudes(frames, k, k_inc, s_obs, e_inc, e_obs, vis=None, min_sin: flo
         si = -ki  # towards the source
         phi0 = jnp.mod(jnp.arctan2(n1 @ si, b1 @ si), two_pi)
         phi = jnp.mod(jnp.arctan2(n1 @ so, b1 @ so), two_pi)
-        outside = (phi0 > 0) & (phi0 < alpha) & (phi > 0) & (phi < alpha)
-        # keep the angles inside the wedge exterior so the coefficients stay finite where masked
-        phi0c = jnp.clip(phi0, 1e-6, alpha - 1e-6)
-        phic = jnp.clip(phi, 1e-6, alpha - 1e-6)
-        f1, g1 = fringe_coefficients(phic, phi0c, alpha)
+        # a direction is in the wedge exterior unless it is behind both faces
+        l1, l2 = step(n1 @ si), step(n2 @ si)
+        outside = (1.0 - (1.0 - l1) * (1.0 - l2)) * (1.0 - (1.0 - step(n1 @ so)) * (1.0 - step(n2 @ so)))
+        outside = jnp.where(free, 1.0, outside)  # a free rim is exposed from every direction
+        f1, g1 = fringe_coefficients(phi, phi0, alpha, l1, l2)
         sbi = jnp.sqrt(jnp.maximum(1.0 - (t @ ki) ** 2, 0.0))
         sbs = jnp.sqrt(jnp.maximum(1.0 - (t @ so) ** 2, 0.0))
         amp = dl * v * outside / jnp.maximum(sbi * sbs, min_sin**2)
