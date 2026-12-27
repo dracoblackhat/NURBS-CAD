@@ -117,6 +117,15 @@ class AeroModel:
             self._fus_len = float(ext[0])
             self._fus_ff = float(body_form_factor(ext[0] / np.sqrt(ext[1] * ext[2])))
         self._chord0 = jnp.concatenate([le[:, 0] - te[:, 0] for le, te in edges])
+        # which edge strips the alignment rule applies to (not the streamwise ones), fixed on the original
+        free = float(geom.rules.alignment_free_sweep_deg)
+        self._align_mask = []
+        for le, te in edges:
+            masks = []
+            for line in (np.asarray(le), np.asarray(te)):
+                dd = line[1:] - line[:-1]
+                masks.append(jnp.asarray(np.degrees(np.arctan2(np.abs(dd[:, 0]), np.abs(dd[:, 1]))) < free, float))
+            self._align_mask.append(masks)
         self.x_cg = 0.0
         base = self._raw(x0j)
         lo, hi = self.cfg.static_margin
@@ -210,6 +219,39 @@ class AeroModel:
         chord = -jax.scipy.special.logsumexp(-50.0 * ratio) / 50.0 - self.cfg.min_chord_ratio  # soft minimum
         return jnp.stack([a["L_D"] / self.ld_limit - 1.0, a["static_margin"] - lo, hi - a["static_margin"],
                           1.0 - jnp.deg2rad(a["alpha_deg"]) / self.ALPHA_MAX, chord])
+
+    def planform_alignment(self, x, rules):
+        """The alignment penalty of :meth:`..geometry.constraints.GeometryModel.alignment_penalty`
+        measured on the leading- and trailing-edge lines of the flat lifting surfaces instead of on
+        sharp B-Rep edges. Used for smooth skins, whose rounded edges are not B-Rep edges."""
+        fam = jnp.asarray(rules.planform_alignment_deg, float)
+        num, den = 0.0, 0.0
+        for s, (le, te), free in zip(self.surfaces, self._edges(x), self._align_mask):
+            if s["kind"] != "wing":
+                continue
+            for line, m in ((le, free[0]), (te, free[1])):
+                d = line[1:] - line[:-1]
+                psi = jnp.rad2deg(jnp.arctan2(jnp.sqrt(d[:, 0] ** 2 + 1e-12 * self.sref), jnp.sqrt(d[:, 1] ** 2 + 1e-12 * self.sref)))
+                dist = jnp.sqrt((psi[:, None] - fam[None, :]) ** 2 + 1e-6)
+                near = -jax.scipy.special.logsumexp(-dist / 0.5, axis=1) * 0.5 if fam.shape[0] > 1 else dist[:, 0]
+                excess = jnp.maximum(near - rules.alignment_tolerance_deg, 0.0)
+                w = jnp.sqrt(jnp.sum(d * d, -1)) * m
+                num, den = num + jnp.sum(w * excess**2), den + jnp.sum(w)
+        return num / jnp.maximum(den, 1e-300) / 100.0
+
+    def edge_sweeps(self, x) -> List[dict]:
+        """Length-weighted mean sweep of the leading and trailing edge of every flat lifting surface."""
+        out = []
+        for s, (le, te) in zip(self.surfaces, self._edges(jnp.asarray(x))):
+            if s["kind"] != "wing":
+                continue
+            row = dict(region=s["region"], body=s["body"])
+            for name, line in (("le", np.asarray(le)), ("te", np.asarray(te))):
+                d = line[1:] - line[:-1]
+                ln = np.linalg.norm(d, axis=1)
+                row[f"{name}_sweep_deg"] = float(np.sum(np.degrees(np.arctan2(np.abs(d[:, 0]), np.abs(d[:, 1]))) * ln) / ln.sum())
+            out.append(row)
+        return out
 
     def report(self, x) -> Optional[dict]:
         if not self.available:

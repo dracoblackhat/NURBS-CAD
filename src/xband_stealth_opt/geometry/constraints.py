@@ -359,6 +359,7 @@ class GeometryModel:
         from scipy.spatial import cKDTree
 
         d, j = cKDTree(self.x0).query(self.frame.mirror(self.x0))
+        self.baseline_asymmetry = float(d.max())  # how far the original is from mirror symmetry [model units]
         return j if d.max() < 1e-6 * self.body_length else None
 
     @property
@@ -411,5 +412,5 @@ class GeometryModel:
             keep_in={k.name: float(v) for k, v in zip(self.keep_in, np.asarray(self.keep_in_margins(xj, smooth=False)))},
             alignment_penalty=float(self.alignment_penalty(xj)),
             max_move=float(self.max_move(xj, smooth=False)),
-            symmetry_error=self.symmetry_error(x),
+            symmetry_error=self.symmetry_error(x), baseline_asymmetry=self.baseline_asymmetry,
         )

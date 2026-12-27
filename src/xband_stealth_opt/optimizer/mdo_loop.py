@@ -92,11 +92,21 @@ class ShapeOptimizer:
 
         self._cons = jax.jit(cons)
         self._cons_jac = jax.jit(jax.jacrev(cons))
-        self._align = jax.jit(jax.value_and_grad(lambda th: g.alignment_penalty(d.apply(th))))
+        # planform alignment: on the sharp edges of the B-Rep where there are any, otherwise
+        # (smooth skins) on the leading- and trailing-edge lines of the lifting surfaces
+        if g._has_planform_edges or not a.available:
+            self.alignment = g.alignment_penalty
+            self.alignment_source = "sharp edges"
+        else:
+            self.alignment = lambda x: a.planform_alignment(x, cfg.rules)
+            self.alignment_source = "leading and trailing edge lines"
+        self._align = jax.jit(jax.value_and_grad(lambda th: self.alignment(d.apply(th))))
         self._pull = jax.jit(lambda th, gx: jax.vjp(d.apply, th)[1](gx)[0])
         self.history: List[dict] = []
         self._thetas: List[np.ndarray] = []
         self._cache = {}
+        for note in self.design.notes:
+            self.log(note)
         self.log(f"set up in {time.time() - t0:.0f} s: {d.n} design variables, {len(self.names)} constraints, "
                  f"{self.rcs.engine.stats['nodes']:,} surface nodes, {self.rcs.directions.n} look angles, "
                  f"{len(self.rcs.freqs)} frequencies")
@@ -136,7 +146,11 @@ class ShapeOptimizer:
         x = np.asarray(self.design.apply_jit(jnp.asarray(theta, float)))
         rcs = (hard_shadow_engine or self.rcs).evaluate(x)
         c = np.asarray(self._cons(jnp.asarray(theta, float)))
-        return dict(rcs=rcs, aero=self.aero.report(x), geometry=self.geom.report(x),
+        geometry = self.geom.report(x)
+        geometry["alignment_penalty"] = float(self.alignment(jnp.asarray(x)))
+        if self.aero.available:
+            geometry["planform_sweeps"] = self.aero.edge_sweeps(x)
+        return dict(rcs=rcs, aero=self.aero.report(x), geometry=geometry,
                     variables=self.design.describe(theta), constraints={n: float(v) for n, v in zip(self.names, c)},
                     edges=self.geom.edge_report(x))
 

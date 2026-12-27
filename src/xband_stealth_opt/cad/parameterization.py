@@ -208,6 +208,30 @@ class DesignSpace:
         self._R = jnp.asarray(self.frame.R)
         self._origin = jnp.asarray(self.frame.origin)
         self.apply_jit = jax.jit(self.apply)
+        self.notes: List[str] = []
+        if self.rules.max_move_mm is not None and self.n:
+            self._apply_move_budget(self.rules.max_move_mm * 1e-3 / self.length_scale)
+
+    def _apply_move_budget(self, budget: float) -> None:
+        """Narrow every variable's range so that, on its own, it cannot move any control point
+        farther than the move budget from the original aircraft (true to scale by construction;
+        the combined move of all variables is still held by the move-budget constraint). Where a
+        rule range (e.g. the fin cant limits) cannot be reached inside the budget, the budget
+        wins: the variable may only move from the original towards the rule range."""
+        n = self.n
+        zero = jnp.zeros(n)
+        self.notes = []
+        for k in range(n):
+            col = jax.jvp(self.apply_jit, (zero,), (zero.at[k].set(1.0),))[1]
+            reach = float(jnp.sqrt(jnp.max(jnp.sum(col * col, -1))))  # largest move per unit of variable k
+            half = budget / max(reach, 1e-300)
+            lo, hi = max(self.lower[k], -half), min(self.upper[k], half)
+            if lo > hi:  # the rule range lies outside what the budget allows
+                lo, hi = (0.0, half) if self.lower[k] > half else (-half, 0.0)
+                self.notes.append(f"{self.names[k]}: rule range [{self.lower[k]:.3g}, {self.upper[k]:.3g}] is outside "
+                                  f"the move budget; limited to [{lo:.3g}, {hi:.3g}] from the original")
+            self.lower[k], self.upper[k] = lo, hi
+        self.theta0 = np.clip(np.zeros(n), self.lower, self.upper)
 
     # ------------------------------------------------------------------
     @property
@@ -276,6 +300,13 @@ class DesignSpace:
         m = r.weight > 0
         if r.kind == "tail":
             z = self.xb0[:, 2]
+            fus = np.zeros(len(z), bool)
+            for q in self.regions:
+                if q.kind == "fuselage":
+                    fus |= q.weight > 0
+            zc = z[fus].mean() if fus.any() else 0.0
+            if abs(z[m].max() - zc) < abs(z[m].min() - zc):  # a ventral fin: the root is its upper end
+                return np.where(m, z[m].max() - z, 0.0)
             return np.where(m, z - z[m].min(), 0.0)
         y = np.abs(self.xb0[:, 1])
         return np.where(m, y - y[m].min(), 0.0)

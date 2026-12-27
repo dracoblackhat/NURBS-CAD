@@ -183,7 +183,17 @@ def test_move_budget_and_deviation_map(toy, design, tmp_path):
     g = GeometryModel(toy, rules=rules, frame=design.frame, spacing=0.02)
     assert g.constraint_names()[-1] == "move_budget"
     d = DesignSpace(toy, rules=rules, chine_stations=0, sweep=False, cant=False, blend=False)
-    assert np.allclose(d.upper, 0.005)  # the cage itself cannot move anything farther than the budget
+    assert np.all(d.upper <= 0.005 + 1e-12)  # the cage itself cannot move anything farther than the budget
+    # with a budget every variable's range is tied to it: none can, alone, move the skin much past it,
+    # and a rule range that is out of reach (15 deg of cant on an upright fin) gives way to the budget
+    full = DesignSpace(toy, rules=rules)
+    assert np.abs(np.asarray(full.apply_jit(full.theta0)) - full.x0).max() == 0.0  # the start is the original
+    assert any("tail_cant" in n for n in full.notes)
+    assert full.lower[full.index("tail_cant")] == 0.0 and 0.0 < full.upper[full.index("tail_cant")] < 3.0
+    for k in range(full.n):
+        t = full.theta0.copy()
+        t[k] = full.upper[k] if full.upper[k] > full.theta0[k] else full.lower[k]
+        assert np.linalg.norm(np.asarray(full.apply_jit(t)) - full.x0, axis=1).max() < 0.005 * 1.05
     x = np.asarray(d.apply_jit(d.random_theta(np.random.default_rng(0))))
     dev = g.save_deviation_map(x, tmp_path / "dev.png", 1000.0, "mm")
     assert (tmp_path / "dev.png").stat().st_size > 10_000

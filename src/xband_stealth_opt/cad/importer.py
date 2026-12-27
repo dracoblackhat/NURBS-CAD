@@ -119,16 +119,32 @@ def extract_patches(shape: TopoDS_Shape, convert_analytic: bool = True) -> List[
                 trims.append(_extract_trim(face, we.Current()))
                 we.Next()
             wires.append(trims)
-        patches.append(
-            NurbsPatch.from_occ(
-                surf,
-                reversed=face.Orientation() == TopAbs_REVERSED,
-                natural=natural,
-                wires=wires,
-                face_index=k,
-            )
+        patch = NurbsPatch.from_occ(
+            surf,
+            reversed=face.Orientation() == TopAbs_REVERSED,
+            natural=natural,
+            wires=wires,
+            face_index=k,
         )
+        if not natural and len(wires) == 1 and _covers_whole_surface(patch):
+            patch.natural = True
+        patches.append(patch)
     return patches
+
+
+def _covers_whole_surface(patch) -> bool:
+    """A closed (periodic, pole to pole) face whose only wire walks the seam encloses no area in
+    (u, v), so the usual loop test would trim everything away although the face is the whole
+    surface. A loop without area cannot bound a part of the surface, so such a face is taken whole."""
+    from .trim import domain, trim_polygons
+
+    polys = trim_polygons(patch)
+    if len(polys) != 1:
+        return False
+    x, y = polys[0][:, 0], polys[0][:, 1]
+    area = 0.5 * abs(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+    u0, u1, v0, v1 = domain(patch)
+    return bool(area <= 1e-9 * (u1 - u0) * (v1 - v0))
 
 
 
