@@ -1,4 +1,4 @@
-"""Command line: ``xband-stealth-opt validate | analyze`` (``optimize`` arrives with the optimiser)."""
+"""Command line: ``xband-stealth-opt validate | analyze | optimize``."""
 
 from __future__ import annotations
 
@@ -96,6 +96,55 @@ def analyze(
     for p, row in summary.items():
         typer.echo(f"mean {p}: " + ", ".join(f"{k} {v:.1f} dBsm" for k, v in row.items()))
     typer.echo(f"wrote {out}/rcs.npz, summary.json, rcs_polar.png" + (", hrrp.png" if hrrp else ""))
+
+
+@app.command()
+def optimize(
+    config: Optional[Path] = typer.Argument(None, help="RunConfig YAML / JSON (see the README)"),
+    cad: Optional[Path] = typer.Option(None, "--cad", help="STEP or IGES file, overrides cad_file in the config"),
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="output folder"),
+    toy: bool = typer.Option(False, help="optimise the built-in toy aircraft instead of a CAD file"),
+    toy_scale: float = typer.Option(1.0, help="size factor of the toy aircraft (1 = 1.2 m long)"),
+    iterations: Optional[int] = typer.Option(None, help="maximum SLSQP iterations (default: from the config)"),
+):
+    """Shape optimisation: lower the RCS in the threat sectors while holding aerodynamics, volume and keep-ins."""
+    from .cad import load_cad
+    from .optimizer.mdo_loop import ShapeOptimizer
+    from .schemas import RunConfig
+
+    cfg = RunConfig.load(config) if config else RunConfig()
+    if cad is not None:
+        cfg.cad_file = cad
+    if out is not None:
+        cfg.output_dir = out
+    if toy:
+        from .cad.toy_aircraft import scaled_toy
+
+        model = scaled_toy(toy_scale)
+        cfg.length_unit = "m"
+    elif cfg.cad_file is not None:
+        model = load_cad(str(cfg.cad_file))
+    else:
+        raise typer.BadParameter("give a config with cad_file, --cad, or --toy")
+    opt = ShapeOptimizer(model, cfg, log=typer.echo)
+    try:
+        res = opt.run(max_iterations=iterations)
+    finally:
+        opt.close()
+    b, f = res.baseline, res.final
+    typer.echo(f"\n{res.message} after {res.iterations} iterations, {res.evaluations} evaluations, {res.seconds / 60:.1f} min")
+    typer.echo(f"mean RCS in the threat sectors: {b['rcs']['mean_dbsm']:.2f} to {f['rcs']['mean_dbsm']:.2f} dBsm "
+               f"({res.rcs_change_db:+.2f} dB), peak {b['rcs']['peak_dbsm']:.2f} to {f['rcs']['peak_dbsm']:.2f} dBsm")
+    if f["aero"]:
+        typer.echo(f"L/D {b['aero']['L_D']:.2f} to {f['aero']['L_D']:.2f}, static margin {b['aero']['static_margin']:.3f} "
+                   f"to {f['aero']['static_margin']:.3f}")
+    g = f["geometry"]
+    typer.echo(f"volume x{g['volume_ratio']:.4f}, length / span / height change "
+               + " / ".join(f"{100 * v:+.3f} %" for v in g["dimension_change"])
+               + f", largest skin move {f['deviation_mm']['max']:.2f} mm, symmetry error {g['symmetry_error']:.1e}")
+    bad = {n: v for n, v in f["constraints"].items() if v < -1e-3}
+    typer.echo("all constraints met" if not bad else f"constraints not met: {bad}")
+    typer.echo(f"wrote {cfg.output_dir}/optimized.step, summary.json, history.jsonl, rcs_compare.png, deviation.png")
 
 
 if __name__ == "__main__":

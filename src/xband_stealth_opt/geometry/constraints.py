@@ -314,19 +314,21 @@ class GeometryModel:
         return jnp.rad2deg(jnp.arctan2(hx, hy)), jnp.sqrt(t[:, 0] ** 2 + t[:, 1] ** 2), fr["dl"]
 
     def _edge_setup(self, x0):
+        self._has_planform_edges = False
         if self.edges.n_points == 0:
             self._edge_mask = jnp.zeros(0)
             return
         psi, hw, _ = self._edge_angles(x0)
         free = float(self.rules.alignment_free_sweep_deg)
         self._edge_mask = jnp.asarray((np.asarray(psi) < free) & (np.asarray(hw) > 0.5), float)
+        self._has_planform_edges = bool(np.asarray(self._edge_mask).sum() > 0)
 
     def alignment_penalty(self, x):
         """Length-weighted mean square of how far the planform edges are from the
         nearest allowed sweep angle, beyond the tolerance, in units of (10 deg)^2.
         Edges that run nose to tail (tips, chines) or stand upright (fin edges) are
         exempt; which edges count is fixed from the original aircraft."""
-        if self.edges.n_points == 0 or float(jnp.sum(self._edge_mask)) == 0.0:
+        if not self._has_planform_edges:
             return jnp.asarray(0.0)
         psi, _, dl = self._edge_angles(x)
         fam = jnp.asarray(self.rules.planform_alignment_deg, float)

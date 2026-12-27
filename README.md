@@ -3,13 +3,15 @@
 A self-contained package under `src/xband_stealth_opt/` (Python 3.13, JAX in float64, OpenCascade). It imports
 STEP / IGES, computes monostatic and bistatic RCS over 8 to 12 GHz directly on the exact NURBS faces (no facets),
 and returns exact gradients with respect to the control points. Phase 1 (this section) is the CAD evaluator and the
-validated solver, Phase 2 the stealth design variables and geometric constraints; aerodynamics and the optimiser
-follow in Phase 3.
+validated solver, Phase 2 the stealth design variables and geometric constraints, Phase 3 the vortex-lattice
+aerodynamics and the constrained optimisation loop.
 
 ```bash
 uv venv --python 3.13 .venv && uv pip install --python .venv/bin/python -e ".[dev]"   # add ",cuda" on Linux + NVIDIA
 xband-stealth-opt validate                      # 11 analytic benchmark checks
 xband-stealth-opt analyze aircraft.step --unit mm --az -180 --az 180 --az 1   # polar plots + range profile
+xband-stealth-opt optimize run.yaml             # shape optimisation of cad_file in the config
+xband-stealth-opt optimize --toy --toy-scale 0.5 --iterations 10   # the built-in toy aircraft
 pytest -q tests/xband
 ```
 
@@ -44,7 +46,11 @@ value, grad, I = eng.value_and_grad(lambda I: (abs(I) ** 2).mean())      # grad:
 | `cad/toy_aircraft.py` | Parametric fuselage + wing + twin fins from untrimmed NURBS patches |
 | `geometry/frame.py` | Body axes (nose, span, up) of any CAD orientation, body tagging |
 | `geometry/constraints.py` | Volume, overall dimensions, keep-in signed distances, planform alignment penalty, move budget, deviation map, symmetry |
-| `validation.py`, `cli.py` | Benchmarks and the `validate` / `analyze` commands |
+| `aero/vlm_solver.py` | Vortex lattice in JAX: lift, induced drag (Trefftz plane), pitching moment, neutral point, Prandtl-Glauert |
+| `aero/drag.py`, `aero/aircraft.py` | Skin friction with form factors, Korn wave drag; `AeroModel` follows the leading and trailing edges of every lifting surface on the NURBS skin and gives trimmed L/D and static margin |
+| `optimizer/objective.py` | Threat sectors to look directions in body axes; `J_rcs = w_mean log10(mean sigma) + w_peak log10(peak sigma)` |
+| `optimizer/mdo_loop.py` | `ShapeOptimizer`: SLSQP with exact gradients, all constraints, history log, STEP checkpoints, before / after report |
+| `validation.py`, `cli.py` | Benchmarks and the `validate` / `analyze` / `optimize` commands |
 
 **Design variables and true-to-scale locks (Phase 2).**
 
@@ -80,6 +86,45 @@ coloured by its distance from the original. Limits worth knowing: bodies are tag
 import is all "fuselage" until `patch_tags` says otherwise), the chine morph compares each fuselage section with an
 ellipse, the volume of overlapping bodies is the sum of the bodies, and the nose / up signs of an imported file are
 guessed unless `nose_axis` / `up_axis` are set.
+
+**Optimisation (Phase 3).** A run is one YAML file (`RunConfig`); every field has a default:
+
+```yaml
+cad_file: aircraft.step
+length_unit: mm
+nose_axis: "+z"            # or auto
+up_axis: "+y"
+sweep: {frequencies_hz: [8.0e9, 10.0e9, 12.0e9], polarizations: [HH, VV]}
+sectors:
+  - {name: frontal, az_min_deg: -45, az_max_deg: 45, az_step_deg: 1, el_min_deg: -15, el_max_deg: 15, el_step_deg: 5}
+rules: {planform_alignment_deg: [45], alignment_tolerance_deg: 2, tail_cant_deg: [15, 40], max_move_mm: 40}
+aero:
+  mach: 0.8
+  target_cl: 0.3
+  static_margin: [0.02, 0.15]
+  keep_in: [{name: engine, center: [0, 0, -3000], half_size: [450, 450, 2000], clearance: 20}]
+objective: {w_mean: 1.0, w_peak: 0.3, w_alignment: 0.5}
+solver: {devices: [cuda:0, cuda:1, cuda:2, cuda:3]}
+max_iterations: 60
+output_dir: runs/f16
+```
+
+`optimize` minimises `J = w_mean log10(mean sigma) + w_peak log10(peak sigma) + w_alignment P_alignment` over the
+design variables with SciPy SLSQP. The radar gradient comes from the streaming engine, the rest from JAX. Held as
+hard constraints: enclosed volume, overall length / span / height, keep-in clearances, the move budget, trimmed
+lift-to-drag at the target lift coefficient (an absolute `min_lift_to_drag`, or by default at most 2 % below the
+original), static margin range, trim angle, and a minimum chord. The output folder gets `optimized.step`,
+`baseline.step`, `checkpoint_NNN.step`, `history.jsonl` (every evaluation), `summary.json` (before / after radar,
+aerodynamics, geometry, constraint values), `rcs_compare.png` and `deviation.png`. Gradients use a smoothed lit /
+shadow switch; the before / after numbers are recomputed with the hard switch. The occlusion mask (which skin is
+hidden behind other skin) is a depth-buffer lookup held fixed inside each gradient and refreshed at every
+evaluation: with it off the gradient matches finite differences to five digits, with it on the objective also
+carries pixel-sized switching noise of about 0.001 dB that the gradient does not follow.
+
+The aerodynamics are conceptual-design level: a vortex lattice on the mean surface between the leading and trailing
+edges (no camber, no thickness, no fuselage lift, wings built as separate left and right bodies are not joined
+through the fuselage), handbook friction and form factors, the Korn equation for wave drag, subsonic only. With no
+`cg_x` the centre of gravity is placed so that the original aircraft sits in the middle of the allowed static margin.
 
 **How memory stays flat.** The scattered amplitude is a sum over the surface, so the engine streams the quadrature in
 tiles and keeps only the frequency x angle result. The gradient takes two passes: one to sum the amplitudes and

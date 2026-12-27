@@ -25,7 +25,7 @@ import numpy as np
 from .importer import make_default_shell
 from .nurbs import CadModel, NurbsPatch
 
-__all__ = ["ToyAircraft", "toy_aircraft"]
+__all__ = ["ToyAircraft", "toy_aircraft", "scaled_toy"]
 
 
 @dataclass
@@ -171,3 +171,12 @@ def toy_aircraft(cfg: ToyAircraft | None = None, **kw) -> CadModel:
     for i, p in enumerate(patches):
         p.face_index = i
     return CadModel(patches=patches, source="toy_aircraft", tags=tags, bodies=bodies)
+
+
+def scaled_toy(scale: float = 1.0, **kw) -> CadModel:
+    """The toy aircraft with every length multiplied by ``scale``."""
+    c = ToyAircraft(**kw)
+    for name in ("length", "fuselage_width", "fuselage_height", "span", "root_chord", "tip_chord", "wing_apex_x",
+                 "wing_z", "tail_y", "tail_root_x", "tail_root_z", "tail_height", "tail_root_chord", "tail_tip_chord"):
+        setattr(c, name, getattr(c, name) * scale)
+    return toy_aircraft(c)

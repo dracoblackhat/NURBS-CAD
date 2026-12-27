@@ -137,9 +137,14 @@ def ptd_amplitudes(frames, k, k_inc, s_obs, e_inc, e_obs, vis=None, shadow_width
         si = -ki  # towards the source
         phi0 = jnp.mod(jnp.arctan2(n1 @ si, b1 @ si), two_pi)
         phi = jnp.mod(jnp.arctan2(n1 @ so, b1 @ so), two_pi)
+        # Lit weights from the direction projected into the plane across the edge (unit length there):
+        # they must be exactly 1 at each face's specular direction, where the pole of f is cancelled by
+        # that of f0, also when the wave travels almost along the edge and n . s itself is small.
+        ti = jnp.sqrt((n1 @ si) ** 2 + (b1 @ si) ** 2 + 1e-24)
+        to = jnp.sqrt((n1 @ so) ** 2 + (b1 @ so) ** 2 + 1e-24)
+        l1, l2 = step((n1 @ si) / ti), step((n2 @ si) / ti)
         # a direction is in the wedge exterior unless it is behind both faces
-        l1, l2 = step(n1 @ si), step(n2 @ si)
-        outside = (1.0 - (1.0 - l1) * (1.0 - l2)) * (1.0 - (1.0 - step(n1 @ so)) * (1.0 - step(n2 @ so)))
+        outside = (1.0 - (1.0 - l1) * (1.0 - l2)) * (1.0 - (1.0 - step((n1 @ so) / to)) * (1.0 - step((n2 @ so) / to)))
         outside = jnp.where(free, 1.0, outside)  # a free rim is exposed from every direction
         f1, g1 = fringe_coefficients(phi, phi0, alpha, l1, l2)
         sbi = jnp.sqrt(jnp.maximum(1.0 - (t @ ki) ** 2, 0.0))

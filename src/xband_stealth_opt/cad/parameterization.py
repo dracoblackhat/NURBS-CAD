@@ -94,7 +94,7 @@ class Region:
     """A part of the aircraft a named variable acts on."""
 
     name: str
-    kind: str  # "fuselage", "wing" (any surface lying flat) or "tail" (a fin)
+    kind: str  # "fuselage", "wing" (any surface lying flat), "tail" (a fin) or "store" (only the cage moves it)
     weight: np.ndarray  # (N,) 0..1 per control point
     patches: List[int] = field(default_factory=list)
 
@@ -131,7 +131,7 @@ def build_regions(model: CadModel, frame: BodyFrame, tags: Optional[Sequence[str
         for i in ids:
             nu, nv = layout.shapes[i]
             w[layout.offsets[i] : layout.offsets[i] + nu * nv] = 1.0
-        kind = tag if tag in ("fuselage", "tail") else "wing"
+        kind = tag if tag in ("fuselage", "tail", "store") else "wing"
         regions.append(Region(name, kind, w, sorted(ids)))
     return regions
 

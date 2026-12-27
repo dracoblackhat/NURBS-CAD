@@ -121,7 +121,9 @@ class AeroConstraints(_Base):
     mach: float = 0.8
     altitude_m: float = 10000.0
     target_cl: float = 0.3
-    min_lift_to_drag: float = 8.0
+    min_lift_to_drag: Optional[float] = None  # absolute floor; None = hold the original's L/D (see below)
+    max_lift_to_drag_loss: float = 0.02  # with no absolute floor: L/D may fall by at most this fraction
+    min_chord_ratio: float = 0.6  # no chord of a lifting surface may shrink below this fraction of the original
     static_margin: Tuple[float, float] = (0.02, 0.15)  # fraction of the mean aerodynamic chord
     cg_x: Optional[float] = None  # centre of gravity station (model units); None = keep the baseline margin
     keep_in: List[KeepInBox] = Field(default_factory=list)
@@ -168,6 +170,10 @@ class RunConfig(_Base):
     solver: SolverConfig = Field(default_factory=SolverConfig)
     objective: ObjectiveWeights = Field(default_factory=ObjectiveWeights)
     max_iterations: int = 60
+    checkpoint_every: int = 5  # write an intermediate STEP file every this many iterations (0 = never)
+    ffd_shape: Optional[Tuple[int, int, int]] = (5, 5, 3)  # free-form cage points (length, span, height); None = off
+    chine_stations: int = 4
+    peak_norm: float = 8.0  # the peak term is the p-norm of sigma over the sector with this p
     output_dir: Path = Path("runs/latest")
 
     @property

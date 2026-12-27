@@ -142,8 +142,9 @@ def body_groups(patches, tol: float = 1e-7) -> np.ndarray:
 
 
 def tag_bodies(model, frame: BodyFrame) -> list:
-    """Guess "fuselage" / "wing" / "tail" for every patch from the shape of the
-    connected body it belongs to. A single-skin model comes out as all
+    """Guess "fuselage" / "wing" / "tail" / "store" for every patch from the shape of the
+    connected body it belongs to (the longest body is the fuselage, thin flat bodies are
+    wings or tailplanes, thin upright ones are fins, anything else is a store). A single-skin model comes out as all
     "fuselage"; give tags in the config for those."""
     patches = model.patches
     groups = np.asarray(model.bodies) if getattr(model, "bodies", None) is not None else body_groups(patches)
@@ -157,6 +158,8 @@ def tag_bodies(model, frame: BodyFrame) -> list:
     for g, d in size.items():
         if g == fus:
             tags[g] = "fuselage"
+        elif min(d[1], d[2]) > 0.25 * max(d[1], d[2]):  # not a thin surface: a store, rail or pod
+            tags[g] = "store"
         elif d[1] >= d[2]:  # wider than tall: a wing or tailplane
             tags[g] = "wing"
         else:
