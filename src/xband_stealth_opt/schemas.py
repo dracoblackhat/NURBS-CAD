@@ -100,6 +100,10 @@ class StealthDesignRules(_Base):
     lock_overall_dimensions: bool = True  # keep length, span and height (true to scale)
     max_move_mm: Optional[float] = None  # cap on how far any surface point may move; None = unlimited
     hold_volume: bool = True
+    volume_tolerance: float = 0.005  # enclosed volume may fall by at most this fraction
+    dimension_tolerance: float = 0.001  # overall length, span and height may change by at most this fraction
+    max_sweep_change_deg: float = 20.0  # how far an edge sweep may move from the original aircraft
+    alignment_free_sweep_deg: float = 70.0  # edges swept more than this (tips, chines) are not aligned
 
 
 class KeepInBox(_Base):
@@ -154,6 +158,9 @@ class ObjectiveWeights(_Base):
 class RunConfig(_Base):
     cad_file: Optional[Path] = None
     length_unit: Literal["mm", "cm", "m", "in"] = "mm"
+    nose_axis: str = "auto"  # model axis the nose points along, e.g. "+x" or "-z"; "auto" guesses
+    up_axis: str = "auto"
+    patch_tags: dict[int, str] = Field(default_factory=dict)  # face index -> "fuselage" / "wing" / "tail"
     sweep: FrequencySweepConfig = Field(default_factory=FrequencySweepConfig)
     sectors: List[ThreatSectorConfig] = Field(default_factory=lambda: [ThreatSectorConfig()])
     rules: StealthDesignRules = Field(default_factory=StealthDesignRules)

@@ -3,7 +3,8 @@
 A self-contained package under `src/xband_stealth_opt/` (Python 3.13, JAX in float64, OpenCascade). It imports
 STEP / IGES, computes monostatic and bistatic RCS over 8 to 12 GHz directly on the exact NURBS faces (no facets),
 and returns exact gradients with respect to the control points. Phase 1 (this section) is the CAD evaluator and the
-validated solver; the stealth parameterisation, constraints, aerodynamics and the optimiser follow in Phases 2 and 3.
+validated solver, Phase 2 the stealth design variables and geometric constraints; aerodynamics and the optimiser
+follow in Phase 3.
 
 ```bash
 uv venv --python 3.13 .venv && uv pip install --python .venv/bin/python -e ".[dev]"   # add ",cuda" on Linux + NVIDIA
@@ -39,7 +40,46 @@ value, grad, I = eng.value_and_grad(lambda I: (abs(I) ** 2).mean())      # grad:
 | `em/visibility.py` | Self-occlusion mask from a depth buffer per look direction |
 | `em/bounce.py` | Two-bounce term (geometrical optics then physical optics) with tube divergence from surface curvature |
 | `em/po_ptd_solver.py` | `solve_rcs`, `make_engine`, `range_profile` (HRRP) |
+| `cad/parameterization.py` | `DesignSpace`: named stealth variables (edge sweep, chine morph, tail cant, wing-root blend) plus a symmetric free-form cage, mapped onto the control points |
+| `cad/toy_aircraft.py` | Parametric fuselage + wing + twin fins from untrimmed NURBS patches |
+| `geometry/frame.py` | Body axes (nose, span, up) of any CAD orientation, body tagging |
+| `geometry/constraints.py` | Volume, overall dimensions, keep-in signed distances, planform alignment penalty, move budget, deviation map, symmetry |
 | `validation.py`, `cli.py` | Benchmarks and the `validate` / `analyze` commands |
+
+**Design variables and true-to-scale locks (Phase 2).**
+
+```python
+from xband_stealth_opt.cad.toy_aircraft import toy_aircraft
+from xband_stealth_opt.cad.parameterization import DesignSpace
+from xband_stealth_opt.geometry.constraints import GeometryModel, KeepInBox
+
+model = toy_aircraft()                       # or load_cad("aircraft.step")
+design = DesignSpace(model)                  # design.names, design.lower, design.upper
+theta = design.theta(wing_le_sweep=15.0, tail_cant=25.0, chine=0.6)
+x = design.apply(theta)                      # control points, differentiable in theta
+geom = GeometryModel(model, keep_in=[KeepInBox((0.05, 0, 0), (0.2, 0.05, 0.04), name="bay")])
+geom.constraints(x)                          # >= 0: volume, length / span / height, keep-ins
+geom.alignment_penalty(x)                    # planform edges against 45 deg +- 2 deg
+design.export_step(theta, "design.step")     # one watertight solid
+```
+
+| Variable | Move | What is held |
+|---|---|---|
+| `<wing>_le_sweep`, `<wing>_te_sweep` | chordwise-weighted shear of each lifting surface | span, height |
+| `<tail>_cant` | sideways shear of the fins | height and side-view area |
+| `chine_k`, `chine_angle` | fuselage station k from its section towards a chined wedge of the given included angle | width, crown, belly, height |
+| `<wing>_blend` | thickening of the wing root into the body | planform |
+| `ffd_*` | Bernstein cage over the whole aircraft, each point bounded by the move budget | outer cage faces locked along their normal |
+
+All of them are functions of (x, |y|, z) in body axes, so one half drives both and the aircraft stays symmetric to
+rounding error. Control points that coincide in the original (shared patch edges, poles, collapsed corners) are moved
+together, so no seam can open. By default (`StealthDesignRules`) overall length, span and height may change by at most
+0.1 %, enclosed volume may fall by at most 0.5 %, edge sweeps may move at most 20 deg from the original, and
+`max_move_mm` caps how far any point of the skin may travel. `GeometryModel.save_deviation_map` draws the skin
+coloured by its distance from the original. Limits worth knowing: bodies are tagged by connected body (a single-skin
+import is all "fuselage" until `patch_tags` says otherwise), the chine morph compares each fuselage section with an
+ellipse, the volume of overlapping bodies is the sum of the bodies, and the nose / up signs of an imported file are
+guessed unless `nose_axis` / `up_axis` are set.
 
 **How memory stays flat.** The scattered amplitude is a sum over the surface, so the engine streams the quadrature in
 tiles and keeps only the frequency x angle result. The gradient takes two passes: one to sum the amplitudes and

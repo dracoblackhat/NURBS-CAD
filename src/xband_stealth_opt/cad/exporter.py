@@ -29,7 +29,7 @@ from OCP.TopExp import TopExp, TopExp_Explorer
 from OCP.TopoDS import TopoDS, TopoDS_Face, TopoDS_Shape, TopoDS_Wire
 from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
 
-from .nurbs import CadModel, NurbsPatch, _count, _faces, _volume
+from .nurbs import CadModel, NurbsPatch, _count, _volume
 
 
 def _build_face(p: NurbsPatch, tol: float):
@@ -77,15 +77,17 @@ def build_shape(patches: Sequence[NurbsPatch], tol: float = 1e-6, make_solid: bo
     while exp.More():
         shells.append(TopoDS.Shell_s(exp.Current()))
         exp.Next()
-    if not shells:  # single closed face: sewing returns the face itself
+    # closed single faces (e.g. a periodic fuselage skin) are not put in a shell by the sewing
+    exp = TopExp_Explorer(sewn, TopAbs_FACE, TopAbs_SHELL)
+    while exp.More():
         from OCP.TopoDS import TopoDS_Shell
 
         bb, sh = BRep_Builder(), TopoDS_Shell()
         bb.MakeShell(sh)
-        for f in _faces(sewn):
-            bb.Add(sh, f)
+        bb.Add(sh, exp.Current())
         sh.Closed(True)
-        shells = [sh]
+        shells.append(sh)
+        exp.Next()
     ms = BRepBuilderAPI_MakeSolid()
     for sh in shells:
         ms.Add(sh)
@@ -114,21 +116,51 @@ def build_shape(patches: Sequence[NurbsPatch], tol: float = 1e-6, make_solid: bo
     return shape
 
 
+def fuse_solids(shape: TopoDS_Shape) -> TopoDS_Shape:
+    """Boolean union of the solids of a compound into one solid. Returns the
+    input unchanged when there is a single solid or the union is not a valid
+    closed solid (the compound of closed solids is still watertight)."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+    from OCP.TopAbs import TopAbs_SOLID
+
+    solids = []
+    exp = TopExp_Explorer(shape, TopAbs_SOLID)
+    while exp.More():
+        solids.append(exp.Current())
+        exp.Next()
+    if len(solids) < 2:
+        return shape
+    out = solids[0]
+    for s in solids[1:]:
+        op = BRepAlgoAPI_Fuse(out, s)
+        op.Build()
+        if not op.IsDone():
+            return shape
+        out = op.Shape()
+    if not is_watertight(out) or _volume(out) <= 0:
+        return shape
+    return out
+
+
 def export_step(
     model_or_patches,
     path: str,
     tol: float = 1e-6,
     schema: str = "AP214IS",
     require_watertight: bool = True,
+    fuse: bool = True,
 ) -> TopoDS_Shape:
     """Write NURBS patches (or a CadModel) to a STEP file as a closed solid.
 
     ``schema``: "AP214IS" (default, widest compatibility incl. nTop) or
     "AP242DIS". Raises if the result is not watertight and
-    ``require_watertight`` is set.
+    ``require_watertight`` is set. With ``fuse`` overlapping closed bodies
+    (fuselage, wing, tails built as separate shells) are united into one solid.
     """
     patches = model_or_patches.patches if isinstance(model_or_patches, CadModel) else model_or_patches
     shape = build_shape(patches, tol=tol)
+    if fuse:
+        shape = fuse_solids(shape)
     if require_watertight and not is_watertight(shape):
         raise RuntimeError("Rebuilt shape is not watertight; check shared boundary control points")
     write_step_shape(shape, path, schema=schema)

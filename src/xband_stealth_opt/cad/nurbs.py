@@ -205,6 +205,8 @@ class CadModel:
     patches: List[NurbsPatch]
     shape: Optional[TopoDS_Shape] = None  # original B-Rep (for reference)
     source: Optional[str] = None
+    tags: Optional[List[str]] = None  # per patch: "fuselage", "wing", "tail", ... (None = not tagged)
+    bodies: Optional[List[int]] = None  # per patch: index of the closed body it belongs to
 
 
 # --------------------------------------------------------------------------
@@ -296,7 +298,8 @@ def unpack_control_points(model_or_patches, x, layout, sync_shared: bool = True)
         groups = shared_control_point_groups(patches)
         new = sync_shared_control_points(new, groups)
     if is_model:
-        return CadModel(patches=new, shape=None, source=model_or_patches.source)
+        return CadModel(patches=new, shape=None, source=model_or_patches.source,
+                        tags=model_or_patches.tags, bodies=model_or_patches.bodies)
     return new
 
 

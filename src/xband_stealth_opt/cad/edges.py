@@ -102,10 +102,27 @@ def _boundary_curves(patches) -> List[_Curve]:
     return out
 
 
+_EVAL_JIT = None
+
+
+def _eval_jit():
+    global _EVAL_JIT
+    if _EVAL_JIT is None:
+        import jax
+
+        _EVAL_JIT = jax.jit(lambda x, w, tab, scale: eval_points(x, w, tab, scale))
+    return _EVAL_JIT
+
+
 def _eval(patches, layout, x, pid, uv, scale):
     tab = point_table(patches, layout, np.full(len(uv), pid), uv[:, 0], uv[:, 1])
-    g = eval_points(x, layout.weights, tab, scale)
-    return tab, np.asarray(g.r), np.asarray(g.n), np.asarray(g.ru), np.asarray(g.rv)
+    # evaluate on a padded copy (sizes rounded up to a power of two) so JAX compiles only a few shapes
+    n = len(uv)
+    m = 1 << max(int(np.ceil(np.log2(max(n, 1)))), 4)
+    idx = np.minimum(np.arange(m), n - 1)
+    pad = type(tab)(tab.iu[idx], tab.bu[:, idx], tab.iv[idx], tab.bv[:, idx], tab.sign[idx], tab.pid[idx])
+    g = _eval_jit()(x, layout.weights, pad, float(scale))
+    return tab, np.asarray(g.r)[:n], np.asarray(g.n)[:n], np.asarray(g.ru)[:n], np.asarray(g.rv)[:n]
 
 
 def build_edges(
