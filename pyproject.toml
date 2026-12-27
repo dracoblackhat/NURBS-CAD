@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "xband-stealth-opt"
+version = "0.1.0"
+description = "Differentiable X-band NURBS RCS solver (PO + PTD + shadowing + two-bounce) and aerodynamic CAD shape optimiser"
+requires-python = ">=3.13"
+dependencies = [
+    "cadquery-ocp>=7.8",   # OpenCascade bindings (OCP): exact NURBS / B-Rep, STEP / IGES
+    "cadquery>=2.5",
+    "jax>=0.6",            # float64 is switched on at import (xband_stealth_opt._config)
+    "numpy>=2.0",
+    "scipy>=1.14",         # SLSQP / L-BFGS-B, Bessel functions for the Mie reference
+    "pydantic>=2.7",
+    "typer>=0.12",
+    "pyyaml>=6",
+    "matplotlib>=3.9",     # polar plots and range profiles
+]
+
+[project.optional-dependencies]
+cuda = ["jax[cuda12]>=0.6"]      # Linux + NVIDIA; one worker process per GPU
+build123d = ["build123d>=0.9"]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+xband-stealth-opt = "xband_stealth_opt.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/xband_stealth_opt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/xband"]
+pythonpath = ["src"]
+markers = ["slow: long-running physics benchmarks"]
+
+[tool.ruff]
+line-length = 120
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E741", "E501"]
