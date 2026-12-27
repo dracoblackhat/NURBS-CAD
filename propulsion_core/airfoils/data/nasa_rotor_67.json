@@ -1,0 +1,348 @@
+{
+ "id": "nasa_rotor_67",
+ "name": "NASA Rotor 67",
+ "kind": "fan_rotor",
+ "application": "Low-aspect-ratio transonic fan rotor (first stage of a two-stage fan); laser-anemometer data set",
+ "blade_family": "mca",
+ "design": {
+  "blades": {
+   "value": 22,
+   "unit": "",
+   "source": "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989",
+   "checked": false
+  },
+  "aspect_ratio": {
+   "value": 1.56,
+   "unit": "",
+   "source": "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "checked": true
+  },
+  "hub_tip_ratio": {
+   "value": 0.375,
+   "unit": "",
+   "source": "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "checked": true
+  },
+  "mass_flow": {
+   "value": 33.248,
+   "unit": "kg/s",
+   "source": "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "checked": true
+  },
+  "tip_speed": {
+   "value": 428.896,
+   "unit": "m/s",
+   "source": "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "checked": true
+  },
+  "speed": {
+   "value": 16042.8,
+   "unit": "rpm",
+   "source": "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "checked": true
+  },
+  "rotor_pressure_ratio": {
+   "value": 1.629,
+   "unit": "",
+   "source": "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "checked": true
+  },
+  "tip_relative_mach": {
+   "value": 1.38,
+   "unit": "",
+   "source": "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989",
+   "checked": true
+  },
+  "tip_radius_inlet": {
+   "value": 0.2553,
+   "unit": "m",
+   "source": "from tip speed and rotational speed in Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "checked": true
+  },
+  "tip_solidity": {
+   "value": 1.29,
+   "unit": "",
+   "source": "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "checked": true
+  },
+  "tip_clearance": {
+   "value": 1.0,
+   "unit": "mm",
+   "source": "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989",
+   "checked": false
+  }
+ },
+ "benchmarks": [
+  {
+   "name": "design speed, near peak efficiency",
+   "conditions": {
+    "speed_fraction": 1.0
+   },
+   "results": {
+    "mass_flow": {
+     "value": 34.57,
+     "unit": "kg/s",
+     "source": "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989",
+     "checked": false
+    },
+    "choke_mass_flow": {
+     "value": 34.96,
+     "unit": "kg/s",
+     "source": "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989",
+     "checked": false
+    },
+    "pressure_ratio": {
+     "value": 1.642,
+     "unit": "",
+     "source": "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989",
+     "checked": false
+    },
+    "adiabatic_efficiency": {
+     "value": 0.93,
+     "unit": "",
+     "source": "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989",
+     "checked": false
+    }
+   },
+   "note": "Blade-to-blade laser anemometer surveys at near peak efficiency and near stall are tabulated in TP-2879."
+  }
+ ],
+ "references": [
+  "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+  "Strazisar, A. J., Wood, J. R., Hathaway, M. D. and Suder, K. L., Laser Anemometer Measurements in a Transonic Axial-Flow Fan Rotor, NASA TP-2879, 1989"
+ ],
+ "notes": "Tested without inlet guide vanes or stator for the laser measurements.",
+ "recipe": {
+  "type": "rotor",
+  "gamma": 1.4,
+  "efficiency": 0.92
+ },
+ "rows": {
+  "rotor": {
+   "provenance": "published",
+   "source": "Urasek, D. C., Gorrell, W. T. and Cunnan, W. S., Performance of Two-Stage Fan Having Low-Aspect-Ratio First-Stage Rotor Blading, NASA TP-1493, 1979",
+   "table": "III(a)",
+   "blades": 22,
+   "units": {
+    "length": "cm",
+    "angle": "deg"
+   },
+   "quality_note": "Transcribed from the page image of the NTRS scan of the report (Table III, blade geometry). check_table() cross-checks camber against the blade angles and solidity against chord, radius and blade count.",
+   "notes": [],
+   "corrections": [],
+   "stations": [
+    {
+     "span_from_tip_pct": 0.0,
+     "r_in": 25.53,
+     "r_out": 24.773,
+     "kappa_in": 66.61,
+     "kappa_tc": 64.83,
+     "kappa_out": 54.06,
+     "t_le": 0.033,
+     "t_max": 0.269,
+     "t_te": 0.033,
+     "chord": 9.264,
+     "stagger": 63.86,
+     "camber": 12.55,
+     "solidity": 1.29,
+     "phiss": 4.26
+    },
+    {
+     "span_from_tip_pct": 5.0,
+     "r_in": 24.88,
+     "r_out": 24.125,
+     "kappa_in": 64.56,
+     "kappa_tc": 62.39,
+     "kappa_out": 53.15,
+     "t_le": 0.033,
+     "t_max": 0.272,
+     "t_te": 0.034,
+     "chord": 9.283,
+     "stagger": 61.59,
+     "camber": 11.41,
+     "solidity": 1.327,
+     "phiss": 4.69
+    },
+    {
+     "span_from_tip_pct": 10.0,
+     "r_in": 24.178,
+     "r_out": 23.478,
+     "kappa_in": 62.83,
+     "kappa_tc": 60.14,
+     "kappa_out": 52.5,
+     "t_le": 0.034,
+     "t_max": 0.279,
+     "t_te": 0.035,
+     "chord": 9.285,
+     "stagger": 59.63,
+     "camber": 10.34,
+     "solidity": 1.364,
+     "phiss": 5.21
+    },
+    {
+     "span_from_tip_pct": 20.0,
+     "r_in": 22.753,
+     "r_out": 22.184,
+     "kappa_in": 60.85,
+     "kappa_tc": 56.86,
+     "kappa_out": 51.6,
+     "t_le": 0.038,
+     "t_max": 0.309,
+     "t_te": 0.039,
+     "chord": 9.279,
+     "stagger": 56.94,
+     "camber": 9.25,
+     "solidity": 1.446,
+     "phiss": 6.39
+    },
+    {
+     "span_from_tip_pct": 30.0,
+     "r_in": 21.294,
+     "r_out": 20.889,
+     "kappa_in": 59.01,
+     "kappa_tc": 53.98,
+     "kappa_out": 48.25,
+     "t_le": 0.044,
+     "t_max": 0.36,
+     "t_te": 0.046,
+     "chord": 9.27,
+     "stagger": 54.01,
+     "camber": 10.76,
+     "solidity": 1.539,
+     "phiss": 7.07
+    },
+    {
+     "span_from_tip_pct": 40.0,
+     "r_in": 19.81,
+     "r_out": 19.595,
+     "kappa_in": 56.81,
+     "kappa_tc": 50.88,
+     "kappa_out": 43.24,
+     "t_le": 0.05,
+     "t_max": 0.423,
+     "t_te": 0.053,
+     "chord": 9.263,
+     "stagger": 50.35,
+     "camber": 13.57,
+     "solidity": 1.646,
+     "phiss": 7.82
+    },
+    {
+     "span_from_tip_pct": 50.0,
+     "r_in": 18.291,
+     "r_out": 18.301,
+     "kappa_in": 54.27,
+     "kappa_tc": 47.4,
+     "kappa_out": 36.7,
+     "t_le": 0.057,
+     "t_max": 0.496,
+     "t_te": 0.061,
+     "chord": 9.26,
+     "stagger": 45.84,
+     "camber": 17.57,
+     "solidity": 1.772,
+     "phiss": 8.86
+    },
+    {
+     "span_from_tip_pct": 60.0,
+     "r_in": 16.723,
+     "r_out": 17.006,
+     "kappa_in": 51.4,
+     "kappa_tc": 43.47,
+     "kappa_out": 29.05,
+     "t_le": 0.067,
+     "t_max": 0.574,
+     "t_te": 0.07,
+     "chord": 9.264,
+     "stagger": 40.45,
+     "camber": 22.35,
+     "solidity": 1.923,
+     "phiss": 10.02
+    },
+    {
+     "span_from_tip_pct": 70.0,
+     "r_in": 15.081,
+     "r_out": 15.712,
+     "kappa_in": 47.44,
+     "kappa_tc": 39.04,
+     "kappa_out": 19.53,
+     "t_le": 0.075,
+     "t_max": 0.653,
+     "t_te": 0.078,
+     "chord": 9.276,
+     "stagger": 33.65,
+     "camber": 27.92,
+     "solidity": 2.11,
+     "phiss": 11.67
+    },
+    {
+     "span_from_tip_pct": 80.0,
+     "r_in": 13.349,
+     "r_out": 14.418,
+     "kappa_in": 43.79,
+     "kappa_tc": 34.97,
+     "kappa_out": 7.6,
+     "t_le": 0.082,
+     "t_max": 0.725,
+     "t_te": 0.084,
+     "chord": 9.31,
+     "stagger": 25.98,
+     "camber": 36.19,
+     "solidity": 2.348,
+     "phiss": 12.27
+    },
+    {
+     "span_from_tip_pct": 90.0,
+     "r_in": 11.493,
+     "r_out": 13.123,
+     "kappa_in": 41.4,
+     "kappa_tc": 31.81,
+     "kappa_out": -6.39,
+     "t_le": 0.089,
+     "t_max": 0.781,
+     "t_te": 0.088,
+     "chord": 9.385,
+     "stagger": 18.02,
+     "camber": 47.79,
+     "solidity": 2.67,
+     "phiss": 10.94
+    },
+    {
+     "span_from_tip_pct": 95.0,
+     "r_in": 10.503,
+     "r_out": 12.476,
+     "kappa_in": 40.3,
+     "kappa_tc": 30.59,
+     "kappa_out": -13.82,
+     "t_le": 0.091,
+     "t_max": 0.8,
+     "t_te": 0.09,
+     "chord": 9.448,
+     "stagger": 14.02,
+     "camber": 54.12,
+     "solidity": 2.879,
+     "phiss": 9.85
+    },
+    {
+     "span_from_tip_pct": 100.0,
+     "r_in": 9.583,
+     "r_out": 11.829,
+     "kappa_in": 39.35,
+     "kappa_tc": 29.6,
+     "kappa_out": -21.38,
+     "t_le": 0.092,
+     "t_max": 0.814,
+     "t_te": 0.092,
+     "chord": 9.522,
+     "stagger": 10.06,
+     "camber": 60.74,
+     "solidity": 3.114,
+     "phiss": 8.69
+    }
+   ]
+  }
+ },
+ "cascade": null,
+ "flowpath": null,
+ "surrogate": null
+}

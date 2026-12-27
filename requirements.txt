@@ -2,3 +2,11 @@ cadquery>=2.4        # provides OCP (OpenCascade bindings)
 numpy
 geomdl               # optional: NurbsPatch.to_geomdl()
 pytest
+
+# propulsion_core (engine design module)
+jax
+scipy
+fastapi
+uvicorn
+pydantic>=2
+httpx                # API tests

@@ -1,0 +1,101 @@
+{
+ "id": "ge_e3_fan",
+ "name": "NASA/GE E3 fan and quarter-stage booster",
+ "kind": "fan_rotor",
+ "application": "High-bypass fan of the Energy Efficient Engine",
+ "blade_family": "mca",
+ "design": {
+  "bypass_pressure_ratio": {
+   "value": 1.65,
+   "unit": "",
+   "source": "Cline, S. J. et al., Energy Efficient Engine Fan and Quarter-Stage Component Performance Report, NASA CR-168070, 1982",
+   "checked": true
+  },
+  "core_pressure_ratio": {
+   "value": 1.67,
+   "unit": "",
+   "source": "Cline, S. J. et al., Energy Efficient Engine Fan and Quarter-Stage Component Performance Report, NASA CR-168070, 1982",
+   "checked": true
+  },
+  "bypass_ratio": {
+   "value": 6.8,
+   "unit": "",
+   "source": "Cline, S. J. et al., Energy Efficient Engine Fan and Quarter-Stage Component Performance Report, NASA CR-168070, 1982",
+   "checked": true
+  },
+  "mass_flow": {
+   "value": 643.7,
+   "unit": "kg/s (corrected)",
+   "source": "Cline, S. J. et al., Energy Efficient Engine Fan and Quarter-Stage Component Performance Report, NASA CR-168070, 1982",
+   "checked": true
+  },
+  "tip_speed": {
+   "value": 411.5,
+   "unit": "m/s (corrected)",
+   "source": "Cline, S. J. et al., Energy Efficient Engine Fan and Quarter-Stage Component Performance Report, NASA CR-168070, 1982",
+   "checked": true
+  },
+  "hub_tip_ratio": {
+   "value": 0.342,
+   "unit": "",
+   "source": "Cline, S. J. et al., Energy Efficient Engine Fan and Quarter-Stage Component Performance Report, NASA CR-168070, 1982",
+   "checked": true
+  },
+  "blades": {
+   "value": 32,
+   "unit": "",
+   "source": "Cline, S. J. et al., Energy Efficient Engine Fan and Quarter-Stage Component Performance Report, NASA CR-168070, 1982",
+   "checked": false
+  },
+  "rotor_pressure_ratio": {
+   "value": 1.65,
+   "unit": "",
+   "source": "Cline, S. J. et al., Energy Efficient Engine Fan and Quarter-Stage Component Performance Report, NASA CR-168070, 1982",
+   "checked": true
+  }
+ },
+ "benchmarks": [
+  {
+   "name": "maximum climb",
+   "conditions": {},
+   "results": {
+    "bypass_efficiency_goal": {
+     "value": 0.879,
+     "unit": "",
+     "source": "Cline, S. J. et al., Energy Efficient Engine Fan and Quarter-Stage Component Performance Report, NASA CR-168070, 1982",
+     "checked": true
+    },
+    "bypass_efficiency_test_goal": {
+     "value": 0.869,
+     "unit": "",
+     "source": "Cline, S. J. et al., Energy Efficient Engine Fan and Quarter-Stage Component Performance Report, NASA CR-168070, 1982",
+     "checked": true
+    }
+   },
+   "note": ""
+  }
+ ],
+ "references": [
+  "Cline, S. J. et al., Energy Efficient Engine Fan and Quarter-Stage Component Performance Report, NASA CR-168070, 1982"
+ ],
+ "notes": "About 22 % of the flow supercharges the core through the quarter stage.",
+ "recipe": {
+  "type": "rotor",
+  "gamma": 1.4,
+  "efficiency": 0.88
+ },
+ "flowpath": {
+  "component": "fan",
+  "stages": 1,
+  "engine": {
+   "fan_stages": 1,
+   "fpr": 1.65,
+   "bpr1": 6.8
+  },
+  "blade_counts": null,
+  "note": "Stage count preset. Blade and vane counts per row are in the cited report and were not transcribed. The quarter-stage booster is not modelled as its own row."
+ },
+ "rows": {},
+ "cascade": null,
+ "surrogate": null
+}

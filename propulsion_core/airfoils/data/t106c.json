@@ -1,0 +1,122 @@
+{
+ "id": "t106c",
+ "name": "T106C high-lift low-pressure turbine cascade",
+ "kind": "turbine_cascade",
+ "application": "T106 profile at increased pitch (high lift); separation bubble and transition test case (VKI)",
+ "blade_family": "turbine",
+ "design": {
+  "chord": {
+   "value": 93.01,
+   "unit": "mm",
+   "source": "T106C set-up of the high-order CFD workshop cases as given in arXiv:2204.02191 (geometry from VKI, T. Arts)",
+   "checked": true
+  },
+  "axial_chord": {
+   "value": 79.9,
+   "unit": "mm",
+   "source": "T106C set-up of the high-order CFD workshop cases as given in arXiv:2204.02191 (geometry from VKI, T. Arts)",
+   "checked": true
+  },
+  "pitch": {
+   "value": 88.36,
+   "unit": "mm",
+   "source": "T106C set-up of the high-order CFD workshop cases as given in arXiv:2204.02191 (geometry from VKI, T. Arts)",
+   "checked": true
+  },
+  "pitch_to_chord": {
+   "value": 0.95,
+   "unit": "",
+   "source": "T106C set-up of the high-order CFD workshop cases as given in arXiv:2204.02191 (geometry from VKI, T. Arts)",
+   "checked": true
+  },
+  "stagger": {
+   "value": 30.71,
+   "unit": "deg from axial",
+   "source": "International Workshop on High-Order CFD Methods, case CS2, DNS/LES of the T106A and T106C cascades (cx = c cos 30.71)",
+   "checked": true
+  },
+  "inlet_angle": {
+   "value": 32.7,
+   "unit": "deg",
+   "source": "T106C set-up of the high-order CFD workshop cases as given in arXiv:2204.02191 (geometry from VKI, T. Arts)",
+   "checked": true
+  },
+  "exit_angle": {
+   "value": 63.2,
+   "unit": "deg",
+   "source": "same profile as T106A; not read for T106C",
+   "checked": false
+  },
+  "exit_mach": {
+   "value": 0.65,
+   "unit": "isentropic",
+   "source": "T106C set-up of the high-order CFD workshop cases as given in arXiv:2204.02191 (geometry from VKI, T. Arts)",
+   "checked": true
+  },
+  "exit_reynolds": {
+   "value": 80000,
+   "unit": "",
+   "source": "T106C set-up of the high-order CFD workshop cases as given in arXiv:2204.02191 (geometry from VKI, T. Arts)",
+   "checked": true
+  }
+ },
+ "benchmarks": [
+  {
+   "name": "HOW CS2 T106C",
+   "conditions": {
+    "exit_mach_isentropic": {
+     "value": 0.65,
+     "unit": "",
+     "source": "International Workshop on High-Order CFD Methods, case CS2, DNS/LES of the T106A and T106C cascades",
+     "checked": true
+    },
+    "exit_reynolds": {
+     "value": 80000,
+     "unit": "",
+     "source": "International Workshop on High-Order CFD Methods, case CS2, DNS/LES of the T106A and T106C cascades",
+     "checked": true
+    },
+    "inlet_angle": {
+     "value": 32.7,
+     "unit": "deg",
+     "source": "International Workshop on High-Order CFD Methods, case CS2, DNS/LES of the T106A and T106C cascades",
+     "checked": true
+    }
+   },
+   "results": {},
+   "note": "Blade pressure and wake traverses at 0.465 axial chords behind the trailing edge; data from VKI (T. Arts)."
+  }
+ ],
+ "references": [
+  "T106C set-up of the high-order CFD workshop cases as given in arXiv:2204.02191 (geometry from VKI, T. Arts)",
+  "International Workshop on High-Order CFD Methods, case CS2, DNS/LES of the T106A and T106C cascades"
+ ],
+ "notes": "Same profile as T106A at pitch/chord 0.95.",
+ "recipe": {
+  "type": "cascade"
+ },
+ "cascade": {
+  "pitch_to_chord": 0.95,
+  "exit_mach_design": 0.65,
+  "envelope": {
+   "exit_mach_isentropic": [
+    0.65,
+    0.65
+   ],
+   "exit_reynolds": [
+    80000.0,
+    250000.0
+   ],
+   "checked": false,
+   "note": "Range of the published test campaigns; end points quoted from the literature, confirm against the reference."
+  },
+  "coordinates": {
+   "provenance": "not_included",
+   "points": null,
+   "note": "The measured profile is not bundled. Put the published (x, y) table in a file and attach it with attach_coordinates(entry_id, path); until then the parametric stand-in from reconstruct() is used."
+  }
+ },
+ "rows": {},
+ "flowpath": null,
+ "surrogate": null
+}
