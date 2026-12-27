@@ -296,3 +296,34 @@ def test_reskin_multi_face_cad_cli_and_load_cad(tmp_path, capsys):
     skinned = load_cad(str(src), reskin=True)
     assert len(skinned.patches) == 1
     assert mi.main([str(tmp_path / "missing.step")]) == 2
+
+
+def test_split_mesh_cuts_exactly_on_the_plane():
+    V, F = ellipsoid((300, 100, 60), 48, 24)
+    area = mi._tri_areas(V, F).sum()
+    V2, lo, hi = mi.split_mesh(V, F, (50.0, 0, 0), (1, 0, 0))
+    assert np.allclose(V2[: len(V)], V)  # original indices stay valid
+    assert V2[np.unique(lo)][:, 0].max() <= 50 + 1e-6 and V2[np.unique(hi)][:, 0].min() >= 50 - 1e-6
+    assert np.isclose(mi._tri_areas(V2, lo).sum() + mi._tri_areas(V2, hi).sum(), area, rtol=1e-9)
+
+
+def test_parts_fit_wing_and_body_with_their_own_axes():
+    """A body with a wing through it: cut the wings off and loft each along its own span."""
+    Vb, Fb = ellipsoid((600, 80, 80), 64, 32)
+    Vw, Fw = ellipsoid((120, 500, 12), 64, 32)  # thin wing along y
+    V = np.concatenate([Vb, Vw])
+    F = np.concatenate([Fb, Fw + len(Vb)])
+    Fwing = Fw + len(Vb)
+    V, left, rest = mi.split_mesh(V, Fwing, (0, -80.0, 0), (0, 1, 0))
+    V, _, right = mi.split_mesh(V, rest, (0, 80.0, 0), (0, 1, 0))
+    parts = [
+        {"name": "body", "faces": Fb, "axis": "x"},
+        {"name": "wing_right", "faces": right, "axis": "y"},
+        {"name": "wing_left", "faces": left, "axis": "y"},
+    ]
+    patches, rep = mi.fit_mesh(V, F, parts=parts, tol_rel=1e-3)
+    assert rep.mode == "parts" and [p["name"] for p in rep.patches] == ["body", "wing_right", "wing_left"]
+    assert abs(abs(rep.patches[1]["axis"][1]) - 1) < 1e-9  # wing lofted along its span
+    assert all(p["surface_rms"] < 3.0 for p in rep.patches)  # mm, on a 1.2 m model
+    _, ok = mi.build_solids(patches)
+    assert ok

@@ -45,7 +45,7 @@ import json
 import os
 import struct
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -60,6 +60,7 @@ __all__ = [
     "fit_mesh",
     "build_solids",
     "glb_to_step",
+    "split_mesh",
     "tessellate_shape",
     "reskin_shape",
     "cad_to_skin",
@@ -309,8 +310,9 @@ def read_gltf(
 # --------------------------------------------------------------------------
 
 
-def _clean_mesh(V: np.ndarray, F: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float]:
-    """Weld coincident vertices, drop degenerate triangles. Returns V, F, bbox diagonal."""
+def _clean_mesh(V: np.ndarray, F: np.ndarray, return_keep: bool = False):
+    """Weld coincident vertices, drop degenerate triangles. Returns V, F, bbox
+    diagonal (and, with ``return_keep``, the mask of triangles that were kept)."""
     diag = float(np.linalg.norm(V.max(0) - V.min(0)))
     if not diag > 0:
         raise MeshImportError("mesh has zero size")
@@ -322,6 +324,8 @@ def _clean_mesh(V: np.ndarray, F: np.ndarray) -> Tuple[np.ndarray, np.ndarray, f
     keep = area > (diag * 1e-9) ** 2
     if not keep.any():
         raise MeshImportError("mesh has no triangles with non-zero area")
+    if return_keep:
+        return V, F[keep], diag, keep
     return V, F[keep], diag
 
 
@@ -340,6 +344,52 @@ def _components(n_vert: int, F: np.ndarray) -> np.ndarray:
     g = coo_matrix((np.ones(len(i), dtype=np.int8), (i, j)), shape=(n_vert, n_vert))
     _, lab = connected_components(g, directed=False)
     return lab[F[:, 0]]
+
+
+def split_mesh(V: np.ndarray, F: np.ndarray, point, normal):
+    """Cut a mesh by the plane through ``point`` with ``normal``.
+
+    Triangles crossing the plane are split exactly on it. Returns ``(V2,
+    F_below, F_above)``: ``V2`` is ``V`` with the new cut vertices appended (so
+    existing indices stay valid), ``F_above`` lies on the side the normal
+    points to. The cut is left open; the fitter closes each part smoothly.
+    """
+    V = np.asarray(V, dtype=float).reshape(-1, 3)
+    F = np.asarray(F, dtype=np.int64).reshape(-1, 3)
+    n = np.asarray(normal, dtype=float)
+    n = n / np.linalg.norm(n)
+    s = (V - np.asarray(point, dtype=float)) @ n
+    eps = 1e-9 * max(float(np.ptp(V, axis=0).max()), 1.0)
+    s = np.where(np.abs(s) < eps, 0.0, s)
+    sf = s[F]
+    above, below = (sf >= 0).all(1), (sf <= 0).all(1)
+    lo, hi = [F[below & ~above]], [F[above]]
+    X = F[~above & ~below]
+    if len(X):
+        sx = s[X]
+        # rotate each triangle so vertex 0 is the one alone on its side
+        pos = sx > 0
+        lone_pos = pos.sum(1) == 1
+        # (a vertex exactly on the plane counts with the two-vertex side)
+        lone = np.where(lone_pos[:, None], pos, sx < 0)
+        ok = lone.sum(1) == 1
+        X, sx, lone, lone_pos = X[ok], sx[ok], lone[ok], lone_pos[ok]
+        k = np.argmax(lone, axis=1)
+        r = np.arange(len(X))
+        i0, i1, i2 = X[r, k], X[r, (k + 1) % 3], X[r, (k + 2) % 3]
+        t1 = (s[i0] / (s[i0] - s[i1]))[:, None]
+        t2 = (s[i0] / (s[i0] - s[i2]))[:, None]
+        P1 = V[i0] + t1 * (V[i1] - V[i0])
+        P2 = V[i0] + t2 * (V[i2] - V[i0])
+        j1 = len(V) + np.arange(len(X))
+        j2 = j1 + len(X)
+        V = np.concatenate([V, P1, P2])
+        tip = np.stack([i0, j1, j2], axis=1)
+        quad = np.concatenate([np.stack([j1, i1, i2], axis=1), np.stack([j1, i2, j2], axis=1)])
+        qmask = np.concatenate([lone_pos, lone_pos])
+        hi += [tip[lone_pos], quad[~qmask]]
+        lo += [tip[~lone_pos], quad[qmask]]
+    return V, np.concatenate(lo), np.concatenate(hi)
 
 
 def _sample_mesh(V, F, n: int, rng, return_tri: bool = False):
@@ -886,12 +936,19 @@ def _occ_points(patch, n_u=120, n_v=120) -> np.ndarray:
     return out.reshape(-1, 3)
 
 
-def fit_mesh(V: np.ndarray, F: np.ndarray, options: Optional[FitOptions] = None, **kw):
+def fit_mesh(V: np.ndarray, F: np.ndarray, options: Optional[FitOptions] = None, parts=None, **kw):
     """Fit smooth NURBS patches to a triangle mesh.
 
     Returns ``(patches, report)``; ``patches`` is a list of
     :class:`cad_io.NurbsPatch` ready for :func:`cad_io.export_step`.
     Keyword arguments override fields of ``options``.
+
+    ``parts``: optional explicit bodies instead of the automatic ones; a list
+    of ``(triangles, axis)`` or ``{"faces": triangles, "axis": axis, "name":
+    str}`` where ``triangles`` is an (n, 3) index array into ``V`` and ``axis``
+    is "auto", "x", "y", "z" or a vector. Use it with :func:`split_mesh` to
+    give wings, fins and the fuselage of an aircraft their own skins, each
+    lofted along its own span.
     """
     opt = options or FitOptions()
     if kw:
@@ -902,7 +959,18 @@ def fit_mesh(V: np.ndarray, F: np.ndarray, options: Optional[FitOptions] = None,
         raise MeshImportError("degree must be between 1 and 5")
     V = np.asarray(V, dtype=float).reshape(-1, 3)
     F = np.asarray(F, dtype=np.int64).reshape(-1, 3)
-    V, F, diag = _clean_mesh(V, F)
+    part_list = None
+    if parts is not None:
+        part_list = [p if isinstance(p, dict) else {"faces": p[0], "axis": p[1]} for p in parts]
+        if not part_list:
+            raise MeshImportError("parts is empty")
+        sizes = [len(np.asarray(p["faces"]).reshape(-1, 3)) for p in part_list]
+        F = np.concatenate([np.asarray(p["faces"], dtype=np.int64).reshape(-1, 3) for p in part_list])
+        part_id = np.repeat(np.arange(len(part_list)), sizes)
+        V, F, diag, kept = _clean_mesh(V, F, True)
+        part_id = part_id[kept]
+    else:
+        V, F, diag = _clean_mesh(V, F)
     rng = np.random.default_rng(opt.seed)
     tol = float(opt.tol_rel) * diag
     rep = FitReport(n_vertices=len(V), n_triangles=len(F), diagonal=diag, mode=opt.mode, tol=tol,
@@ -913,7 +981,15 @@ def fit_mesh(V: np.ndarray, F: np.ndarray, options: Optional[FitOptions] = None,
     rep.n_components = len(ids)
     area = _tri_areas(V, F)
     bodies = [F]
-    if opt.mode == "components" and len(ids) > 1:
+    axes = [opt.axis]
+    if part_list is not None:
+        bodies = [F[part_id == k] for k in range(len(part_list))]
+        axes = [p.get("axis", opt.axis) for p in part_list]
+        keep = [k for k, Fb in enumerate(bodies) if len(Fb)]
+        bodies, axes = [bodies[k] for k in keep], [axes[k] for k in keep]
+        part_list = [part_list[k] for k in keep]
+        rep.mode = "parts"
+    elif opt.mode == "components" and len(ids) > 1:
         a = np.bincount(inv, weights=area)
         order = np.argsort(-a)
         keep = [k for k in order if a[k] >= opt.min_component_frac * a.sum()][: int(opt.max_components)]
@@ -931,7 +1007,10 @@ def fit_mesh(V: np.ndarray, F: np.ndarray, options: Optional[FitOptions] = None,
     patches, dense, misses, dists, fitted = [], [], [], [], []
     for bi, Fb in enumerate(bodies):
         try:
-            patch, pts, info, dist = _fit_body(V, Fb, opt, tol, bi, rng)
+            body_opt = opt if bi >= len(axes) or axes[bi] is opt.axis else replace(opt, axis=axes[bi])
+            patch, pts, info, dist = _fit_body(V, Fb, body_opt, tol, bi, rng)
+            if part_list is not None and part_list[bi].get("name"):
+                info["name"] = str(part_list[bi]["name"])
         except MeshImportError as ex:
             if len(bodies) == 1:
                 raise
@@ -957,6 +1036,10 @@ def fit_mesh(V: np.ndarray, F: np.ndarray, options: Optional[FitOptions] = None,
     n_eval = 120 if len(patches) <= 4 else 64
     P = np.concatenate([_occ_points(p, n_eval, n_eval) for p in patches])
     d_s = dists[0](P) if len(dists) == 1 else _MeshDistance(V, np.concatenate(fitted), rng)(P)
+    if len(patches) > 1:  # per-patch deviation from its own body
+        for info, d_i in zip(rep.patches, np.split(d_s, len(patches))):
+            info["surface_rms"] = float(np.sqrt(np.mean(d_i**2)))
+            info["surface_max"] = float(d_i.max())
     rep.surface_rms = float(np.sqrt(np.mean(d_s**2)))
     rep.surface_p95 = float(np.percentile(d_s, 95))
     rep.surface_max = float(d_s.max())

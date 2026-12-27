@@ -203,6 +203,19 @@ print(report.format())
   patches, report = cad_to_skin("airframe.step", "airframe_skin.step", mode="components")
   model = load_cad("airframe.step", reskin={"mode": "envelope"})
   ```
+* **Aircraft and other branched shapes**: one envelope around a whole airframe webs between wing tips and fin. Give each part its own skin and loft axis instead with `fit_mesh(V, F, parts=[...])`; `split_mesh` cuts a connected body (e.g. wings off the fuselage) exactly on a plane. Each part reports its own deviation.
+
+  ```python
+  from cem_shape_opt import mesh_import as mi
+  V, F = mi.tessellate_shape(read_shape("airframe.step"))
+  V, rest, wing_r = mi.split_mesh(V, F, (1080, 0, 0), (1, 0, 0))      # x > 1080 mm
+  V, wing_l, body = mi.split_mesh(V, rest, (-1080, 0, 0), (1, 0, 0))
+  patches, report = mi.fit_mesh(V, F, parts=[
+      {"name": "fuselage", "faces": body, "axis": "z"},
+      {"name": "wing_right", "faces": wing_r, "axis": "x"},              # lofted root to tip
+      {"name": "wing_left", "faces": wing_l, "axis": "x"},
+  ])
+  ```
 * Tests: `pytest -q tests/test_mesh_import.py`.
 
 # Browser app (`webapp/`)
