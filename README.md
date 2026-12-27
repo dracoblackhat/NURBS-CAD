@@ -110,6 +110,17 @@ design choice, not a scheduled valve), constant gas properties per section, no t
 or bleed flows (TSFC and bypass ratio come out optimistic for hot cycles), blade shapes are
 mean-line representative rather than designed aerofoils.
 
+### propulsion_core turbine blade limit and LN2 pre-cooler
+
+Turbine blades (HPT and LPT) are single crystal (CMSX-4). The cycle checks the blade
+metal temperature `T_gas,rel - phi_cool*(T_gas,rel - Tt3)` against `t_metal_max`
+(1373 K) and the compressor delivery temperature against `tt3_max` (1000 K). When
+either is exceeded an LN2 pre-cooler ahead of the fan switches on by itself and
+lowers Tt2 by exactly the amount needed; outputs `dt_precool`, `ln2_flow`,
+`ln2_per_fuel`, `t_blade`. `EngineSpec` fields: `blade_metal_limit_k`,
+`cooling_effectiveness`, `precooler` (`auto` or `off`). The optimisers search with
+the pre-cooler frozen at the starting design.
+
 ### propulsion_core CAD generator (`cad_ocp.py`)
 
 `build_parts(geometry, blades="all"|"faces"|"none", airfoil="naca"|"dca", fillets=True)` returns closed B-Rep solids (mm, x = engine axis):

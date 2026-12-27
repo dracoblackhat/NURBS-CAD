@@ -83,6 +83,11 @@ def _badges(spec: EngineSpec, cyc: dict, geom: dict) -> list[dict]:
     out.append(dict(key="tit", label="TIT", level=_level(tit, TIT_COOLED, TIT_FILM), value=tit, limit=TIT_FILM,
                     text=f"{tit:.0f} K, " + ("uncooled blades" if tit <= TIT_COOLED else
                                              "internal cooling" if tit <= TIT_FILM else "film cooling needed")))
+    tb, tlim, dtp = cyc["t_blade"], spec.blade_metal_limit_k, cyc["dt_precool"]
+    out.append(dict(key="blade_metal", label="Blade metal (single crystal)",
+                    level="bad" if tb > tlim + 1.0 else "warn" if dtp > 0.5 else "ok", value=tb, limit=tlim,
+                    text=f"{tb:.0f} K of {tlim:.0f}" + (f", LN2 pre-cooler -{dtp:.0f} K at {cyc['ln2_flow']:.1f} kg/s"
+                                                        if dtp > 0.5 else ", pre-cooler idle")))
     if "vabi_backflow" in cyc:
         b, m6 = cyc["vabi_backflow"], cyc["m6"]
         level = "bad" if b >= 1.0 or cyc["vabi_choke"] >= 1.0 else "warn" if (b > 0.95 or m6 > 0.8 or m6 < 0.15) else "ok"

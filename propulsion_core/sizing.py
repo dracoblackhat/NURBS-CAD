@@ -35,7 +35,7 @@ SIZING_DEFAULTS = dict(
     # guardrails
     psi_warn=0.45,
     tip_speed_limit=dict(fan=("Ti-6Al-4V", 490.0), hpc=("Ti-6Al-4V / Inconel 718", 500.0),
-                         hpt=("CMSX-4", 520.0), lpt=("Inconel 718", 430.0)),
+                         hpt=("CMSX-4", 520.0), lpt=("CMSX-4", 430.0)),
 )
 
 

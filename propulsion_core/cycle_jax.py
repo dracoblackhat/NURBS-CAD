@@ -22,6 +22,13 @@ Stations: 0 free stream, 2 fan face, 12 first fan stage exit (3-stream),
 45 HPT exit, 5 LPT exit, 6/16 mixer entry, 6A mixer exit, 7 afterburner exit,
 9 main nozzle, 19 bypass nozzle, 39 third-stream nozzle.
 
+Turbine blades are single crystal: metal temperature is
+T_gas,rel - phi_cool*(T_gas,rel - Tt3) with T_gas,rel = k_rel*Tt4 and Tt3 the
+cooling air. When that exceeds t_metal_max, or Tt3 exceeds tt3_max, an LN2
+pre-cooler ahead of the fan lowers Tt2 by exactly the amount needed
+(precool_auto = 0 turns it off, dt_precool forces a value). It cools the whole
+inlet flow, costs dp_precool in total pressure, and its nitrogen is vented.
+
 For mixed architectures the inner bypass ratio is an output: it is the value
 that gives the requested Pt16/Pt6 at the mixer (closed form, differentiable).
 """
@@ -77,7 +84,14 @@ DEFAULTS: dict[str, float] = dict(
     hpr=42.8e6,
     gamma_c=1.4, cp_c=1004.7, gamma_t=1.3, cp_t=1239.0,
     gamma_ab=1.3, cp_ab=1243.0,
+    # turbine blade thermal limit and LN2 inlet pre-cooler (see the module docstring)
+    t_metal_max=1373.0, phi_cool=0.60, k_rel=0.92, tt3_max=1000.0,
+    precool_auto=1.0, dt_precool=0.0, dp_precool=0.03, tt2_min=200.0, ln2_pinch=20.0,
 )
+
+LN2_T_SAT = 77.36          # K at 1 atm
+LN2_H_FG = 199.2e3         # J/kg latent heat
+N2_CP = 1040.0             # J/(kg K) gas
 
 PRESETS: dict[str, dict] = {
     "hbpr_2s": dict(
@@ -167,7 +181,17 @@ def _cycle(arch: Architecture, p: dict):
     pt0 = p0 * tau_r ** (gc / (gc - 1.0))
     dm = jnp.where(m0 > 1.0, m0 - 1.0, 0.0)
     eta_r = 1.0 - 0.075 * dm ** 1.35          # MIL-E-5007D, 1 < M0 < 5 (C1 at M0 = 1)
-    tt2, pt2 = tt0, pt0 * p["pi_d"] * eta_r
+    # --- turbine blade limit and LN2 pre-cooler. Tt3 is proportional to Tt2 at
+    # fixed pressure ratios, so the inlet temperature that holds both the blade
+    # metal limit and the compressor delivery limit is closed form.
+    k3 = p["fpr"] ** ((gc - 1.0) / (gc * p["e_f"])) * (p["opr"] / p["fpr"]) ** ((gc - 1.0) / (gc * p["e_c"]))
+    t_gas = p["k_rel"] * p["tt4"]                       # rotor relative gas temperature
+    t_cool_req = t_gas - (t_gas - p["t_metal_max"]) / p["phi_cool"]
+    tt3_lim = jnp.minimum(t_cool_req, p["tt3_max"])
+    dt_auto = p["precool_auto"] * jnp.maximum(tt0 - tt3_lim / k3, 0.0)
+    dt_pc = jnp.minimum(jnp.maximum(dt_auto, p["dt_precool"]), jnp.maximum(tt0 - p["tt2_min"], 0.0))
+    pi_pc = 1.0 - p["dp_precool"] * jnp.tanh(dt_pc / 10.0)
+    tt2, pt2 = tt0 - dt_pc, pt0 * p["pi_d"] * eta_r * pi_pc
 
     # --- fan
     ex_f = (gc - 1.0) / (gc * p["e_f"])
@@ -299,6 +323,12 @@ def _cycle(arch: Architecture, p: dict):
         o["a16"] = o["a16"] * mc
 
     e_fuel = f_tot * p["hpr"]
+    # nitrogen leaves as gas 'ln2_pinch' below the incoming air and is dumped overboard
+    q_ln2 = LN2_H_FG + N2_CP * jnp.maximum(tt0 - p["ln2_pinch"] - LN2_T_SAT, 0.0)
+    ln2 = mdot * cpc * dt_pc / q_ln2
+    o.update(dt_precool=dt_pc, pi_precool=pi_pc, ln2_flow=ln2, ln2_per_fuel=ln2 / (f_tot * mc),
+             t_gas_rel=t_gas, t_coolant=tt3, t_coolant_req=t_cool_req,
+             t_blade=t_gas - p["phi_cool"] * (t_gas - tt3))
     dke = ke - 0.5 * m_total * v0 * v0
     o.update(
         t0=t0, p0=p0, rho0=rho0, v0=v0, ram_recovery=eta_r,
@@ -336,6 +366,14 @@ def full_params(params: dict | None = None) -> dict:
             raise KeyError(f"unknown cycle parameters: {sorted(unknown)}")
         p.update(params)
     return {k: float(v) for k, v in p.items()}
+
+
+def freeze_precooler(arch: Architecture, p: dict) -> dict:
+    """Parameters with the pre-cooler held at what this design needs now. The
+    optimisers search with it frozen: the automatic one clamps Tt3 and the blade
+    temperature flat (no gradient for a thermal limit) and its LN2 is not in TSFC."""
+    dt = float(cycle_fn(arch)(full_params(p))["dt_precool"])
+    return {**p, "precool_auto": 0.0, "dt_precool": dt}
 
 
 def analyze(arch: Architecture, params: dict | None = None) -> dict:
@@ -376,9 +414,20 @@ def check(arch: Architecture, p: dict, o: dict) -> list[str]:
             w.append("VABI is choked at this open fraction; the bypass flow cannot pass. Open it further.")
     elif arch.mixed and not (0.1 < o["m16"] < 0.9):
         w.append(f"Mixer bypass-side Mach number {o['m16']:.2f} is outside 0.1 to 0.9.")
+    if o["dt_precool"] > 0.5:
+        why = ("the single-crystal blade metal limit" if o["t_coolant_req"] < p["tt3_max"]
+               else "the compressor delivery limit")
+        w.append(f"LN2 pre-cooler active: inlet air cooled by {o['dt_precool']:.0f} K "
+                 f"(Tt2 {o['tt0']:.0f} to {o['tt2']:.0f} K) to hold {why}. "
+                 f"LN2 flow {o['ln2_flow']:.1f} kg/s, {o['ln2_per_fuel']:.1f} times the fuel flow.")
+    if o["t_blade"] > p["t_metal_max"] + 1.0:
+        w.append(f"Single-crystal blade metal temperature {o['t_blade']:.0f} K is above the "
+                 f"{p['t_metal_max']:.0f} K limit" + (" with the pre-cooler off" if not p["precool_auto"]
+                 else " even with the pre-cooler at its minimum inlet temperature")
+                 + ": lower the turbine inlet temperature or the pressure ratio.")
     if p["tt4"] > 1600.0:
         w.append(f"Turbine inlet temperature {p['tt4']:.0f} K needs active film cooling "
-                 "(above about 1600 K for cast nickel blades). Cooling air is not in the cycle, "
+                 "(above about 1600 K for single-crystal blades). Cooling air is not in the cycle, "
                  "so thrust and fuel burn are optimistic.")
     elif p["tt4"] > 1300.0:
         w.append(f"Turbine inlet temperature {p['tt4']:.0f} K is above the uncooled limit "

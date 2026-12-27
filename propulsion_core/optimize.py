@@ -14,6 +14,7 @@ import numpy as np
 from scipy.optimize import minimize
 
 from .cycle import Architecture, _cycle, analyze, full_params
+from .cycle_jax import freeze_precooler
 
 # objective key -> +1 minimise, -1 maximise
 OBJECTIVES = {"tsfc": 1, "fuel_flow": 1, "fan_diameter": 1, "mdot": 1,
@@ -80,7 +81,7 @@ def optimize(arch: Architecture, params: dict | None = None,
             raise KeyError(f"unknown objective {k}; choose from {sorted(OBJECTIVES)}")
     cons = list(constraints or []) + implicit_constraints(arch)
 
-    base = {k: jnp.asarray(v) for k, v in p0.items()}
+    base = {k: jnp.asarray(v) for k, v in freeze_precooler(arch, p0).items()}
     lo_j, hi_j = jnp.asarray(lo), jnp.asarray(hi)
 
     def outputs(z):

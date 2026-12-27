@@ -354,7 +354,7 @@ def _shroud_ring(row) -> cq.Solid:
 
 
 ROW_MATERIAL = {"fan": "Ti-6Al-4V", "hpc": "Ti-6Al-4V / Inconel 718", "hpt": "CMSX-4",
-                "lpt": "Inconel 718"}
+                "lpt": "CMSX-4"}
 
 
 def part_name(row: dict) -> str:

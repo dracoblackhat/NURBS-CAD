@@ -196,3 +196,38 @@ def test_spec_api():
     bad = c.post("/api/propulsion/geometry", json={**res, "options": {"blisks": ["lpt_11"]}})
     assert bad.status_code == 422 and "does not exist" in bad.json()["detail"]
     assert c.post("/api/propulsion/spec/design", json={**u["spec"], "nozzle_type": "convergent"}).status_code == 422
+
+
+def test_single_crystal_limit_and_ln2_precooler():
+    import jax
+    from propulsion_core.cycle_jax import cycle_fn, full_params
+
+    # the presets stay inside the single-crystal limit without the pre-cooler
+    for k in ("adaptive_supersonic", "supersonic_dash", "subsonic_cruise", "high_altitude_uav"):
+        c = EngineSpec.preset(k).design(geometry=False)["cycle"]
+        assert c["dt_precool"] == 0.0 and c["ln2_flow"] == 0.0 and c["t_blade"] < 1373.0
+
+    hot = EngineSpec.preset("supersonic_dash").model_copy(update=dict(mach=2.6, tit_k=2050.0))
+    on = hot.design(geometry=False)["cycle"]
+    off = hot.model_copy(update=dict(precooler="off")).design(geometry=False)["cycle"]
+    assert off["dt_precool"] == 0.0 and off["t_blade"] > 1373.0
+    assert any("pre-cooler off" in w for w in off["warnings"])
+    # switched on by itself, exactly to the governing limit
+    assert on["dt_precool"] > 50.0 and on["tt2"] == pytest.approx(on["tt0"] - on["dt_precool"])
+    assert on["t_blade"] <= 1373.0 + 1e-6
+    assert min(on["t_coolant_req"], 1000.0) == pytest.approx(on["tt3"], rel=1e-9)
+    assert on["pi_precool"] == pytest.approx(0.97, abs=1e-3)
+    assert any("LN2 pre-cooler active" in w for w in on["warnings"])
+    # LN2 heat balance
+    q = 199.2e3 + 1040.0 * (on["tt0"] - 20.0 - 77.36)
+    assert on["ln2_flow"] == pytest.approx(on["mdot"] * 1004.7 * on["dt_precool"] / q, rel=1e-9)
+
+    # a lower metal limit asks for more cooling; the blade limit then governs
+    tight = hot.model_copy(update=dict(blade_metal_limit_k=1300.0)).design(geometry=False)["cycle"]
+    assert tight["dt_precool"] > on["dt_precool"] and tight["t_blade"] == pytest.approx(1300.0, abs=1e-6)
+
+    # gradients pass through the active pre-cooler
+    arch, p, _ = hot.to_cycle()
+    p = full_params(p)
+    g = jax.grad(lambda t: cycle_fn(arch)({**p, "tt4": t})["ln2_flow"])(p["tt4"])
+    assert float(g) == float(g) and float(g) != 0.0

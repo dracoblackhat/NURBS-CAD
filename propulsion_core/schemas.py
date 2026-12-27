@@ -79,6 +79,12 @@ class EngineSpec(BaseModel):
     fan_tip_speed: float | None = Field(None, ge=200, le=650, description="[m/s]")
     hpc_tip_speed: float | None = Field(None, ge=200, le=650, description="[m/s]")
 
+    # turbine blades are single crystal; the LN2 inlet pre-cooler switches on by itself
+    turbine_blade_material: Literal["single_crystal"] = "single_crystal"
+    blade_metal_limit_k: float = Field(1373.0, ge=1100, le=1500, description="allowable blade metal temperature [K]")
+    cooling_effectiveness: float = Field(0.60, ge=0.0, le=0.8, description="(T_gas - T_metal)/(T_gas - T_coolant)")
+    precooler: Literal["auto", "off"] = "auto"
+
     # anything else the cycle accepts (efficiencies, losses, ...)
     cycle_overrides: dict[str, float] = Field(default_factory=dict)
 
@@ -119,7 +125,7 @@ class EngineSpec(BaseModel):
                 raise ValueError(f"stage_work_split['{k}'] needs positive values")
         bad = set(self.cycle_overrides) & {
             "alt", "mach", "thrust_req", "mdot", "opr", "fpr", "fpr3", "bpr", "bpr3", "tt4",
-            "tt7", "vabi", "third_stream_open", "htr_fan"}
+            "tt7", "vabi", "third_stream_open", "htr_fan", "t_metal_max", "phi_cool", "precool_auto"}
         if bad:
             raise ValueError(f"set {sorted(bad)} through the named fields, not cycle_overrides")
         return self
@@ -141,7 +147,9 @@ class EngineSpec(BaseModel):
         p = dict(self.cycle_overrides)
         p.update(alt=self.altitude_m, mach=self.mach, thrust_req=self.target_thrust_n,
                  opr=self.opr, fpr=self.fpr, tt4=self.tit_k, bpr=self.bpr1,
-                 htr_fan=self.hub_tip_ratio)
+                 htr_fan=self.hub_tip_ratio, t_metal_max=self.blade_metal_limit_k,
+                 phi_cool=self.cooling_effectiveness,
+                 precool_auto=1.0 if self.precooler == "auto" else 0.0)
         if self.afterburner:
             p["tt7"] = self.afterburner_temp_k
         if three:

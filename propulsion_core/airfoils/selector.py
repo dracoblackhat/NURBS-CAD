@@ -55,7 +55,7 @@ class Guardrails:
     # (density [kg/m3], allowable centrifugal root stress [Pa]) per component
     materials: dict = field(default_factory=lambda: dict(
         fan=("Ti-6Al-4V", 4430.0, 480e6), hpc=("Ti-6Al-4V / IN718", 4430.0, 480e6),
-        hpt=("single-crystal nickel", 8700.0, 380e6), lpt=("nickel alloy", 8200.0, 420e6)))
+        hpt=("single-crystal nickel", 8700.0, 380e6), lpt=("single-crystal nickel", 8700.0, 420e6)))
 
 
 GUARD = Guardrails()

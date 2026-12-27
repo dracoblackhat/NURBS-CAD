@@ -85,6 +85,10 @@ def auto_balance(arch: Architecture, params: dict | None = None, options: dict |
         if v not in BOUNDS:
             raise KeyError(f"cannot balance with '{v}'; choose from {sorted(BOUNDS)}")
 
+    from .cycle_jax import freeze_precooler
+    precool = {k: p0[k] for k in ("precool_auto", "dt_precool")}
+    p0 = freeze_precooler(arch, p0)          # searched frozen, reported automatic again
+
     t_start = time.perf_counter()
     rounds, stage_changes = [], []
     p_cur, res = dict(p0), None
@@ -116,6 +120,8 @@ def auto_balance(arch: Architecture, params: dict | None = None, options: dict |
     for comp, n in (("fan_front", lay.n_front), ("fan_rear", lay.n_rear), ("hpc", lay.n_hpc)):
         if n:
             opts_out[names[comp]] = n
+    res["params"].update(precool)
+    p0 = {**p0, **precool}
     before = _report(arch, p0, geom0, psi_max, limits)
     geom1 = size_engine(arch, res["params"], options=opts_out)
     after = _report(arch, res["params"], geom1, psi_max, limits)

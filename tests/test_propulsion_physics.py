@@ -46,7 +46,7 @@ def test_isa_is_smooth():
 def test_ram_recovery_mil_e_5007d():
     a = Architecture(streams=2, mixed=False)
     for m, want in [(0.8, 1.0), (1.0, 1.0), (1.5, 1 - 0.075 * 0.5 ** 1.35), (2.0, 0.925)]:
-        o = analyze(a, {"mach": m, "alt": 11000.0, "pi_d": 1.0, "tt4": 1700.0})
+        o = analyze(a, {"mach": m, "alt": 11000.0, "pi_d": 1.0, "tt4": 1700.0, "precool_auto": 0.0})
         assert o["ram_recovery"] == pytest.approx(want, rel=1e-12)
         assert o["pt2"] == pytest.approx(o["pt0"] * want, rel=1e-12)
     g = jax.grad(lambda m: _cycle(a, {**{k: jnp.asarray(v) for k, v in full_params().items()}, "mach": m})["ram_recovery"])
