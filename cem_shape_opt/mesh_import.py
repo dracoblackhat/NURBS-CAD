@@ -27,6 +27,14 @@ No third-party mesh library is used and nothing touches the network.
 
     patches, report = glb_to_step("part.glb", "part.step")
     python -m cem_shape_opt.mesh_import part.glb part.step
+
+B-Rep input (STEP / IGES) can be re-skinned the same way: the CAD faces are
+tessellated by OpenCascade, faces that touch are welded into bodies, and the
+same fit runs on that mesh. Use it to overlay one smooth skin on a model made
+of many trimmed faces, open surfaces or separate parts:
+
+    patches, report = cad_to_skin("airframe.step", "airframe_skin.step")
+    python -m cem_shape_opt.mesh_import airframe.step airframe_skin.step
 """
 
 from __future__ import annotations
@@ -37,7 +45,7 @@ import json
 import os
 import struct
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -52,9 +60,14 @@ __all__ = [
     "fit_mesh",
     "build_solids",
     "glb_to_step",
+    "split_mesh",
+    "tessellate_shape",
+    "reskin_shape",
+    "cad_to_skin",
 ]
 
 MESH_EXT = {".glb", ".gltf"}
+CAD_EXT = {".step", ".stp", ".iges", ".igs"}
 MAX_TRIANGLES = 8_000_000
 
 
@@ -297,8 +310,9 @@ def read_gltf(
 # --------------------------------------------------------------------------
 
 
-def _clean_mesh(V: np.ndarray, F: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float]:
-    """Weld coincident vertices, drop degenerate triangles. Returns V, F, bbox diagonal."""
+def _clean_mesh(V: np.ndarray, F: np.ndarray, return_keep: bool = False):
+    """Weld coincident vertices, drop degenerate triangles. Returns V, F, bbox
+    diagonal (and, with ``return_keep``, the mask of triangles that were kept)."""
     diag = float(np.linalg.norm(V.max(0) - V.min(0)))
     if not diag > 0:
         raise MeshImportError("mesh has zero size")
@@ -310,6 +324,8 @@ def _clean_mesh(V: np.ndarray, F: np.ndarray) -> Tuple[np.ndarray, np.ndarray, f
     keep = area > (diag * 1e-9) ** 2
     if not keep.any():
         raise MeshImportError("mesh has no triangles with non-zero area")
+    if return_keep:
+        return V, F[keep], diag, keep
     return V, F[keep], diag
 
 
@@ -328,6 +344,52 @@ def _components(n_vert: int, F: np.ndarray) -> np.ndarray:
     g = coo_matrix((np.ones(len(i), dtype=np.int8), (i, j)), shape=(n_vert, n_vert))
     _, lab = connected_components(g, directed=False)
     return lab[F[:, 0]]
+
+
+def split_mesh(V: np.ndarray, F: np.ndarray, point, normal):
+    """Cut a mesh by the plane through ``point`` with ``normal``.
+
+    Triangles crossing the plane are split exactly on it. Returns ``(V2,
+    F_below, F_above)``: ``V2`` is ``V`` with the new cut vertices appended (so
+    existing indices stay valid), ``F_above`` lies on the side the normal
+    points to. The cut is left open; the fitter closes each part smoothly.
+    """
+    V = np.asarray(V, dtype=float).reshape(-1, 3)
+    F = np.asarray(F, dtype=np.int64).reshape(-1, 3)
+    n = np.asarray(normal, dtype=float)
+    n = n / np.linalg.norm(n)
+    s = (V - np.asarray(point, dtype=float)) @ n
+    eps = 1e-9 * max(float(np.ptp(V, axis=0).max()), 1.0)
+    s = np.where(np.abs(s) < eps, 0.0, s)
+    sf = s[F]
+    above, below = (sf >= 0).all(1), (sf <= 0).all(1)
+    lo, hi = [F[below & ~above]], [F[above]]
+    X = F[~above & ~below]
+    if len(X):
+        sx = s[X]
+        # rotate each triangle so vertex 0 is the one alone on its side
+        pos = sx > 0
+        lone_pos = pos.sum(1) == 1
+        # (a vertex exactly on the plane counts with the two-vertex side)
+        lone = np.where(lone_pos[:, None], pos, sx < 0)
+        ok = lone.sum(1) == 1
+        X, sx, lone, lone_pos = X[ok], sx[ok], lone[ok], lone_pos[ok]
+        k = np.argmax(lone, axis=1)
+        r = np.arange(len(X))
+        i0, i1, i2 = X[r, k], X[r, (k + 1) % 3], X[r, (k + 2) % 3]
+        t1 = (s[i0] / (s[i0] - s[i1]))[:, None]
+        t2 = (s[i0] / (s[i0] - s[i2]))[:, None]
+        P1 = V[i0] + t1 * (V[i1] - V[i0])
+        P2 = V[i0] + t2 * (V[i2] - V[i0])
+        j1 = len(V) + np.arange(len(X))
+        j2 = j1 + len(X)
+        V = np.concatenate([V, P1, P2])
+        tip = np.stack([i0, j1, j2], axis=1)
+        quad = np.concatenate([np.stack([j1, i1, i2], axis=1), np.stack([j1, i2, j2], axis=1)])
+        qmask = np.concatenate([lone_pos, lone_pos])
+        hi += [tip[lone_pos], quad[~qmask]]
+        lo += [tip[~lone_pos], quad[qmask]]
+    return V, np.concatenate(lo), np.concatenate(hi)
 
 
 def _sample_mesh(V, F, n: int, rng, return_tri: bool = False):
@@ -874,12 +936,19 @@ def _occ_points(patch, n_u=120, n_v=120) -> np.ndarray:
     return out.reshape(-1, 3)
 
 
-def fit_mesh(V: np.ndarray, F: np.ndarray, options: Optional[FitOptions] = None, **kw):
+def fit_mesh(V: np.ndarray, F: np.ndarray, options: Optional[FitOptions] = None, parts=None, **kw):
     """Fit smooth NURBS patches to a triangle mesh.
 
     Returns ``(patches, report)``; ``patches`` is a list of
     :class:`cad_io.NurbsPatch` ready for :func:`cad_io.export_step`.
     Keyword arguments override fields of ``options``.
+
+    ``parts``: optional explicit bodies instead of the automatic ones; a list
+    of ``(triangles, axis)`` or ``{"faces": triangles, "axis": axis, "name":
+    str}`` where ``triangles`` is an (n, 3) index array into ``V`` and ``axis``
+    is "auto", "x", "y", "z" or a vector. Use it with :func:`split_mesh` to
+    give wings, fins and the fuselage of an aircraft their own skins, each
+    lofted along its own span.
     """
     opt = options or FitOptions()
     if kw:
@@ -890,7 +959,18 @@ def fit_mesh(V: np.ndarray, F: np.ndarray, options: Optional[FitOptions] = None,
         raise MeshImportError("degree must be between 1 and 5")
     V = np.asarray(V, dtype=float).reshape(-1, 3)
     F = np.asarray(F, dtype=np.int64).reshape(-1, 3)
-    V, F, diag = _clean_mesh(V, F)
+    part_list = None
+    if parts is not None:
+        part_list = [p if isinstance(p, dict) else {"faces": p[0], "axis": p[1]} for p in parts]
+        if not part_list:
+            raise MeshImportError("parts is empty")
+        sizes = [len(np.asarray(p["faces"]).reshape(-1, 3)) for p in part_list]
+        F = np.concatenate([np.asarray(p["faces"], dtype=np.int64).reshape(-1, 3) for p in part_list])
+        part_id = np.repeat(np.arange(len(part_list)), sizes)
+        V, F, diag, kept = _clean_mesh(V, F, True)
+        part_id = part_id[kept]
+    else:
+        V, F, diag = _clean_mesh(V, F)
     rng = np.random.default_rng(opt.seed)
     tol = float(opt.tol_rel) * diag
     rep = FitReport(n_vertices=len(V), n_triangles=len(F), diagonal=diag, mode=opt.mode, tol=tol,
@@ -901,7 +981,15 @@ def fit_mesh(V: np.ndarray, F: np.ndarray, options: Optional[FitOptions] = None,
     rep.n_components = len(ids)
     area = _tri_areas(V, F)
     bodies = [F]
-    if opt.mode == "components" and len(ids) > 1:
+    axes = [opt.axis]
+    if part_list is not None:
+        bodies = [F[part_id == k] for k in range(len(part_list))]
+        axes = [p.get("axis", opt.axis) for p in part_list]
+        keep = [k for k, Fb in enumerate(bodies) if len(Fb)]
+        bodies, axes = [bodies[k] for k in keep], [axes[k] for k in keep]
+        part_list = [part_list[k] for k in keep]
+        rep.mode = "parts"
+    elif opt.mode == "components" and len(ids) > 1:
         a = np.bincount(inv, weights=area)
         order = np.argsort(-a)
         keep = [k for k in order if a[k] >= opt.min_component_frac * a.sum()][: int(opt.max_components)]
@@ -919,7 +1007,10 @@ def fit_mesh(V: np.ndarray, F: np.ndarray, options: Optional[FitOptions] = None,
     patches, dense, misses, dists, fitted = [], [], [], [], []
     for bi, Fb in enumerate(bodies):
         try:
-            patch, pts, info, dist = _fit_body(V, Fb, opt, tol, bi, rng)
+            body_opt = opt if bi >= len(axes) or axes[bi] is opt.axis else replace(opt, axis=axes[bi])
+            patch, pts, info, dist = _fit_body(V, Fb, body_opt, tol, bi, rng)
+            if part_list is not None and part_list[bi].get("name"):
+                info["name"] = str(part_list[bi]["name"])
         except MeshImportError as ex:
             if len(bodies) == 1:
                 raise
@@ -945,6 +1036,10 @@ def fit_mesh(V: np.ndarray, F: np.ndarray, options: Optional[FitOptions] = None,
     n_eval = 120 if len(patches) <= 4 else 64
     P = np.concatenate([_occ_points(p, n_eval, n_eval) for p in patches])
     d_s = dists[0](P) if len(dists) == 1 else _MeshDistance(V, np.concatenate(fitted), rng)(P)
+    if len(patches) > 1:  # per-patch deviation from its own body
+        for info, d_i in zip(rep.patches, np.split(d_s, len(patches))):
+            info["surface_rms"] = float(np.sqrt(np.mean(d_i**2)))
+            info["surface_max"] = float(d_i.max())
     rep.surface_rms = float(np.sqrt(np.mean(d_s**2)))
     rep.surface_p95 = float(np.percentile(d_s, 95))
     rep.surface_max = float(d_s.max())
@@ -1020,6 +1115,161 @@ def glb_to_step(
 
 
 # --------------------------------------------------------------------------
+# B-Rep (STEP / IGES) -> smooth skin
+# --------------------------------------------------------------------------
+
+
+def _weld(V: np.ndarray, tol: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Merge vertices closer than ``tol`` (transitively). Returns the merged
+    vertices (cluster means) and the old -> new index map."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    n = len(V)
+    pairs = cKDTree(V).query_pairs(tol, output_type="ndarray")
+    if len(pairs) == 0:
+        return V, np.arange(n)
+    g = coo_matrix((np.ones(len(pairs), dtype=np.int8), (pairs[:, 0], pairs[:, 1])), shape=(n, n))
+    k, lab = connected_components(g, directed=False)
+    cnt = np.bincount(lab, minlength=k).astype(float)
+    W = np.stack([np.bincount(lab, weights=V[:, a], minlength=k) / cnt for a in range(3)], axis=1)
+    return W, lab
+
+
+def tessellate_shape(
+    shape,
+    deflection_rel: float = 2e-4,
+    angular: float = 0.15,
+    weld_rel: float = 1e-4,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Triangulate every face of an OpenCascade shape.
+
+    ``deflection_rel``: chordal error as a fraction of the bounding-box
+    diagonal; ``angular``: angular deflection in radians. Vertices of
+    different faces closer than ``weld_rel`` x diagonal are merged, so faces
+    that meet (even unsewn ones with small CAD gaps) form one connected body.
+    Returns ``(V, F)`` in the units of the shape.
+    """
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+
+    box = Bnd_Box()
+    BRepBndLib.Add_s(shape, box)
+    if box.IsVoid():
+        raise MeshImportError("CAD shape is empty")
+    x0, y0, z0, x1, y1, z1 = box.Get()
+    diag = float(np.linalg.norm([x1 - x0, y1 - y0, z1 - z0]))
+    if not diag > 0:
+        raise MeshImportError("CAD shape has zero size")
+    from OCP.BRepTools import BRepTools
+
+    def count() -> int:
+        n, ex = 0, TopExp_Explorer(shape, TopAbs_FACE)
+        while ex.More():
+            tri = BRep_Tool.Triangulation_s(TopoDS.Face_s(ex.Current()), TopLoc_Location())
+            n += tri.NbTriangles() if tri is not None else 0
+            ex.Next()
+        return n
+
+    # detail-heavy models (blade rows, fasteners) are coarsened until they fit the triangle budget
+    defl, ang = float(deflection_rel), float(angular)
+    for _ in range(4):
+        BRepTools.Clean_s(shape)
+        BRepMesh_IncrementalMesh(shape, defl * diag, False, ang, True)
+        if count() <= MAX_TRIANGLES:
+            break
+        defl, ang = defl * 3.0, min(ang * 2.0, 0.8)
+    else:
+        raise MeshImportError(f"tessellation exceeds {MAX_TRIANGLES:,} triangles even at a "
+                              f"{100 * defl / 3:.2g}% chordal error; simplify the model")
+
+    Vs, Fs, off = [], [], 0
+    ex = TopExp_Explorer(shape, TopAbs_FACE)
+    while ex.More():
+        face = TopoDS.Face_s(ex.Current())
+        ex.Next()
+        loc = TopLoc_Location()
+        tri = BRep_Tool.Triangulation_s(face, loc)
+        if tri is None or tri.NbTriangles() == 0:
+            continue
+        trsf = loc.Transformation()
+        n = tri.NbNodes()
+        P = np.empty((n, 3))
+        for i in range(n):
+            q = tri.Node(i + 1).Transformed(trsf)
+            P[i] = (q.X(), q.Y(), q.Z())
+        T = np.empty((tri.NbTriangles(), 3), dtype=np.int64)
+        for i in range(len(T)):
+            T[i] = tri.Triangle(i + 1).Get()
+        Vs.append(P)
+        Fs.append(T - 1 + off)
+        off += n
+    if not Fs:
+        raise MeshImportError("CAD shape has no faces that could be triangulated")
+    V, F = np.concatenate(Vs), np.concatenate(Fs)
+    if weld_rel and weld_rel > 0:
+        V, lab = _weld(V, float(weld_rel) * diag)
+        F = lab[F]
+    return V, F
+
+
+def reskin_shape(
+    shape,
+    options: Optional[FitOptions] = None,
+    deflection_rel: float = 2e-4,
+    angular: float = 0.15,
+    weld_rel: float = 1e-4,
+    **kw,
+):
+    """Fit smooth NURBS skins over an OpenCascade B-Rep. Returns ``(patches,
+    report)`` as :func:`fit_mesh`; the report's deviations are measured against
+    the tessellation, whose own chordal error is ``deflection_rel`` x diagonal."""
+    V, F = tessellate_shape(shape, deflection_rel, angular, weld_rel)
+    patches, rep = fit_mesh(V, F, options, **kw)
+    if rep.n_components > 1:
+        rep.warnings.append(
+            f"the CAD model tessellates into {rep.n_components} disconnected bodies "
+            "(separate parts or unsewn surfaces with gaps above the weld tolerance)"
+        )
+    return patches, rep
+
+
+def cad_to_skin(
+    source: Union[str, os.PathLike],
+    out_path: Optional[str] = None,
+    options: Optional[FitOptions] = None,
+    deflection_rel: float = 2e-4,
+    angular: float = 0.15,
+    weld_rel: float = 1e-4,
+    **kw,
+):
+    """Re-skin a STEP / IGES model: read it, fit smooth NURBS solids over its
+    outer shape and (if ``out_path`` is given) write them as STEP.
+
+    Returns ``(patches, report)``; keyword arguments override :class:`FitOptions`.
+    """
+    from .cad_io import read_shape, write_step_shape
+
+    try:
+        shape = read_shape(os.fspath(source))
+    except (ValueError, IOError) as ex:
+        raise MeshImportError(str(ex)) from ex
+    patches, rep = reskin_shape(shape, options, deflection_rel, angular, weld_rel, **kw)
+    solids, rep.watertight = build_solids(patches)
+    if not rep.watertight:
+        rep.warnings.append("exported shape is not watertight")
+    if out_path:
+        write_step_shape(solids, out_path)
+    return patches, rep
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
@@ -1027,10 +1277,11 @@ def glb_to_step(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         prog="python -m cem_shape_opt.mesh_import",
-        description="Convert a GLB / glTF mesh to a STEP file of smooth NURBS surfaces.",
+        description="Convert a GLB / glTF mesh, or re-skin a STEP / IGES model, to a STEP file of smooth NURBS surfaces.",
     )
-    ap.add_argument("input", help=".glb or .gltf file")
-    ap.add_argument("output", nargs="?", help="STEP file to write (default: input name with .step)")
+    ap.add_argument("input", help=".glb / .gltf mesh, or .step / .stp / .iges / .igs CAD model to re-skin")
+    ap.add_argument("output", nargs="?",
+                    help="STEP file to write (default: input name with .step, or _skin.step for CAD input)")
     ap.add_argument("--mode", choices=["components", "envelope"], default="components",
                     help="components: one skin per mesh body; envelope: one skin around everything")
     ap.add_argument("--axis", default="auto", help="body axis: auto, x, y or z (model frame, after --up)")
@@ -1040,9 +1291,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--scale", type=float, default=1000.0, help="file units to mm (glTF is metres: 1000)")
     ap.add_argument("--up", choices=["y", "z"], default="y", help="up axis of the file (glTF: y)")
     ap.add_argument("--smooth", type=float, default=1e-4, help="fairing weight")
+    ap.add_argument("--deflection", type=float, default=0.02,
+                    help="CAD input: tessellation chordal error in %% of the model size")
+    ap.add_argument("--weld", type=float, default=0.01,
+                    help="CAD input: faces closer than this (%% of the model size) are joined into one body")
     ap.add_argument("--json", default=None, help="also write the fit report as JSON")
     a = ap.parse_args(argv)
-    out = a.output or os.path.splitext(a.input)[0] + ".step"
+    is_cad = os.path.splitext(a.input)[1].lower() in CAD_EXT
+    out = a.output or os.path.splitext(a.input)[0] + ("_skin.step" if is_cad else ".step")
     try:
         from main import _quiet_occ
 
@@ -1050,8 +1306,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except Exception:  # pragma: no cover
         pass
     try:
-        _, rep = glb_to_step(a.input, out, scale=a.scale, up=a.up, mode=a.mode, axis=a.axis,
-                             tol_rel=a.tol / 100.0, n_around=a.n_around, n_along=a.n_along, smooth=a.smooth)
+        fit = dict(mode=a.mode, axis=a.axis, tol_rel=a.tol / 100.0, n_around=a.n_around, n_along=a.n_along,
+                   smooth=a.smooth)
+        if is_cad:
+            _, rep = cad_to_skin(a.input, out, deflection_rel=a.deflection / 100.0, weld_rel=a.weld / 100.0, **fit)
+        else:
+            _, rep = glb_to_step(a.input, out, scale=a.scale, up=a.up, **fit)
     except (MeshImportError, OSError) as ex:
         print(f"error: {ex}", file=sys.stderr)
         return 2
