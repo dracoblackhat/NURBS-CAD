@@ -241,15 +241,23 @@ class ShapeOptimizer:
             constraints.append(dict(type="ineq", fun=lambda t: np.asarray(self._base(jnp.asarray(to_theta(t)))),
                                     jac=lambda t: np.asarray(self._base_jac(jnp.asarray(to_theta(t)))) * span[None, :]))
         # no rule may end farther from its limit than it starts
-        floor = np.minimum(np.asarray(self._rule_c(jnp.asarray(to_theta(t0)))), 0.0) - 1e-6
-        constraints.append(dict(type="ineq", fun=lambda t: np.asarray(self._rule_c(jnp.asarray(to_theta(t)))) - floor,
-                                jac=lambda t: np.asarray(self._rule_jac(jnp.asarray(to_theta(t)))) * span[None, :]))
+        # (rules no variable can change, e.g. the cant of a centreline fin, are left out: a constraint
+        # row with no gradient stalls SLSQP; the floor sits a little below the start so it is not active there)
+        c_start = np.asarray(self._rule_c(jnp.asarray(to_theta(t0))))
+        j_start = np.asarray(self._rule_jac(jnp.asarray(to_theta(t0)))) * span[None, :]
+        live = np.where(np.linalg.norm(j_start, axis=1) > 1e-9)[0]
+        floor = (np.minimum(c_start, 0.0) - 0.02 * np.abs(c_start) - 1e-3)[live]
+        if len(live):
+            constraints.append(dict(
+                type="ineq", fun=lambda t: np.asarray(self._rule_c(jnp.asarray(to_theta(t))))[live] - floor,
+                jac=lambda t: (np.asarray(self._rule_jac(jnp.asarray(to_theta(t)))) * span[None, :])[live]))
         gap0 = fun(t0)[0]
         res = minimize(fun, t0, jac=True, method="SLSQP", bounds=[(0.0, 1.0)] * d.n, constraints=constraints,
                        options=dict(maxiter=int(max_iterations), ftol=1e-9))
         theta = np.clip(to_theta(res.x), d.lower, d.upper)
         b = np.asarray(self._base(jnp.asarray(theta))) if self.base_names else np.zeros(0)
         if (b.size and b.min() < -1e-3) or fun((theta - lo) / span)[0] > gap0:
+            self.log(f"rule restoration discarded ({res.message}; least base constraint {b.min() if b.size else 0.0:+.2e})")
             theta = np.asarray(theta_start, float)  # restoration broke another constraint or gained nothing
         c = np.asarray(self._rule_c(jnp.asarray(theta)))
         # an unreachable rule is held near the value reached: the radar descent may give back
@@ -262,6 +270,39 @@ class ShapeOptimizer:
                  f"{self.rule.n - len(held)} of {self.rule.n} rule items met"
                  + (f"; held at best reachable value: {', '.join(held)}" if held else ""))
         return theta
+
+    def apply_rules(self, out_dir: Path, union: bool = False) -> dict:
+        """Reshape the aircraft to the hard stealth rules only (restoration, no radar descent) and
+        write ``rules_applied.step``, ``rules.json`` (every rule before and after), ``theta.npy`` and
+        ``deviation.png`` into ``out_dir``. Returns the content of ``rules.json``. The STEP holds the
+        watertight closed bodies (fuselage, wings, tails) as they overlap; ``union`` unites them into one solid."""
+        d, cfg = self.design, self.cfg
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        x0 = np.asarray(d.apply_jit(jnp.zeros(d.n)))
+        before = self.rule.report(x0)
+        theta = self.restore_rules(np.clip(d.theta0, d.lower, d.upper))
+        np.save(out / "theta.npy", theta)
+        x = np.asarray(d.apply_jit(jnp.asarray(theta)))
+        after = self.rule.report(x, self.relax)
+        unit = {"mm": 1.0, "cm": 10.0, "m": 1000.0, "in": 25.4}[cfg.length_unit]
+        g = self.geom.report(x)
+        c = np.asarray(self._base(jnp.asarray(theta))) if self.base_names else np.zeros(0)
+        info = dict(
+            rules=[dict(rule=b["rule"], limit=b["limit"], original=b["value"], applied=a["value"], met=a["met"],
+                        held_at_best=a["held_at_best"]) for b, a in zip(before, after)],
+            rules_met=sum(a["met"] for a in after), rules_total=len(after), stores_removed=self.stores_removed,
+            notes=self.geom.notes + self.rule.notes,
+            volume_ratio=g["volume_ratio"], dimension_change=g["dimension_change"], max_move_mm=g["max_move"] * unit,
+            aero_before=self.aero.report(x0), aero_after=self.aero.report(x),
+            held_constraints={n: float(v) for n, v in zip(self.base_names, c)},
+            design_variables={n: float(v) for n, v in zip(d.names, theta)},
+        )
+        (out / "rules.json").write_text(json.dumps(info, indent=2))
+        self.geom.save_deviation_map(x, out / "deviation.png", unit, "mm")
+        # closed bodies first (seconds); uniting them into one solid can take very long on a full aircraft
+        d.export_step(theta, out / "rules_applied.step", fuse=bool(union))
+        return info
 
     def _goal_values(self, baseline_mean: Optional[float]) -> dict:
         g = self.cfg.goal

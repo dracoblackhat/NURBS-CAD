@@ -148,5 +148,56 @@ def optimize(
     typer.echo(f"wrote {cfg.output_dir}/optimized.step, summary.json, history.jsonl, rcs_compare.png, deviation.png")
 
 
+@app.command("apply-rules")
+def apply_rules(
+    config: Optional[Path] = typer.Argument(None, help="RunConfig YAML / JSON (rules, tags, keep-ins)"),
+    cad: Optional[Path] = typer.Option(None, "--cad", help="STEP or IGES file, overrides cad_file in the config"),
+    unit: Optional[str] = typer.Option(None, help="length unit of the CAD file: mm, cm, m or in"),
+    nose: Optional[str] = typer.Option(None, help='axis the nose points along, e.g. "+z"'),
+    up: Optional[str] = typer.Option(None, help='axis that points up, e.g. "+y"'),
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="output folder"),
+    toy: bool = typer.Option(False, help="use the built-in toy aircraft"),
+    union: bool = typer.Option(False, help="unite the closed bodies into one solid (slow on a full aircraft)"),
+):
+    """Reshape the model to the hard stealth rules and export it, without any radar solve."""
+    from .cad import load_cad
+    from .optimizer.mdo_loop import ShapeOptimizer
+    from .schemas import FrequencySweepConfig, RunConfig, ThreatSectorConfig
+
+    cfg = RunConfig.load(config) if config else RunConfig()
+    if cad is not None:
+        cfg.cad_file = cad
+    for name, v in (("length_unit", unit), ("nose_axis", nose), ("up_axis", up), ("output_dir", out)):
+        if v is not None:
+            setattr(cfg, name, v)
+    if toy:
+        from .cad.toy_aircraft import toy_aircraft
+
+        model = toy_aircraft()
+        cfg.length_unit = "m"
+    elif cfg.cad_file is not None:
+        model = load_cad(str(cfg.cad_file))
+    else:
+        raise typer.BadParameter("give a config with cad_file, --cad, or --toy")
+    # the rules need no radar solve: keep the engine the optimiser builds as small as possible
+    light = cfg.model_copy(update=dict(
+        sweep=FrequencySweepConfig(frequencies_hz=[1e9], polarizations=["HH"]),
+        sectors=[ThreatSectorConfig(az_min_deg=0, az_max_deg=0, el_min_deg=0, el_max_deg=0)],
+        solver=cfg.solver.model_copy(update=dict(shadowing=False, two_bounce=False)),
+        boundary=cfg.boundary.model_copy(update=dict(ram_edge_taper=False))))
+    opt = ShapeOptimizer(model, light, log=typer.echo)
+    try:
+        info = opt.apply_rules(cfg.output_dir, union=union)
+    finally:
+        opt.close()
+    typer.echo("")
+    for r in info["rules"]:
+        mark = "met" if r["met"] else "held at best" if r["held_at_best"] else "NOT met"
+        typer.echo(f"{r['rule']:34s} {r['original']:>28s}  ->  {r['applied']:<28s} limit {r['limit']:<16s} {mark}")
+    typer.echo(f"\n{info['rules_met']} of {info['rules_total']} rule items met; volume x{info['volume_ratio']:.4f}, "
+               f"largest skin move {info['max_move_mm']:.0f} mm")
+    typer.echo(f"wrote {cfg.output_dir}/rules_applied.step, rules.json, deviation.png, theta.npy")
+
+
 if __name__ == "__main__":
     app()

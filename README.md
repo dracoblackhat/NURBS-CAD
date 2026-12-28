@@ -162,6 +162,13 @@ stops at the first design that meets `goal` and every constraint. `rules.priorit
 limits instead. `rules.enforce: false` only reports the rules. A new design variable, `fuselage_flatten`, squeezes
 the fuselage towards its belly line and widens it by the inverse factor, so section area and overall height stay.
 
+To apply the rules to a model without any radar solve and get the reshaped STEP, the rule table before and
+after, and a deviation map:
+
+```
+xband-stealth-opt apply-rules --cad aircraft.step --unit mm --nose +z --up +y -o runs/rules
+```
+
 ```yaml
 goal: {reduction_db: 6.0}        # or mean_dbsm / peak_dbsm over the threat sectors
 rules: {priority: stealth, min_fuselage_aspect: 2.2, max_chine_angle_deg: 35, tail_cant_deg: [25, 38]}
