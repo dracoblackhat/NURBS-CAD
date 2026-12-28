@@ -64,20 +64,20 @@ def problem_kwargs(cfg: Optional[SolverConfig], n_patches: int) -> dict:
 
 
 def make_engine(model, freqs, directions: Directions, length_scale: float = 1.0,
-                config: Optional[SolverConfig] = None, **overrides) -> RcsEngine:
+                config: Optional[SolverConfig] = None, boundary=None, **overrides) -> RcsEngine:
     """Tabulate ``model`` and return the streaming engine (reuse it across
     optimisation iterations; only the control points change)."""
     cfg = config or SolverConfig()
     patches = getattr(model, "patches", model)
     kw = problem_kwargs(cfg, len(patches))
     kw.update(overrides)
-    problem = build_problem(model, freqs, directions, length_scale, **kw)
+    problem = build_problem(model, freqs, directions, length_scale, boundary=boundary, **kw)
     return RcsEngine(problem, workers=cfg.workers, devices=cfg.devices)
 
 
 def solve_rcs(model, freqs, directions: Directions, length_scale: float = 1.0,
-              config: Optional[SolverConfig] = None, **overrides) -> RCSResult:
-    eng = make_engine(model, freqs, directions, length_scale, config, **overrides)
+              config: Optional[SolverConfig] = None, boundary=None, **overrides) -> RCSResult:
+    eng = make_engine(model, freqs, directions, length_scale, config, boundary, **overrides)
     try:
         I = eng.amplitudes()
     finally:

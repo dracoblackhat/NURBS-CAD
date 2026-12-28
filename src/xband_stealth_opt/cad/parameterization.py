@@ -168,7 +168,7 @@ class DesignSpace:
     def __init__(self, model: CadModel, rules=None, frame: Optional[BodyFrame] = None,
                  tags: Optional[Sequence[str]] = None, ffd_shape: Optional[Sequence[int]] = (5, 5, 3),
                  ffd_max_move: Optional[float] = None, chine_stations: int = 4, length_scale: float = 1.0,
-                 sweep: bool = True, cant: bool = True, blend: bool = True):
+                 sweep: bool = True, cant: bool = True, blend: bool = True, flatten: bool = True):
         from ..schemas import StealthDesignRules
 
         self.model = model
@@ -178,6 +178,7 @@ class DesignSpace:
         self.xb0 = self.frame.to_body(self.x0)
         self.length_scale = float(length_scale)
         self.regions = build_regions(model, self.frame, tags)
+        self._section_cache: Dict[str, dict] = {}
         self.body_length = float(np.ptp(self.xb0[:, 0]))
         gid, cnt = coincidence_groups(self.x0)
         self._gid, self._cnt, self._ngroups = jnp.asarray(gid), jnp.asarray(cnt, float), int(cnt.shape[0])
@@ -194,6 +195,8 @@ class DesignSpace:
                 comps.append(self._blend_component(r))
             if r.kind == "fuselage" and chine_stations > 0:
                 comps.append(self._chine_component(r, chine_stations))
+            if r.kind == "fuselage" and flatten and self.rules.max_flatten > 0:
+                comps.append(self._flatten_component(r))
         if ffd_shape is not None:
             if ffd_max_move is None:
                 mm = self.rules.max_move_mm
@@ -381,10 +384,14 @@ class DesignSpace:
         return _Component([f"{r.name}_blend"], np.array([-0.3]), np.array([1.0]), fn,
                           dict(describe=lambda t: {f"{r.name}_blend": float(t[0])}))
 
-    def _chine_component(self, r: Region, n_stations: int) -> _Component:
+    def _sections(self, r: Region) -> dict:
+        """Station table of a fuselage region measured on the original skin: bin centres ``ctr`` along
+        the length, half width ``b``, chine height ``zc`` (height of the widest point) and the heights
+        ``hu`` / ``hd`` of the crown above and the belly below it; ``x0`` / ``x1`` nose-to-tail range."""
+        if r.name in self._section_cache:
+            return self._section_cache[r.name]
         patches = self.model.patches
         layout = control_layout(patches)
-        # sample the fuselage skin to measure every station: half width, chine height, heights above / below
         pid, uu, vv = [], [], []
         for i in r.patches:
             p = patches[i]
@@ -410,6 +417,47 @@ class DesignSpace:
             zc[k] = z[ya > 0.9 * b[k]].mean()
             hu[k], hd[k] = z.max() - zc[k], zc[k] - z.min()
         ok = ~np.isnan(b)
+        out = dict(ctr=ctr[ok], b=b[ok], zc=zc[ok], hu=hu[ok], hd=hd[ok], x0=float(x0), x1=float(x1))
+        self._section_cache[r.name] = out
+        return out
+
+    def _flatten_component(self, r: Region) -> _Component:
+        """One variable ``a``: the fuselage depth is squeezed by the factor (1 - a) towards its belly
+        line and its width grows by 1 / (1 - a), so every section keeps its area (volume held) and the
+        lowest and highest points of the aircraft stay where they are. Fin roots follow the crown and
+        fade to no movement at the fin tips; wings and stores ride down rigidly with the fuselage
+        side at their root station."""
+        sec = self._sections(r)
+        xi, y, z = self.xb0[:, 0], self.xb0[:, 1], self.xb0[:, 2]
+        belly = np.interp(xi, sec["ctr"], sec["zc"] - sec["hd"])
+        wz = r.weight * (z - belly)
+        wy = r.weight * y
+        for q in self.regions:
+            m = q.weight > 0
+            if q is r or q.kind == "fuselage" or not m.any():
+                continue
+            s = self._span_coord(q)
+            if q.kind == "tail":
+                tau = np.clip(s / max(s[m].max(), 1e-300), 0.0, 1.0)
+                wz = wz + q.weight * (z - belly) * (1.0 - tau) ** 2
+            else:
+                root = m & (s <= 0.25 * s[m].max()) if s[m].max() > 0 else m
+                wz = wz + q.weight * float(np.mean(z[root] - belly[root]))
+        wzj, wyj = jnp.asarray(wz), jnp.asarray(wy)
+
+        def fn(t):
+            a = t[0]
+            dz = -a * wzj
+            dy = wyj * (1.0 / (1.0 - a) - 1.0)
+            return jnp.stack([jnp.zeros_like(dz), dy, dz], 1)
+
+        return _Component([f"{r.name}_flatten"], np.array([0.0]), np.array([float(self.rules.max_flatten)]), fn,
+                          dict(describe=lambda t: {f"{r.name}_flatten": float(t[0])}))
+
+    def _chine_component(self, r: Region, n_stations: int) -> _Component:
+        sec = self._sections(r)
+        ctr, b, zc, hu, hd, x0, x1 = (sec[k] for k in ("ctr", "b", "zc", "hu", "hd", "x0", "x1"))
+        ok = np.ones(len(ctr), bool)
         tiny = 1e-6 * self.body_length
         xi = self.xb0[:, 0]
         bi = np.maximum(np.interp(xi, ctr[ok], b[ok]), tiny)

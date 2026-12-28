@@ -182,6 +182,7 @@ class GeometryModel:
         self.spacing = float(spacing) if spacing else self.body_length / 150.0
         self.sampler = SurfaceSampler(model, self.spacing)
         self.keep_in = list(keep_in)
+        self.wall = np.zeros(len(self.keep_in))  # wall clearance per keep-in [model units], set below
         self._R = jnp.asarray(self.frame.R)
         self._origin = jnp.asarray(self.frame.origin)
         self._w = jnp.asarray(control_layout(model).weights)
@@ -193,6 +194,17 @@ class GeometryModel:
         self._ext = jnp.asarray(self.exterior)
         self._rho = np.log(max(self.sampler.n, 2)) / (0.002 * self.body_length)  # soft-min offset 0.2 % of length
         self.volume0 = float(self.volume(x0))
+        self.notes: List[str] = []
+        if self.keep_in and self.rules.min_wall_clearance_m > 0:
+            # skin-to-component wall of the stealth rules; where the original aircraft is already
+            # closer than that, the original margin is held instead (true to scale wins)
+            want = self.rules.min_wall_clearance_m / self.length_scale
+            m0 = np.asarray(self.keep_in_margins(x0))
+            self.wall = np.clip(np.minimum(want, m0 - 1e-6 * self.body_length), 0.0, None)
+            for k, w_, m in zip(self.keep_in, self.wall, m0):
+                if w_ < want:
+                    self.notes.append(f"keep-in {k.name}: the original skin is {m * self.length_scale * 1e3:.1f} mm away, "
+                                      f"less than the {self.rules.min_wall_clearance_m * 1e3:g} mm wall; holding the original margin")
         self.extents0 = np.asarray(self.extents(x0))
         # sharp edges for the alignment rule
         f_edge = _config.C0 / (6.0 * self.spacing * self.length_scale)
@@ -395,7 +407,7 @@ class GeometryModel:
             tol = self.rules.dimension_tolerance
             out.append(jnp.stack([tol - rel, tol + rel], 1).reshape(-1))
         if self.keep_in:
-            out.append(self.keep_in_margins(x) / self.body_length)
+            out.append((self.keep_in_margins(x) - jnp.asarray(self.wall)) / self.body_length)
         if self.rules.max_move_mm is not None:
             budget = self.rules.max_move_mm * 1e-3 / self.length_scale
             out.append(jnp.atleast_1d(1.0 - self.max_move(x) / budget))

@@ -59,7 +59,7 @@ def analyze(
     azs = np.arange(az[0], az[1] + 0.5 * az[2], az[2])
     freqs = np.asarray(cfg.sweep.frequencies_hz)
     typer.echo(f"{cfg.cad_file}: {len(model.patches)} NURBS faces, {len(freqs)} frequencies, {len(azs)} azimuths")
-    res = solve_rcs(model, freqs, Directions.monostatic_grid(azs, [el]), cfg.length_scale, cfg.solver)
+    res = solve_rcs(model, freqs, Directions.monostatic_grid(azs, [el]), cfg.length_scale, cfg.solver, cfg.boundary)
     typer.echo(f"surface nodes: {res.stats['nodes']:,} (at most {res.stats['batch_nodes']:,} in memory at once)")
     np.savez_compressed(out / "rcs.npz", freqs=freqs, az=azs, el=el, sigma=res.sigma, amplitudes=res.amplitudes)
     summary = {p: {f"{f/1e9:g} GHz": float(10 * np.log10(max(res.pol(p)[i].mean(), 1e-30))) for i, f in enumerate(freqs)}
@@ -81,7 +81,8 @@ def analyze(
     fig.savefig(out / "rcs_polar.png", dpi=150, bbox_inches="tight")
     plt.close(fig)
     if hrrp and hrrp_az is not None:
-        x, prof = range_profile(model, float(freqs.min()), float(freqs.max()), hrrp_az, el, cfg.length_scale, config=cfg.solver)
+        x, prof = range_profile(model, float(freqs.min()), float(freqs.max()), hrrp_az, el, cfg.length_scale, config=cfg.solver,
+                                boundary=cfg.boundary)
         np.savez_compressed(out / "hrrp.npz", x=x, profile=prof)
         fig, ax = plt.subplots(figsize=(8, 4))
         for name, (i, j) in (("HH", (0, 0)), ("VV", (1, 1))):

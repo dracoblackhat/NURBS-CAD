@@ -182,10 +182,10 @@ def test_move_budget_and_deviation_map(toy, design, tmp_path):
     rules = StealthDesignRules(max_move_mm=5.0)
     g = GeometryModel(toy, rules=rules, frame=design.frame, spacing=0.02)
     assert g.constraint_names()[-1] == "move_budget"
-    d = DesignSpace(toy, rules=rules, chine_stations=0, sweep=False, cant=False, blend=False)
+    d = DesignSpace(toy, rules=rules, chine_stations=0, sweep=False, cant=False, blend=False, flatten=False)
     assert np.all(d.upper <= 0.005 + 1e-12)  # the cage itself cannot move anything farther than the budget
     # with a budget every variable's range is tied to it: none can, alone, move the skin much past it,
-    # and a rule range that is out of reach (15 deg of cant on an upright fin) gives way to the budget
+    # and a rule range that is out of reach (25 deg of cant on an upright fin) gives way to the budget
     full = DesignSpace(toy, rules=rules)
     assert np.abs(np.asarray(full.apply_jit(full.theta0)) - full.x0).max() == 0.0  # the start is the original
     assert any("tail_cant" in n for n in full.notes)

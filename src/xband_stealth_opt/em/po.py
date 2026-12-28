@@ -45,6 +45,7 @@ class Nodes(NamedTuple):
     dS: jnp.ndarray  # (P,) area weight [m^2] (0 on padding and trimmed-away nodes)
     pid: jnp.ndarray  # (P,) patch index
     two_sided: jnp.ndarray  # (P,) bool: open sheet, scatters from whichever side faces the radar
+    taper: Optional[jnp.ndarray] = None  # (P,) 0..1 edge-taper weight (1 at a treated edge), None = no taper
 
 
 class MaterialTable(NamedTuple):
@@ -55,6 +56,7 @@ class MaterialTable(NamedTuple):
     r_tm: jnp.ndarray  # (F, M * n_theta)
     zone: jnp.ndarray  # (n_patches,) material index of every patch
     n_theta: int
+    edge_eta: Optional[jnp.ndarray] = None  # (F,) normalised surface impedance at a tapered edge
 
 
 def nodes_from_grid(x, w, grid, two_sided_patch, scale: float, second: bool = False):
@@ -162,6 +164,14 @@ def po_amplitudes(
             E = jnp.exp(1j * k[:, None] * (r @ (so - ki))[None, :])  # (F, P)
             rte = material.r_te[:, i0] * (1 - wi) + material.r_te[:, i0 + 1] * wi  # (F, P)
             rtm = material.r_tm[:, i0] * (1 - wi) + material.r_tm[:, i0 + 1] * wi
+            if nodes.taper is not None and material.edge_eta is not None:
+                # impedance taper: eta = eta_edge * s falls from the edge value (s = 1) to the
+                # face's own boundary condition (s = 0)
+                s = nodes.taper[None, :]
+                eta = material.edge_eta[:, None] * s
+                cc = c[None, :]
+                rte = (eta * cc - 1.0) / (eta * cc + 1.0) + (rte + 1.0) * (1.0 - s)
+                rtm = (eta - cc) / (eta + cc + 1e-12) + (rtm + 1.0) * (1.0 - s)
             out = 0.5 * (E @ G0 - (E * rtm) @ G1 - (E * rte) @ G2)  # (F, 4)
             return out.reshape(-1, 2, 2)
 

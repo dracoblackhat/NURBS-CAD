@@ -45,12 +45,13 @@ def sector_directions(sectors: Sequence, frame=None):
 class RcsObjective:
     """Holds the streaming engine for one aircraft and one :class:`..schemas.RunConfig`."""
 
-    def __init__(self, model, cfg, frame=None, solver=None):
+    def __init__(self, model, cfg, frame=None, solver=None, edge_lines=None):
         self.cfg = cfg
         self.freqs = np.asarray(cfg.sweep.frequencies_hz, float)
         self.directions, self.weights = sector_directions(cfg.sectors, frame)
         self.pols = [POL_INDEX[p] for p in cfg.sweep.polarizations]
-        self.engine = make_engine(model, self.freqs, self.directions, cfg.length_scale, solver or cfg.solver)
+        self.engine = make_engine(model, self.freqs, self.directions, cfg.length_scale, solver or cfg.solver,
+                                  boundary=cfg.boundary, edge_lines=edge_lines, frame=frame)
         self._k2 = jnp.asarray((2 * np.pi * self.freqs / 299792458.0) ** 2 / np.pi)
         self._wa = jnp.asarray(self.weights)
         self.p = float(cfg.peak_norm)

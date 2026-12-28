@@ -94,8 +94,8 @@ class StealthDesignRules(_Base):
 
     planform_alignment_deg: List[float] = Field(default_factory=lambda: [45.0])
     alignment_tolerance_deg: float = 2.0
-    chine_wedge_angle_deg: Tuple[float, float] = (30.0, 70.0)  # allowed included angle of the chine
-    tail_cant_deg: Tuple[float, float] = (15.0, 40.0)  # allowed outward cant of the vertical tails
+    chine_wedge_angle_deg: Tuple[float, float] = (15.0, 70.0)  # range of the chine morph's wedge-angle variable
+    tail_cant_deg: Tuple[float, float] = (25.0, 38.0)  # allowed outward cant of the vertical tails
     symmetric: bool = True  # design variables on one half, mirrored about y = 0
     lock_overall_dimensions: bool = True  # keep length, span and height (true to scale)
     max_move_mm: Optional[float] = None  # cap on how far any surface point may move; None = unlimited
@@ -104,6 +104,32 @@ class StealthDesignRules(_Base):
     dimension_tolerance: float = 0.001  # overall length, span and height may change by at most this fraction
     max_sweep_change_deg: float = 20.0  # how far an edge sweep may move from the original aircraft
     alignment_free_sweep_deg: float = 70.0  # edges swept more than this (tips, chines) are not aligned
+    # ---- hard rules (geometry/stealth_rules.py), held as SLSQP constraints -------------------
+    enforce: bool = True  # False: the rules are only reported
+    priority: Literal["scale", "stealth"] = "stealth"  # which side wins a conflict, see effective()
+    min_dihedral_deviation_deg: float = 25.0  # junction angles must stay this far from 90 deg
+    min_fuselage_aspect: float = 2.2  # width / height of every fuselage station
+    max_chine_angle_deg: float = 35.0  # included angle of the fuselage side edge
+    fuselage_stations: int = 6
+    max_flatten: float = 0.45  # largest fraction the fuselage depth may be squeezed by (width grows to hold area)
+    los_az_deg: Tuple[float, float] = (-45.0, 45.0)  # threat cone for the intake line-of-sight rule
+    los_el_deg: Tuple[float, float] = (-15.0, 15.0)
+    los_step_deg: float = 7.5
+    exhaust_el_deg: List[float] = Field(default_factory=lambda: [-5.0, -15.0, -30.0, -45.0])
+    exhaust_az_step_deg: float = 30.0
+    los_tolerance: float = 0.01  # largest visible fraction of a compressor / turbine face
+    min_wall_clearance_m: float = 0.02  # skin to keep-in volume, on top of each volume's own clearance
+    remove_external_stores: Optional[bool] = None  # None: only when priority is "stealth"
+
+    def effective(self) -> "StealthDesignRules":
+        """The rules as applied. With ``priority = "stealth"`` the true-to-scale limits that stop the
+        hard rules being reached are lifted: no move budget, edge sweeps free to +-60 deg, external
+        stores removed. Overall length, span and height and the volume are still held."""
+        if self.priority != "stealth":
+            return self.model_copy(update=dict(remove_external_stores=bool(self.remove_external_stores)))
+        return self.model_copy(update=dict(
+            max_move_mm=None, max_sweep_change_deg=max(self.max_sweep_change_deg, 60.0),
+            remove_external_stores=True if self.remove_external_stores is None else self.remove_external_stores))
 
 
 class KeepInBox(_Base):
@@ -149,6 +175,47 @@ class SolverConfig(_Base):
     ram_zones: dict[int, str] = Field(default_factory=dict)  # patch index -> preset spec
 
 
+class RcsGoal(_Base):
+    """The radar cross section the user asks for, over the threat sectors, frequencies and
+    polarisations of the run. The optimiser stops at the first design that meets every value
+    given here and every constraint; with nothing given it runs to convergence."""
+
+    mean_dbsm: Optional[float] = None  # sector mean at or below this
+    peak_dbsm: Optional[float] = None  # largest single look angle at or below this
+    reduction_db: Optional[float] = None  # sector mean this many dB below the original aircraft
+
+    @property
+    def active(self) -> bool:
+        return any(v is not None for v in (self.mean_dbsm, self.peak_dbsm, self.reduction_db))
+
+
+FaceTag = Literal["PEC", "RAM", "COATED_CANOPY", "FSS_RADOME", "ABSORBING_CAVITY", "PORT_LOAD",
+                  "ARRAY_APERTURE", "COMPRESSOR_FACE", "TURBINE_FACE"]
+
+
+class BoundaryConditions(_Base):
+    """Electromagnetic boundary condition of every tagged face and edge (em/materials_and_bc.py).
+    Untagged faces keep ``solver.material`` / ``solver.ram_zones`` (perfect conductor by default)."""
+
+    face_tags: dict[int, FaceTag] = Field(default_factory=dict)  # face index -> tag
+    ram_material: str = "magram:thickness_mm=1.5"  # layer stack of faces tagged RAM
+    ram_edge_taper: bool = False  # impedance taper along leading / trailing edges and chines
+    ram_edge_families: List[Literal["leading", "trailing", "chine", "tip"]] = Field(
+        default_factory=lambda: ["leading", "trailing", "chine"])
+    taper_distance_m: float = 0.10  # d_taper: the taper reaches this far in from the edge
+    edge_impedance: float = 1.0  # normalised surface impedance at the edge (1 = matched to free space)
+    edge_floor_db: float = -15.0  # most the taper may cut the edge-diffraction amplitude by
+    canopy_sheet_resistance: float = 10.0  # ohm / square
+    radome_passband_hz: Tuple[float, float] = (9.2e9, 9.8e9)  # the aircraft's own radar band
+    radome_order: int = 3
+    cavity_loss_db: float = 20.0  # extra two-way loss of a duct termination (stand-in for multi-bounce absorption)
+    sealed_seams: List[Tuple[int, int]] = Field(default_factory=list)  # face pairs whose shared edge does not diffract
+
+    @property
+    def active(self) -> bool:
+        return bool(self.face_tags) or self.ram_edge_taper or bool(self.sealed_seams)
+
+
 class ObjectiveWeights(_Base):
     """J = w_mean * log10(mean sigma) + w_peak * peak sigma [dBsm / 10] + w_alignment * edge-alignment penalty."""
 
@@ -169,6 +236,8 @@ class RunConfig(_Base):
     aero: AeroConstraints = Field(default_factory=AeroConstraints)
     solver: SolverConfig = Field(default_factory=SolverConfig)
     objective: ObjectiveWeights = Field(default_factory=ObjectiveWeights)
+    goal: RcsGoal = Field(default_factory=RcsGoal)
+    boundary: BoundaryConditions = Field(default_factory=BoundaryConditions)
     max_iterations: int = 60
     checkpoint_every: int = 5  # write an intermediate STEP file every this many iterations (0 = never)
     ffd_shape: Optional[Tuple[int, int, int]] = (5, 5, 3)  # free-form cage points (length, span, height); None = off

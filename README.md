@@ -137,6 +137,56 @@ F-16 skin (14.5 m, 10 faces, 32,256 control points) at 12 GHz is 29.7 million no
 tiles out to one process per device and adds the partial sums. Two CPU workers reproduce the single-process value and
 gradient to rounding error in the tests; the CUDA path uses the same code but has not been run on a GPU yet.
 
+**Hard stealth rules and boundary conditions** (`geometry/stealth_rules.py`, `em/materials_and_bc.py`)
+
+The optimiser remodels the aircraft towards an RCS goal you state, with a fixed set of shaping rules held as SLSQP
+constraints. Each rule is measured on the exact NURBS skin and is differentiable in the control points.
+
+| Rule | Measure | Default limit |
+|---|---|---|
+| Planform alignment | sweep of every leading and trailing edge against the nearest target | 45 deg +- 2 deg |
+| Dihedral guard | angle between the two skins along every body junction, distance from 90 deg | >= 25 deg |
+| Fuselage flattening | width / height at 6 stations | >= 2.2 |
+| Chine angle | included angle of the section over the outer 5 % of the half width | <= 35 deg |
+| Tail cant | outward tilt of each fin from the vertical | 25 to 38 deg |
+| Cavity line of sight | share of threat-cone rays that reach a face tagged `COMPRESSOR_FACE` (frontal cone) or `TURBINE_FACE` (from below) | <= 1 % |
+| Keep-in wall | skin to keep-in volume distance, on top of each volume's own clearance | 20 mm |
+| External stores | faces of bodies tagged `store` | 0 |
+
+How a run goes: (1) with `rules.priority: stealth` (the default) the move budget is lifted, edge sweeps may change by
+60 deg and external stores are deleted; (2) a restoration step moves the shape as close to the rules as volume,
+overall length / span / height, keep-ins and the aero limits allow, with no radar solve, and never lets a rule end
+worse than it started; (3) a rule that still cannot be reached is held near the value restoration found and listed
+under `rules_held_at_best` in `summary.json`; (4) the radar descent runs with every rule in the constraint set and
+stops at the first design that meets `goal` and every constraint. `rules.priority: scale` keeps the true-to-scale
+limits instead. `rules.enforce: false` only reports the rules. A new design variable, `fuselage_flatten`, squeezes
+the fuselage towards its belly line and widens it by the inverse factor, so section area and overall height stay.
+
+```yaml
+goal: {reduction_db: 6.0}        # or mean_dbsm / peak_dbsm over the threat sectors
+rules: {priority: stealth, min_fuselage_aspect: 2.2, max_chine_angle_deg: 35, tail_cant_deg: [25, 38]}
+boundary:
+  face_tags: {12: COATED_CANOPY, 3: FSS_RADOME, 40: COMPRESSOR_FACE, 7: RAM}
+  ram_edge_taper: true           # impedance taper within taper_distance_m of leading / trailing edges and chines
+  taper_distance_m: 0.10
+  sealed_seams: [[4, 5]]         # no PTD line integral on the edge shared by faces 4 and 5
+```
+
+Face tags map to boundary operators in the PO integral: `PEC` (default), `RAM` (layer stack `ram_material`),
+`COATED_CANOPY` (opaque resistive sheet, `canopy_sheet_resistance` ohm / square), `FSS_RADOME` (band-pass sheet,
+a conductor outside `radome_passband_hz`), `ABSORBING_CAVITY` / `PORT_LOAD` / `COMPRESSOR_FACE` / `TURBINE_FACE`
+(matched termination with `cavity_loss_db` of extra loss) and `ARRAY_APERTURE` (structural mode only). The edge taper
+ramps the normalised surface impedance from `edge_impedance` at the edge to the face's own condition inboard and
+scales the PTD term of those edges. The same settings apply to `analyze`.
+
+What these do not do: there is no intake or exhaust duct tracing, so a tagged cavity face is an absorbing
+termination and the loss figure is yours to set. Inside its pass band the radome is transparent and nothing behind
+it is modelled. The PTD factor of a RAM-treated edge is an engineering estimate (reflection magnitude at the edge,
+floored at `edge_floor_db`), not an impedance-wedge solution. A minimum fillet radius at junctions is not measured.
+A single fin on the centreline cannot meet the cant rule; that needs a twin-tail layout. The line-of-sight measure
+blurs occluder edges by about one skin sample (1/150 of the body length). Tests cover the line-of-sight measure on
+a synthetic wall and the plumbing on the toy aircraft; no model with a real duct has been run.
+
 **Validation** (`xband-stealth-opt validate`, also run by `tests/xband/test_em_benchmarks.py`):
 
 | Check | Result | Limit |

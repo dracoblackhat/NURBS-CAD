@@ -130,16 +130,51 @@ def fuse_solids(shape: TopoDS_Shape) -> TopoDS_Shape:
         exp.Next()
     if len(solids) < 2:
         return shape
-    out = solids[0]
-    for s in solids[1:]:
-        op = BRepAlgoAPI_Fuse(out, s)
-        op.Build()
-        if not op.IsDone():
-            return shape
-        out = op.Shape()
-    if not is_watertight(out) or _volume(out) <= 0:
-        return shape
-    return out
+    # a shell sewn from faces can come out inside-out (negative volume): turn it before the union
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Compound
+
+    solids = [s.Reversed() if _volume(s) < 0 else s for s in solids]
+    comp = TopoDS_Compound()
+    bb = BRep_Builder()
+    bb.MakeCompound(comp)
+    for s in solids:
+        bb.Add(comp, s)
+    shape = comp
+    vols = [abs(_volume(s)) for s in solids]
+    lo, hi = max(vols) * (1.0 - 1e-6), sum(vols) * (1.0 + 1e-6)
+
+    def union(fuzzy: float):
+        from OCP.TopTools import TopTools_ListOfShape
+
+        out = solids[0]
+        for s in solids[1:]:
+            if fuzzy > 0:
+                op = BRepAlgoAPI_Fuse()
+                args, tools = TopTools_ListOfShape(), TopTools_ListOfShape()
+                args.Append(out)
+                tools.Append(s)
+                op.SetArguments(args)
+                op.SetTools(tools)
+                op.SetFuzzyValue(fuzzy)
+            else:
+                op = BRepAlgoAPI_Fuse(out, s)
+            op.Build()
+            if not op.IsDone():
+                return None
+            out = op.Shape()
+        # a union can be no smaller than its largest part and no larger than the sum of the parts;
+        # OpenCascade sometimes returns a closed but wrong solid for near-tangent bodies
+        if not is_watertight(out) or not lo <= _volume(out) <= hi:
+            return None
+        return out
+
+    size = float(np.cbrt(sum(vols)))
+    for fuzzy in (0.0, 1e-6 * size, 1e-4 * size):
+        out = union(fuzzy)
+        if out is not None:
+            return out
+    return shape
 
 
 def export_step(
@@ -158,7 +193,18 @@ def export_step(
     (fuselage, wing, tails built as separate shells) are united into one solid.
     """
     patches = model_or_patches.patches if isinstance(model_or_patches, CadModel) else model_or_patches
-    shape = build_shape(patches, tol=tol)
+    bodies = getattr(model_or_patches, "bodies", None)
+    if bodies is not None and len(set(bodies)) > 1 and len(bodies) == len(patches):
+        # sew every closed body on its own: faces of different bodies that happen to touch
+        # (a fin root on a wing surface) must not be stitched to each other
+        from OCP.TopoDS import TopoDS_Compound
+
+        bb, shape = BRep_Builder(), TopoDS_Compound()
+        bb.MakeCompound(shape)
+        for b in dict.fromkeys(bodies):
+            bb.Add(shape, build_shape([p for p, q in zip(patches, bodies) if q == b], tol=tol))
+    else:
+        shape = build_shape(patches, tol=tol)
     if fuse:
         shape = fuse_solids(shape)
     if require_watertight and not is_watertight(shape):

@@ -67,6 +67,9 @@ class Problem:
     mat_tm: Optional[np.ndarray] = None
     mat_zone: Optional[np.ndarray] = None  # (n_patches,) int
     mat_n_theta: int = 0
+    taper: Optional[np.ndarray] = None  # (n_tiles, T, T) edge-taper weight of every node; None = no taper
+    edge_eta: Optional[np.ndarray] = None  # (F,) normalised surface impedance at a tapered edge
+    notes: List[str] = field(default_factory=list)  # what the boundary-condition mapping did
     shadow_width: float = 0.0
     vis_res: int = 1024
     vis_center: np.ndarray = field(default_factory=lambda: np.zeros(3))
@@ -101,12 +104,18 @@ def build_problem(
     max_elements: int = 2**22,
     angle_chunk: int = 32,
     freq_chunk: int = 8,
+    boundary=None,
+    edge_lines=None,
+    frame=None,
 ) -> Problem:
     """Tabulate a model for the engine.
 
     ``materials``: None (perfect conductor), one stack / preset string, or a
     list of stacks with ``patch_material[i]`` the stack index of patch i
     (RAM zones). ``bounce``: True or a dict of :func:`bounce.default_settings` overrides.
+    ``boundary``: a :class:`..schemas.BoundaryConditions`; its face and edge tags are mapped to
+    boundary operators by :func:`materials_and_bc.apply_boundary` (``edge_lines``: extra (n, 3)
+    points [model units] of edges to taper, ``frame``: body axes used to name edge families).
     """
     patches = getattr(model, "patches", model)
     freqs = np.atleast_1d(np.asarray(freqs, float))
@@ -158,6 +167,10 @@ def build_problem(
             else:
                 zone = np.asarray(patch_material, np.int64)
             prob.mat_zone, prob.mat_n_theta = zone, int(n_theta)
+    if boundary is not None and getattr(boundary, "active", True):
+        from .materials_and_bc import apply_boundary
+
+        apply_boundary(prob, model, boundary, edges_all, n_theta=n_theta, edge_lines=edge_lines, frame=frame)
     return prob
 
 
@@ -221,6 +234,7 @@ class RcsEngine:
         has_mat = p.mat_te is not None
         zone = jnp.asarray(p.mat_zone) if has_mat else None
         Tn = p.mat_n_theta
+        has_taper = has_mat and p.taper is not None
 
         def vis_mask(r, n, ki, so, ctx):
             if not use_vis:
@@ -238,10 +252,12 @@ class RcsEngine:
         def stack_ri(I):
             return jnp.stack([I.real, I.imag])
 
-        def surface_unit(x, grid, ki, so, ei, eo, k, te, tm, ctx):
+        def surface_unit(x, grid, ki, so, ei, eo, k, te, tm, ctx, eta=None, tp=None):
             nodes, _ = po.nodes_from_grid(x, w, grid, two_sided, scale)
+            if has_taper:
+                nodes = nodes._replace(taper=tp.reshape(-1))
             v = vis_mask(nodes.r, nodes.n, ki, so, ctx)
-            mt = po.MaterialTable(te, tm, zone, Tn) if has_mat else None
+            mt = po.MaterialTable(te, tm, zone, Tn, eta if has_taper else None) if has_mat else None
             return stack_ri(po.po_amplitudes(nodes, k, ki, so, ei, eo, v, mt, sw))
 
         def edge_unit(x, ki, so, ei, eo, k, ctx):
@@ -307,6 +323,15 @@ class RcsEngine:
             return z, z
         return jnp.asarray(p.mat_te[fi]), jnp.asarray(p.mat_tm[fi])
 
+    def _taper(self, fi, ids):
+        """Extra arguments of the surface kernel when an edge taper is on: (eta chunk, taper of the tiles)."""
+        p = self.problem
+        if p.mat_te is None or p.taper is None:
+            return ()
+        tp = np.zeros((self.B,) + p.taper.shape[1:])
+        tp[: len(ids)] = p.taper[ids]
+        return self._jnp.asarray(p.edge_eta[fi]), self._jnp.asarray(tp)
+
     def _sweep(self, x, G=None):
         """Forward pass (``G`` None) -> Y (2, F, A, 2, 2); reverse pass -> dL/dx (N, 3)."""
         jnp = self._jnp
@@ -336,10 +361,11 @@ class RcsEngine:
                     for ids in self.t_chunks:
                         grid = p.tiles.batch(ids, self.B)
                         grid = type(grid)(*[jnp.asarray(a) for a in grid])
+                        extra = self._taper(fi, ids)
                         if forward:
-                            acc = acc + self._surface(x, grid, *ang, k, te, tm, zb)
+                            acc = acc + self._surface(x, grid, *ang, k, te, tm, zb, *extra)
                         else:
-                            grad = grad + self._surface_vjp(g, x, grid, *ang, k, te, tm, zb)
+                            grad = grad + self._surface_vjp(g, x, grid, *ang, k, te, tm, zb, *extra)
                         self.stats["surface_calls"] += 1
                 if do_edges:
                     if forward:
