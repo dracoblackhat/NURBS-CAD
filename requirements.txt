@@ -2,3 +2,10 @@ cadquery>=2.4        # provides OCP (OpenCascade bindings)
 numpy
 geomdl               # optional: NurbsPatch.to_geomdl()
 pytest
+scipy                # aircraft_editor: face matching, airfoil resampling
+pydantic>=2          # aircraft_editor: AircraftDesignIR
+fastapi              # aircraft_editor: REST + WebSocket service
+uvicorn[standard]
+python-multipart     # aircraft_editor: STEP / blueprint uploads
+httpx                # tests: FastAPI TestClient
+pillow               # optional: blueprint image size

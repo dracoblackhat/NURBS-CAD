@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+node_modules/
+aircraft_editor/frontend/dist/
+*.tsbuildinfo
