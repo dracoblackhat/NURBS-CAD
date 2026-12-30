@@ -121,7 +121,11 @@ export function FuselageHandles({ comp }: { comp: FuselageComponent }) {
         drag={{
           label: `Move station ${st.station_id}`,
           plane: (e, inv) => axisPlane(c, e, inv),
-          move: (p) => tool === 'station' && edit((d) => moveStationX(d, st.station_id, p.x)),
+          move: (p) => {
+            const s = useEditor.getState()
+            if (s.selection.stationId !== st.station_id) s.select({ componentId: comp.id, stationId: st.station_id })
+            if (tool === 'station') edit((d) => moveStationX(d, st.station_id, p.x))
+          },
           click: () => useEditor.getState().select({ componentId: comp.id, stationId: st.station_id }),
         }}
       />,
@@ -142,7 +146,8 @@ export function FuselageHandles({ comp }: { comp: FuselageComponent }) {
       )
       out.push(sizeHandle(`w${st.station_id}`, n / 4, 0, 1), sizeHandle(`h${st.station_id}`, 0, 1, 1))
     }
-    if ((tool === 'vertex' && isSel) || tool === 'crease') {
+    // every ring shows its points, so a point can be grabbed without selecting the station first
+    if (tool === 'vertex' || tool === 'crease') {
       for (let k = 0; k < n; k++) {
         const stored = st.vertices.find((v) => v.index === (comp.symmetry_y && k > n / 2 ? n - k : k))
         const sharp = l.sharp[k] === 1
@@ -156,13 +161,14 @@ export function FuselageHandles({ comp }: { comp: FuselageComponent }) {
             world={world}
             color={color}
             shape={sharp ? 'diamond' : 'sphere'}
-            size={tool === 'crease' ? (sharp ? 0.75 : 0.5) : sharp ? 0.85 : 0.7}
+            size={(tool === 'crease' ? (sharp ? 0.75 : 0.5) : sharp ? 0.85 : 0.7) * (isSel || tool === 'crease' ? 1 : 0.72)}
             drag={{
               label: tool === 'crease' ? 'Toggle crease' : `Sculpt vertex ${k}`,
               plane: stationPlane(st.x),
               move: (p) => {
                 if (tool !== 'vertex' || stored?.locked) return
                 const s = useEditor.getState()
+                if (s.selection.stationId !== st.station_id) s.select({ componentId: comp.id, stationId: st.station_id, vertices: [k] })
                 edit((d) => moveVertex(d, st.station_id, k, p.y, p.z, s.uiMode === 'sculpt' ? s.softRadius : 0))
               },
               click: (e) => {

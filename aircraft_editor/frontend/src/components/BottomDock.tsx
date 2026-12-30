@@ -4,7 +4,7 @@ import { useRef, useState } from 'react'
 import { AERO_PATCH_TYPES, RCS_MATERIALS, newAttachment, newBlueprint, newFuselage, newKeepIn, newLifting, newRule, uid } from '../ir/types'
 import type { AeroPatchType, AircraftDesignIR, PropulsionImport, RcsMaterial, Vec3 } from '../ir/types'
 import { paintAnchors } from '../state/edits'
-import { allIds, findComponent, upload, useEditor } from '../state/store'
+import { allIds, findComponent, pickTool, upload, useEditor } from '../state/store'
 import type { Tool } from '../state/store'
 import { AERO_COLORS, RCS_COLORS } from './Viewport'
 
@@ -178,14 +178,9 @@ export function BottomDock() {
   const setEditor = useEditor((s) => s.set)
   const chineWholeLine = useEditor((s) => s.chineWholeLine)
   const [adding, setAdding] = useState(false)
-  const pickTool = (t: Tool) => {
-    setEditor('tool', t)
-    const st = useEditor.getState()
-    if (t === 'paint' && st.colorMode === 'component') setEditor('colorMode', 'rcs')
-  }
   return (
     <div className="border-t border-slate-800 bg-[#0f1620]">
-      <div className="flex items-center gap-3 px-3 py-1.5">
+      <div className="flex items-center gap-3 whitespace-nowrap px-3 py-1.5">
         <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Select / Sculpt</span>
         <div className="flex gap-1">
           {TOOLS.map((t) => (

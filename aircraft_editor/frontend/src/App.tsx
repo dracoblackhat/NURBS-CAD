@@ -5,7 +5,7 @@ import { LeftPanel } from './components/LeftPanel'
 import { TopBar } from './components/TopBar'
 import { AERO_COLORS, RCS_COLORS, Viewport, useHoveredFace, view } from './components/Viewport'
 import { removeEntity } from './state/edits'
-import { connect, fetchDefault, useEditor } from './state/store'
+import { connect, fetchDefault, findComponent, pickTool, useEditor } from './state/store'
 import type { Tool } from './state/store'
 import * as THREE from 'three'
 
@@ -100,8 +100,7 @@ function useShortcuts() {
         st.redo()
       } else if (mod) return
       else if (TOOL_KEYS[k]) {
-        st.set('tool', TOOL_KEYS[k])
-        if (k === '5' && st.colorMode === 'component') st.set('colorMode', 'rcs')
+        pickTool(TOOL_KEYS[k])
       } else if (k === 'tab') {
         e.preventDefault()
         st.set('uiMode', st.uiMode === 'sculpt' ? 'cad' : 'sculpt')
@@ -144,15 +143,16 @@ function Hint() {
   const tool = useEditor((s) => s.tool)
   const calibrating = useEditor((s) => s.calibrating)
   const last = useEditor((s) => s.lastAction)
+  const kind = useEditor((s) => findComponent(s.ir, s.selection.componentId)?.kind ?? null)
   const text = calibrating
     ? calibrating.points.length < 2
       ? `Ruler calibration: click point ${calibrating.points.length + 1} of 2 on the blueprint. Esc cancels.`
       : 'Ruler calibration: enter the real distance in the inspector on the right.'
     : {
         object: 'Object: click a component, drag the gizmo to move it. Delete removes it.',
-        station: 'Station Loop: drag a ring centre along the body, the orange dots for width and height, wing nodes for sweep, span and chord.',
-        vertex: '3D Vertex: drag loop vertices in the station plane. Soft selection is in the inspector.',
-        crease: 'Crease: click a loop vertex to switch between a sharp chine (C0) and a smooth G2 point.',
+        station: kind === 'lifting_surface' ? 'Station Loop: drag the round nodes for sweep and span, the square nodes for chord.' : 'Station Loop: drag a blue box to slide that ring along the body. Click a box, then drag its orange dots for width and height.',
+        vertex: kind === 'fuselage' ? 'Vertex: drag any dot on a ring; it moves in that ring\'s plane and its neighbours follow (Soft selection, right panel). Grey dots are locked.' : 'Vertex sculpting works on fuselage bodies. Click a fuselage, canopy or pod.',
+        crease: kind === 'fuselage' ? 'Crease: click a dot to switch it between a sharp chine (red diamond) and smooth.' : 'Creases belong to fuselage bodies. Click a fuselage, canopy or pod.',
         paint: 'Face Zone Paint: pick a material or patch type below, then click or lasso faces of the exact B-Rep.',
       }[tool]
   return (

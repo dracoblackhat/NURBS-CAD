@@ -69,7 +69,7 @@ export function TopBar() {
   const dot = status === 'error' ? 'bg-rose-500' : status === 'offline' ? 'bg-slate-500' : status === 'compiling' || !fresh ? 'bg-amber-400 animate-pulse' : canonical ? 'bg-emerald-400' : 'bg-sky-400 animate-pulse'
   const text = status === 'error' || status === 'offline' ? statusText : !fresh ? 'Proxy preview · exact B-Rep rebuilding' : canonical ? statusText || 'B-Rep current · face indices verified' : 'B-Rep current · verifying STEP order'
   return (
-    <div className="flex h-11 items-center gap-2 border-b border-slate-800 bg-[#0f1620] px-3">
+    <div className="flex h-11 items-center gap-2 whitespace-nowrap border-b border-slate-800 bg-[#0f1620] px-3">
       <div className="mr-1 text-[13px] font-semibold tracking-tight text-slate-100">Aircraft Design Editor</div>
       <div className="flex rounded-full bg-slate-800 p-0.5 ring-1 ring-slate-700" title="Both modes edit the same parametric model (Tab)">
         {(
@@ -85,20 +85,20 @@ export function TopBar() {
       </div>
       <div className="mx-1 h-5 w-px bg-slate-800" />
       <button className={btn} disabled={!past.length} title={past.length ? `Undo ${past[past.length - 1].label} (Ctrl+Z)` : 'Nothing to undo'} onClick={() => st().undo()}>
-        ↶ Undo
+        ↶
       </button>
       <button className={btn} disabled={!future.length} title={future.length ? `Redo ${future[future.length - 1].label} (Ctrl+Shift+Z)` : 'Nothing to redo'} onClick={() => st().redo()}>
-        ↷ Redo
+        ↷
       </button>
       <button className={`${btn} !bg-sky-500/20 !text-sky-200 ring-1 ring-sky-500/50`} title="Recompile the exact OCP B-Rep now, including keep-in checks (R)" onClick={() => st().rebuild()}>
         ⟳ Rebuild CAD
       </button>
       <div className="mx-1 h-5 w-px bg-slate-800" />
-      <span className="text-[10px] uppercase tracking-wider text-slate-500">Show</span>
+      <span className="hidden text-[10px] uppercase tracking-wider text-slate-500 2xl:inline">Show</span>
       <div className="w-[92px]">
         <Sel<ViewMode> value={viewMode} options={['auto', 'proxy', 'brep']} labels={{ auto: 'Auto', proxy: 'Proxy mesh', brep: 'Exact B-Rep' }} onChange={(v) => setEditor('viewMode', v)} />
       </div>
-      <span className="text-[10px] uppercase tracking-wider text-slate-500">Colour</span>
+      <span className="hidden text-[10px] uppercase tracking-wider text-slate-500 2xl:inline">Colour</span>
       <div className="w-[96px]">
         <Sel<ColorMode> value={colorMode} options={['component', 'rcs', 'aero', 'paint']} labels={{ component: 'Component', rcs: 'RCS material', aero: 'Aero patch', paint: 'Paint colour' }} onChange={(v) => setEditor('colorMode', v)} />
       </div>
@@ -109,8 +109,8 @@ export function TopBar() {
           </button>
         ))}
       </div>
-      <div className="ml-auto flex items-center gap-2">
-        <div className="flex max-w-[330px] items-center gap-1.5 truncate text-[11px] text-slate-400" data-status={status === 'error' ? 'error' : !fresh ? 'stale' : canonical ? 'verified' : 'unverified'}>
+      <div className="ml-auto flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 max-w-[330px] items-center gap-1.5 truncate text-[11px] text-slate-400" data-status={status === 'error' ? 'error' : !fresh ? 'stale' : canonical ? 'verified' : 'unverified'}>
           <span className={`h-2 w-2 shrink-0 rounded-full ${dot}`} />
           <span className="truncate" title={text}>{text}</span>
         </div>

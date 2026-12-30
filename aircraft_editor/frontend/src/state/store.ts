@@ -276,6 +276,19 @@ export const useEditor = create<EditorState>((set, get) => ({
 
 export const isFresh = (s: EditorState) => s.compiled.glb !== null && s.compiled.glbSeq === s.geomVersion
 
+/** Switch tool. A sculpt tool with nothing sculptable selected picks the first body, so handles show at once. */
+export function pickTool(t: Tool) {
+  const st = useEditor.getState()
+  st.set('tool', t)
+  if (t === 'paint' && st.colorMode === 'component') st.set('colorMode', 'rcs')
+  if (t !== 'station' && t !== 'vertex' && t !== 'crease') return
+  const cur = st.ir?.components.find((c) => c.id === st.selection.componentId)
+  const ok = cur && (cur.kind === 'fuselage' || (t === 'station' && cur.kind === 'lifting_surface'))
+  if (ok) return
+  const first = st.ir?.components.find((c) => c.kind === 'fuselage' && c.visible)
+  if (first) st.select({ componentId: first.id })
+}
+
 export function findComponent(ir: AircraftDesignIR | null, id: string | null): Component | null {
   return ir?.components.find((c) => c.id === id) ?? null
 }

@@ -245,6 +245,8 @@ function BrepMesh() {
       }
       return
     }
+    // while sculpting, a stray click on the body being edited must not drop its selected ring
+    if (st.tool !== 'object' && st.selection.componentId === f.component_id) return
     st.select({ componentId: f.component_id, faces: [f.face_index] })
   }
   return (
@@ -546,7 +548,7 @@ export function Viewport() {
   const dragging = useEditor((s) => s.drag !== null)
   const lasso = useEditor((s) => s.tool === 'paint' && s.paint.lasso)
   return (
-    <Canvas camera={{ position: [-6, -13, 7], fov: 40, near: 0.05, far: 2000, up: [0, 0, 1] }} gl={{ antialias: true, preserveDrawingBuffer: true }} dpr={[1, 2]} onPointerMissed={() => !useEditor.getState().drag && useEditor.getState().tool !== 'paint' && useEditor.getState().select({})}>
+    <Canvas camera={{ position: [-6, -13, 7], fov: 40, near: 0.05, far: 2000, up: [0, 0, 1] }} gl={{ antialias: true, preserveDrawingBuffer: true }} dpr={[1, 2]} onPointerMissed={() => !useEditor.getState().drag && useEditor.getState().tool === 'object' && useEditor.getState().select({})}>
       <color attach="background" args={['#10161f']} />
       <hemisphereLight args={['#dfe8f5', '#28303c', 0.9]} />
       <directionalLight position={[-8, -10, 14]} intensity={1.6} />
