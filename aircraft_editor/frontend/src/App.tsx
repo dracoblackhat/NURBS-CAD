@@ -256,7 +256,8 @@ export function App() {
     fetchDefault()
       .then((ir) => {
         if (dead) return
-        useEditor.getState().load(ir, 'Load example')
+        // start with an empty scene; the Example button loads the starter aircraft
+        useEditor.getState().load({ ...ir, name: 'Untitled design', components: [], keep_ins: [], zone_rules: [], blueprints: [] }, 'New design')
         useEditor.setState({ past: [], future: [] })
         connect()
       })
@@ -268,7 +269,7 @@ export function App() {
   if (!ready)
     return (
       <div className="flex h-full items-center justify-center text-[13px] text-slate-400">
-        {error ? `Cannot reach the geometry server (${error}). Start it with: python -m aircraft_editor` : 'Loading the example aircraft…'}
+        {error ? `Cannot reach the geometry server (${error}). Start it with: python -m aircraft_editor` : 'Starting…'}
       </div>
     )
   return (

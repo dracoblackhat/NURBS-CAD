@@ -769,7 +769,8 @@ function Scene() {
   const hasGlb = useEditor((s) => s.compiled.glb !== null)
   const sel = useEditor((s) => s.selection)
   if (!ir) return null
-  const showBrep = viewMode === 'brep' ? hasGlb : viewMode === 'auto' ? fresh : false
+  const hasBodies = useEditor((s) => (s.ir?.components.length ?? 0) > 0)
+  const showBrep = hasBodies && (viewMode === 'brep' ? hasGlb : viewMode === 'auto' ? fresh : false)
   const selected = findComponent(ir, sel.componentId)
   const editing = tool === 'station' || tool === 'vertex' || tool === 'crease'
   return (

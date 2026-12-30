@@ -66,8 +66,9 @@ export function TopBar() {
   const [exporting, setExporting] = useState(false)
   const file = useRef<HTMLInputElement>(null)
   const st = useEditor.getState
-  const dot = status === 'error' ? 'bg-rose-500' : status === 'offline' ? 'bg-slate-500' : status === 'compiling' || !fresh ? 'bg-amber-400 animate-pulse' : canonical ? 'bg-emerald-400' : 'bg-sky-400 animate-pulse'
-  const text = status === 'error' || status === 'offline' ? statusText : !fresh ? 'Proxy preview · exact B-Rep rebuilding' : canonical ? statusText || 'B-Rep current · face indices verified' : 'B-Rep current · verifying STEP order'
+  const empty = useEditor((s) => (s.ir?.components.length ?? 0) === 0)
+  const dot = empty && status !== 'offline' ? 'bg-slate-500' : status === 'error' ? 'bg-rose-500' : status === 'offline' ? 'bg-slate-500' : status === 'compiling' || !fresh ? 'bg-amber-400 animate-pulse' : canonical ? 'bg-emerald-400' : 'bg-sky-400 animate-pulse'
+  const text = empty && status !== 'offline' ? 'Empty design. Use + Add Component to start.' : status === 'error' || status === 'offline' ? statusText : !fresh ? 'Proxy preview · exact B-Rep rebuilding' : canonical ? statusText || 'B-Rep current · face indices verified' : 'B-Rep current · verifying STEP order'
   return (
     <div className="flex h-11 items-center gap-2 whitespace-nowrap border-b border-slate-800 bg-[#0f1620] px-3">
       <div className="mr-1 text-[13px] font-semibold tracking-tight text-slate-100">Aircraft Design Editor</div>
@@ -110,11 +111,14 @@ export function TopBar() {
         ))}
       </div>
       <div className="ml-auto flex min-w-0 items-center gap-2">
-        <div className="flex min-w-0 max-w-[330px] items-center gap-1.5 truncate text-[11px] text-slate-400" data-status={status === 'error' ? 'error' : !fresh ? 'stale' : canonical ? 'verified' : 'unverified'}>
+        <div className="flex min-w-0 max-w-[330px] items-center gap-1.5 truncate text-[11px] text-slate-400" data-status={empty ? 'empty' : status === 'error' ? 'error' : !fresh ? 'stale' : canonical ? 'verified' : 'unverified'}>
           <span className={`h-2 w-2 shrink-0 rounded-full ${dot}`} />
           <span className="truncate" title={text}>{text}</span>
         </div>
-        <button className={btn} title="Start again from the built-in example" onClick={async () => st().load(await fetchDefault(), 'Load example')}>
+        <button className={btn} title="Start an empty design" onClick={async () => { const d = await fetchDefault(); st().load({ ...d, name: 'Untitled design', components: [], keep_ins: [], zone_rules: [], blueprints: [] }, 'New design') }}>
+          New
+        </button>
+        <button className={btn} title="Load the built-in example aircraft with its keep-in volumes" onClick={async () => st().load(await fetchDefault(), 'Load example')}>
           Example
         </button>
         <button className={btn} title="Load an AircraftDesignIR .json" onClick={() => file.current?.click()}>
