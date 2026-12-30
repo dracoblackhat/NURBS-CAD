@@ -7,7 +7,7 @@ import { socketNames } from '../geometry/profiles'
 import { AERO_PATCH_TYPES, RCS_MATERIALS, airfoil } from '../ir/types'
 import type { AeroPatchType, AirfoilSpec, AttachmentPartComponent, BlueprintReference, FuselageComponent, KeepInVolume, LiftingSurfaceComponent, RcsMaterial, StationLoop, SurfaceZoneRule, Transform3D, Vec2 } from '../ir/types'
 import { uid } from '../ir/types'
-import { bakeFreeform, ensureVertices, fuselageOf, insertStation, insertWingStation, liftingOf, resetToAnalytic, setRingResolution } from '../state/edits'
+import { SECTION_SHAPES, applySectionShape, bakeFreeform, ensureVertices, fuselageOf, insertStation, insertWingStation, liftingOf, resetToAnalytic, setRingResolution } from '../state/edits'
 import { findComponent, upload, useEditor } from '../state/store'
 import { Btn, Chk, Num, Row, Section, Sel, Txt, Vec3Field } from './fields'
 import { AERO_COLORS, RCS_COLORS, calibrateBlueprint } from './Viewport'
@@ -42,6 +42,7 @@ function FuselagePanel({ c }: { c: FuselageComponent }) {
       if (d) fn(d)
     })
   const st = c.stations.find((s) => s.station_id === sel.stationId) ?? null
+  const [shapeAll, setShapeAll] = useState(true)
   const upSt = (label: string, id: string, fn: (s: StationLoop) => void) => up(label, (d) => fn(d.stations.find((s) => s.station_id === id)!))
   const n = c.n_vertices_per_ring
   return (
@@ -61,6 +62,20 @@ function FuselagePanel({ c }: { c: FuselageComponent }) {
           <Sel value={c.loft_continuity} options={['C0', 'G1', 'G2'] as const} onChange={(v) => up('Set loft continuity', (d) => void (d.loft_continuity = v))} />
         </Row>
         {uiMode === 'cad' && <TransformRows t={c.transform} onChange={(fn, label) => up(label, (d) => fn(d.transform))} />}
+      </Section>
+
+      <Section title="Section shape">
+        <div className="flex flex-wrap gap-1">
+          {SECTION_SHAPES.map((sh) => (
+            <Btn key={sh.id} title={sh.hint} onClick={() => up(`Shape: ${sh.label}`, (d) => applySectionShape(d, shapeAll ? null : (st?.station_id ?? null), sh.id))}>
+              {sh.label}
+            </Btn>
+          ))}
+        </div>
+        <div className="mt-1 flex items-center gap-2 text-[10px] text-slate-500">
+          <Chk value={shapeAll || !st} label="all stations" onChange={setShapeAll} />
+          <span>{shapeAll || !st ? 'Applies to every ring of this body.' : `Applies to ring ${st.station_id} only.`} Width and height are kept.</span>
+        </div>
       </Section>
 
       {uiMode === 'sculpt' ? (

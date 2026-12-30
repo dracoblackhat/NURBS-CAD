@@ -52,6 +52,7 @@ export function moveVertex(comp: FuselageComponent, stationId: string, index: nu
   let dy = b[0] - a[0]
   const dz = b[1] - a[1]
   let k0 = index
+  if (comp.symmetry_y && (index === 0 || index === h)) dy = 0 // centre-line points stay on the centre line
   if (comp.symmetry_y && index > h) {
     k0 = n - index // edit the starboard twin; the port side is derived
     dy = -dy
@@ -66,6 +67,40 @@ export function moveVertex(comp: FuselageComponent, stationId: string, index: nu
     const w = d === 0 ? 1 : 0.5 * (1 + Math.cos((Math.PI * Math.abs(d)) / (softRadius + 1)))
     if (!(comp.symmetry_y && (k === 0 || k === h))) v.y += w * dy
     v.z += w * dz
+  }
+}
+
+export type SectionShape = 'circle' | 'rounded_box' | 'diamond' | 'chined_lens' | 'flat_bottom'
+
+export const SECTION_SHAPES: { id: SectionShape; label: string; hint: string }[] = [
+  { id: 'circle', label: 'Round', hint: 'Circle or ellipse (exponent 2)' },
+  { id: 'rounded_box', label: 'Rounded box', hint: 'Flat sides with rounded corners (exponent 5)' },
+  { id: 'diamond', label: 'Diamond', hint: 'Four flat facets with sharp edges at top, bottom and both sides' },
+  { id: 'chined_lens', label: 'Chined lens', hint: 'Curved upper and lower skins meeting in a sharp chine at each side' },
+  { id: 'flat_bottom', label: 'Flat bottom', hint: 'Round top, nearly flat underside' },
+]
+
+/** Reset one station (or all, with `stationId` null) to an analytic section shape, keeping its width and height. */
+export function applySectionShape(comp: FuselageComponent, stationId: string | null, shape: SectionShape) {
+  const n = comp.n_vertices_per_ring
+  for (const st of comp.stations) {
+    if (stationId && st.station_id !== stationId) continue
+    let w = st.superellipse?.width ?? 1, h = st.superellipse?.height ?? 1
+    if (!st.superellipse) {
+      const l = stationLoop(st, n, comp.symmetry_y)
+      w = Math.max(2 * Math.max(...Array.from(l.y, Math.abs)), 0.02)
+      h = Math.max(2 * Math.max(...Array.from(l.z, Math.abs)), 0.02)
+    }
+    const top = { circle: 2, rounded_box: 5, diamond: 1, chined_lens: 2, flat_bottom: 2 }[shape]
+    const bottom = { circle: 2, rounded_box: 5, diamond: 1, chined_lens: 2, flat_bottom: 6 }[shape]
+    st.superellipse = { width: w, height: h, n_top: top, n_bottom: bottom, chine_angle_deg: shape === 'chined_lens' ? 70 : null }
+    st.vertices = []
+    st.profile_mode = 'superellipse'
+    if (shape === 'diamond') {
+      st.profile_mode = 'hybrid'
+      ensureVertices(st, n)
+      for (const v of st.vertices) if (v.index % (n / 4) === 0) v.crease = 'sharp'
+    }
   }
 }
 

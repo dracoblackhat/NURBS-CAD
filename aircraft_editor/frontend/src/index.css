@@ -46,3 +46,15 @@ table.cad input[type='number'] {
 table.cad input[type='number']::-webkit-inner-spin-button {
   display: none;
 }
+
+/* dragging in the viewport must not select panel text (Safari does otherwise) */
+#root {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+input,
+textarea {
+  user-select: text;
+  -webkit-user-select: text;
+}

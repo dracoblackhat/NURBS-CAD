@@ -1,7 +1,7 @@
 // Bottom action dock: select / sculpt tools, the Add Component menu and the paint controls.
 
 import { useRef, useState } from 'react'
-import { AERO_PATCH_TYPES, RCS_MATERIALS, newAttachment, newBlueprint, newFuselage, newKeepIn, newLifting, newRule, uid } from '../ir/types'
+import { AERO_PATCH_TYPES, RCS_MATERIALS, newAttachment, newBlueprint, newFuselage, newKeepIn, newLifting, newRule, newShapedFuselage, uid } from '../ir/types'
 import type { AeroPatchType, AircraftDesignIR, PropulsionImport, RcsMaterial, Vec3 } from '../ir/types'
 import { paintAnchors } from '../state/edits'
 import { allIds, findComponent, pickTool, upload, useEditor } from '../state/store'
@@ -35,7 +35,11 @@ function AddMenu({ close }: { close: () => void }) {
     return (cur && cur.kind !== 'attachment' ? cur : ir.components.find((c) => c.kind === 'fuselage'))?.id ?? null
   }
   const items: [string, string, () => void][] = [
-    ['Fuselage', 'Lofted body from station rings', () => add('Add fuselage', (ir, id) => { const c = newFuselage(id('fuselage'), 'fuselage', [0, 0, 0]); ir.components.push(c); return { componentId: c.id } })],
+    ['Fuselage (tapered)', 'Pointed nose, round sections', () => add('Add fuselage', (ir, id) => { const c = newFuselage(id('fuselage'), 'fuselage', [0, 0, 0]); ir.components.push(c); return { componentId: c.id } })],
+    ['Cylinder body', 'Constant round section; scale stations to taper', () => add('Add cylinder body', (ir, id) => { const c = newShapedFuselage(id('cylinder'), 'cylinder', [0, 0, 0]); ir.components.push(c); return { componentId: c.id } })],
+    ['Diamond tube', 'Four flat facets with sharp edges', () => add('Add diamond tube', (ir, id) => { const c = newShapedFuselage(id('diamond_tube'), 'diamond_tube', [0, 0, 0]); ir.components.push(c); return { componentId: c.id } })],
+    ['Chined body', 'Lens section with sharp side chines', () => add('Add chined body', (ir, id) => { const c = newShapedFuselage(id('chined_body'), 'chined_body', [0, 0, 0]); ir.components.push(c); return { componentId: c.id } })],
+    ['Rounded-box body', 'Flat sides, rounded corners', () => add('Add rounded-box body', (ir, id) => { const c = newShapedFuselage(id('box_tube'), 'box_tube', [0, 0, 0]); ir.components.push(c); return { componentId: c.id } })],
     ['Main Wing', 'Mirrored lifting surface', () => add('Add main wing', (ir, id) => { const c = newLifting(id('wing'), 'wing', [5, 0.6, 0]); ir.components.push(c); return { componentId: c.id } })],
     ['Taileron / Stabilizer', 'All-moving tail surface', () => add('Add stabilizer', (ir, id) => { const c = newLifting(id('tail'), 'tail', [10.5, 0.6, 0]); ir.components.push(c); return { componentId: c.id } })],
     ['Nacelle / Intake', 'Duct with a tagged engine face, snapped to a parent', () => add('Add intake', (ir, id) => { const c = newAttachment(id('intake'), 'intake', hostId(ir), [4, 0.9, -0.1]); ir.components.push(c); return { componentId: c.id } })],
@@ -50,7 +54,7 @@ function AddMenu({ close }: { close: () => void }) {
     ['Import Propulsion STEP + Sidecar…', 'Pick the .step with its manifest.json and tags.json', () => engine.current?.click()],
   ]
   return (
-    <div className="absolute bottom-full left-0 z-30 mb-2 w-80 rounded-lg border border-slate-700 bg-[#141c28] p-1 shadow-2xl">
+    <div className="absolute bottom-full left-0 z-30 mb-2 max-h-[70vh] w-80 overflow-y-auto rounded-lg border border-slate-700 bg-[#141c28] p-1 shadow-2xl">
       {items.map(([label, hint, run]) => (
         <button key={label} onClick={run} className="flex w-full flex-col rounded px-2 py-1 text-left hover:bg-sky-500/15">
           <span className="text-[12px] text-slate-100">{label}</span>

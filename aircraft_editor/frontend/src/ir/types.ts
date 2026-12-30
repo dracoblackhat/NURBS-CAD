@@ -345,6 +345,32 @@ export function newFuselage(id: string, role: BodyRoleFuselage, at: Vec3 = [0, 0
   }
 }
 
+export type BodyShape = 'cylinder' | 'diamond_tube' | 'chined_body' | 'box_tube'
+
+/** Constant-section starter bodies. Scale or reshape any station afterwards. */
+export function newShapedFuselage(id: string, shape: BodyShape, at: Vec3 = [0, 0, 0]): FuselageComponent {
+  const spec: Record<BodyShape, { name: string; w: number; h: number; n: number; chine: number | null }> = {
+    cylinder: { name: 'Cylinder body', w: 1.2, h: 1.2, n: 2, chine: null },
+    diamond_tube: { name: 'Diamond tube', w: 1.8, h: 1.0, n: 1, chine: null },
+    chined_body: { name: 'Chined body', w: 2.0, h: 0.9, n: 2, chine: 70 },
+    box_tube: { name: 'Rounded-box body', w: 1.4, h: 1.2, n: 5, chine: null },
+  }
+  const { name, w, h, n, chine } = spec[shape]
+  const c = newFuselage(id, 'fuselage', at)
+  c.name = name
+  const L = 8
+  c.stations = [0, 1 / 3, 2 / 3, 1].map((t, i) => {
+    const st = station(`s${i}`, t * L, w, h)
+    st.superellipse = { width: w, height: h, n_top: n, n_bottom: n, chine_angle_deg: chine }
+    if (shape === 'diamond_tube') {
+      st.profile_mode = 'hybrid'
+      st.vertices = Array.from({ length: c.n_vertices_per_ring }, (_, k) => ({ index: k, y: 0, z: 0, crease: k % (c.n_vertices_per_ring / 4) === 0 ? ('sharp' as const) : ('smooth' as const), locked: false }))
+    }
+    return st
+  })
+  return c
+}
+
 export const airfoil = (type: AirfoilSpec['type'] = 'naca4', code = '0008'): AirfoilSpec => ({
   type,
   code: type === 'naca4' || type === 'naca5' ? code : null,

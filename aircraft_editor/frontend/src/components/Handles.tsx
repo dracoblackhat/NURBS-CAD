@@ -34,7 +34,15 @@ function Handle({ position, color, world, drag, size = 1, shape = 'sphere', titl
     e.stopPropagation()
     ;(e.target as Element).setPointerCapture(e.pointerId)
     const inv = world.clone().invert()
-    state.current = { plane: drag.plane(e, inv).applyMatrix4(world), inv, moved: false }
+    let plane = drag.plane(e, inv).applyMatrix4(world)
+    // A drag plane seen nearly edge-on turns a few pixels into metres (the ray hit runs away along
+    // the plane). Then drag on a camera-facing plane through the handle instead; the move callbacks
+    // only read the in-plane coordinates, which amounts to projecting the motion onto the real plane.
+    if (Math.abs(plane.normal.dot(e.ray.direction)) < 0.55) {
+      const at = ref.current.getWorldPosition(new THREE.Vector3())
+      plane = new THREE.Plane().setFromNormalAndCoplanarPoint(e.camera.getWorldDirection(new THREE.Vector3()), at)
+    }
+    state.current = { plane, inv, moved: false }
     useEditor.getState().beginDrag(drag.label)
   }
   const move = (e: ThreeEvent<PointerEvent>) => {
