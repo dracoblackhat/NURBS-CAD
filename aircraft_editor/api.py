@@ -453,7 +453,17 @@ def mount_static(app: FastAPI, prefix: str = "/aircraft") -> bool:
     """Serve the built front end (``npm run build`` in ``aircraft_editor/frontend``)."""
     if not (FRONTEND_DIST / "index.html").is_file():
         return False
-    app.mount(prefix, StaticFiles(directory=FRONTEND_DIST, html=True), name="aircraft_editor")
+    class _Fresh(StaticFiles):
+        """The page itself is never cached, so a reload always picks up a new build (the hashed
+        asset files it points to can be cached freely)."""
+
+        async def get_response(self, path, scope):
+            resp = await super().get_response(path, scope)
+            if path in ("", ".", "index.html") or path.endswith(".html"):
+                resp.headers["Cache-Control"] = "no-cache"
+            return resp
+
+    app.mount(prefix, _Fresh(directory=FRONTEND_DIST, html=True), name="aircraft_editor")
     return True
 
 
