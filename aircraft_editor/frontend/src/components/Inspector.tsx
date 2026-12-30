@@ -7,7 +7,7 @@ import { socketNames } from '../geometry/profiles'
 import { AERO_PATCH_TYPES, RCS_MATERIALS, airfoil } from '../ir/types'
 import type { AeroPatchType, AirfoilSpec, AttachmentPartComponent, BlueprintReference, FuselageComponent, KeepInVolume, LiftingSurfaceComponent, RcsMaterial, StationLoop, SurfaceZoneRule, Transform3D, Vec2 } from '../ir/types'
 import { uid } from '../ir/types'
-import { SECTION_SHAPES, applySectionShape, bakeFreeform, ensureVertices, fuselageOf, insertStation, insertWingStation, liftingOf, resetToAnalytic, setRingResolution } from '../state/edits'
+import { SECTION_SHAPES, applySectionShape, fuselageSize, stretchFuselage, bakeFreeform, ensureVertices, fuselageOf, insertStation, insertWingStation, liftingOf, resetToAnalytic, setRingResolution } from '../state/edits'
 import { findComponent, upload, useEditor } from '../state/store'
 import { Btn, Chk, Num, Row, Section, Sel, Txt, Vec3Field } from './fields'
 import { AERO_COLORS, RCS_COLORS, calibrateBlueprint } from './Viewport'
@@ -43,6 +43,7 @@ function FuselagePanel({ c }: { c: FuselageComponent }) {
     })
   const st = c.stations.find((s) => s.station_id === sel.stationId) ?? null
   const [shapeAll, setShapeAll] = useState(true)
+  const size = fuselageSize(c)
   const upSt = (label: string, id: string, fn: (s: StationLoop) => void) => up(label, (d) => fn(d.stations.find((s) => s.station_id === id)!))
   const n = c.n_vertices_per_ring
   return (
@@ -60,6 +61,18 @@ function FuselagePanel({ c }: { c: FuselageComponent }) {
         </Row>
         <Row label="Loft continuity" title="Along the body: C0 = straight between stations, G1 / G2 = smooth B-spline loft">
           <Sel value={c.loft_continuity} options={['C0', 'G1', 'G2'] as const} onChange={(v) => up('Set loft continuity', (d) => void (d.loft_continuity = v))} />
+        </Row>
+        <Row label="Length" title="Stretches the whole body along its axis from the nose; every ring keeps its relative position">
+          <Num value={size[0]} min={0.05} step={0.1} onChange={(v) => up('Stretch length', (d) => stretchFuselage(d, 0, v))} />
+          <span className="text-[10px] text-slate-500">m</span>
+        </Row>
+        <Row label="Max width" title="Scales every ring sideways so the widest one has this width">
+          <Num value={size[1]} min={0.01} step={0.05} onChange={(v) => up('Stretch width', (d) => stretchFuselage(d, 1, v))} />
+          <span className="text-[10px] text-slate-500">m</span>
+        </Row>
+        <Row label="Max height" title="Scales every ring vertically so the tallest one has this height">
+          <Num value={size[2]} min={0.01} step={0.05} onChange={(v) => up('Stretch height', (d) => stretchFuselage(d, 2, v))} />
+          <span className="text-[10px] text-slate-500">m</span>
         </Row>
         {uiMode === 'cad' && <TransformRows t={c.transform} onChange={(fn, label) => up(label, (d) => fn(d.transform))} />}
       </Section>

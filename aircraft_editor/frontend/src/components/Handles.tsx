@@ -7,7 +7,7 @@ import { useMemo, useRef, type ReactNode } from 'react'
 import * as THREE from 'three'
 import { stationLoop, transformMatrix, wingLayout, type Loop } from '../geometry/profiles'
 import type { FuselageComponent, LiftingSurfaceComponent, Vec3 } from '../ir/types'
-import { fuselageOf, liftingOf, moveStationX, movePlanformLE, movePlanformTE, moveVertex, setCrease, setStationHalfSize } from '../state/edits'
+import { fuselageOf, liftingOf, moveStationX, movePlanformLE, movePlanformTE, moveVertex, setCrease, setStationHalfSize, stretchFuselage } from '../state/edits'
 import { useEditor } from '../state/store'
 import { Polyline, toMatrix4, handleClock } from './Viewport'
 
@@ -197,6 +197,35 @@ export function FuselageHandles({ comp }: { comp: FuselageComponent }) {
       }
     }
   })
+  if (tool === 'station' && comp.stations.length > 1) {
+    // whole-body stretch: a green handle just aft of the tail rescales every station from the nose
+    const first = comp.stations[0], last = comp.stations[comp.stations.length - 1]
+    const [cy, cz] = centre(loops[loops.length - 1])
+    const gap = Math.max(0.06 * (last.x - first.x), 0.15)
+    const at: Vec3 = [last.x + gap, cy, cz]
+    out.push(<Polyline key="stretch-line" points={[[last.x, cy, cz], at]} color="#4ade80" />)
+    out.push(
+      <Handle
+        key="stretch"
+        position={at}
+        world={world}
+        color="#4ade80"
+        shape="diamond"
+        size={1.25}
+        drag={{
+          label: 'Stretch fuselage length',
+          plane: (e, inv) => axisPlane(at, e, inv),
+          move: (p) =>
+            edit((d) => {
+              // the handle sits a little aft of the tail; solve for the length that puts it under the cursor
+              const reach = p.x - d.stations[0].x
+              const len = reach / 1.06 >= 2.5 ? reach / 1.06 : reach - 0.15
+              stretchFuselage(d, 0, Math.max(len, 0.05 * d.stations.length))
+            }),
+        }}
+      />,
+    )
+  }
   return (
     <group matrixAutoUpdate={false} matrix={world}>
       {out}

@@ -70,6 +70,47 @@ export function moveVertex(comp: FuselageComponent, stationId: string, index: nu
   }
 }
 
+/** Overall length (first to last station) and the widest / tallest ring of a body. */
+export function fuselageSize(comp: FuselageComponent): Vec3 {
+  const n = comp.n_vertices_per_ring
+  let w = 0, h = 0
+  for (const st of comp.stations) {
+    const l = stationLoop(st, n, comp.symmetry_y)
+    let y0 = Infinity, y1 = -Infinity, z0 = Infinity, z1 = -Infinity
+    for (let k = 0; k < n; k++) {
+      y0 = Math.min(y0, l.y[k]); y1 = Math.max(y1, l.y[k])
+      z0 = Math.min(z0, l.z[k]); z1 = Math.max(z1, l.z[k])
+    }
+    w = Math.max(w, y1 - y0)
+    h = Math.max(h, z1 - z0)
+  }
+  return [comp.stations[comp.stations.length - 1].x - comp.stations[0].x, w, h]
+}
+
+/** Stretch the whole body along one axis to `value` metres: 0 length (about the nose), 1 width, 2 height. */
+export function stretchFuselage(comp: FuselageComponent, axis: 0 | 1 | 2, value: number) {
+  const cur = fuselageSize(comp)[axis]
+  if (!(cur > 1e-9) || !(value > 1e-3)) return
+  const f = value / cur
+  const x0 = comp.stations[0].x
+  for (const st of comp.stations) {
+    if (axis === 0) {
+      st.x = x0 + (st.x - x0) * f
+      continue
+    }
+    const a = axis - 1
+    if (st.superellipse) {
+      if (a === 0) st.superellipse.width *= f
+      else st.superellipse.height *= f
+    }
+    for (const v of st.vertices) {
+      if (a === 0) v.y *= f
+      else v.z *= f
+    }
+    st.offset[a] *= f
+  }
+}
+
 export type SectionShape = 'circle' | 'rounded_box' | 'diamond' | 'chined_lens' | 'flat_bottom'
 
 export const SECTION_SHAPES: { id: SectionShape; label: string; hint: string }[] = [

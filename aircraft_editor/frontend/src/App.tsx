@@ -150,7 +150,7 @@ function Hint() {
       : 'Ruler calibration: enter the real distance in the inspector on the right.'
     : {
         object: 'Object: click a component, drag the gizmo to move it. Delete removes it.',
-        station: kind === 'lifting_surface' ? 'Station Loop: drag the round nodes for sweep and span, the square nodes for chord.' : 'Station Loop: drag a blue box to slide that ring along the body. Click a box, then drag its orange dots for width and height.',
+        station: kind === 'lifting_surface' ? 'Station Loop: drag the round nodes for sweep and span, the square nodes for chord.' : 'Station Loop: drag a blue box to slide that ring along the body. Click a box, then drag its orange dots for width and height. The green diamond at the tail stretches the whole body.',
         vertex: kind === 'fuselage' ? 'Vertex: drag any dot on a ring; it moves in that ring\'s plane and its neighbours follow (Soft selection, right panel). Grey dots are locked.' : 'Vertex sculpting works on fuselage bodies. Click a fuselage, canopy or pod.',
         crease: kind === 'fuselage' ? 'Crease: click a dot to switch it between a sharp chine (red diamond) and smooth.' : 'Creases belong to fuselage bodies. Click a fuselage, canopy or pod.',
         paint: 'Face Zone Paint: pick a material or patch type below, then click or lasso faces of the exact B-Rep.',
