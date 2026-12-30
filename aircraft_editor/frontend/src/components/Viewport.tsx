@@ -116,7 +116,7 @@ function ProxyComponent({ c, ir, ghost }: { c: Component; ir: AircraftDesignIR; 
   const outlines = useMemo(() => (c.kind === 'lifting_surface' ? controlSurfaceOutlines(c) : []), [c])
   const color = selected ? '#f2c14e' : componentColor(ir, c.id)
   const onClick = (e: ThreeEvent<MouseEvent>) => {
-    if (useEditor.getState().drag) return
+    if (useEditor.getState().drag || performance.now() < handleClock.until) return
     if (placeRing(e, c.id)) return
     e.stopPropagation()
     if (useEditor.getState().selection.componentId !== c.id) select({ componentId: c.id }, false)
@@ -124,11 +124,11 @@ function ProxyComponent({ c, ir, ghost }: { c: Component; ir: AircraftDesignIR; 
   const body = (
     <>
       {geo ? (
-        <mesh geometry={geo} onClick={onClick} onDoubleClick={(e) => openBodyMenu(e, c.id)}>
+        <mesh geometry={geo} onClick={onClick} onPointerDown={(e) => startObjectDrag(e, { componentId: c.id })} onDoubleClick={(e) => openBodyMenu(e, c.id)}>
           <meshStandardMaterial color={color} metalness={0.15} roughness={0.55} transparent={ghost} opacity={ghost ? 0.25 : 1} depthWrite={!ghost} side={THREE.DoubleSide} />
         </mesh>
       ) : c.kind === 'attachment' ? (
-        <group onClick={onClick}>
+        <group onClick={onClick} onPointerDown={(e) => startObjectDrag(e, { componentId: c.id })}>
           <PrimitiveGeometry c={c} />
         </group>
       ) : null}
@@ -257,6 +257,7 @@ function BrepMesh() {
       <mesh
         geometry={geo}
         onClick={onClick}
+        onPointerDown={(e) => { const f = pick(e); if (f) startObjectDrag(e, { componentId: f.component_id }) }}
         onDoubleClick={(e) => { const f = pick(e); if (f) openBodyMenu(e, f.component_id) }}
         onPointerMove={(e) => {
           const f = pick(e)
@@ -311,6 +312,70 @@ function placeRing(e: ThreeEvent<MouseEvent>, componentId: string): boolean {
 /** Set by the sculpt handles: face clicks are ignored until this time (ms). */
 export const handleClock = { until: 0 }
 
+/**
+ * Object tool: press on a body, a keep-in volume or the selected blueprint and drag to move it.
+ * The motion stays in the plane facing the camera, so in the flat Top / Side / Front views it is
+ * exactly along two axes. Listens on the window, because the pressed mesh is rebuilt while it moves.
+ */
+export function startObjectDrag(e: ThreeEvent<PointerEvent>, target: { componentId?: string; keepInId?: string; blueprintId?: string }) {
+  const st = useEditor.getState()
+  if (st.tool !== 'object' || e.button !== 0 || st.drag || st.calibrating || st.cropping || st.addingRing || !st.ir) return
+  if (e.intersections.some((i) => i.object.userData.handle)) return
+  const comp = target.componentId ? findComponent(st.ir, target.componentId) : null
+  const keep = st.ir.keep_ins.find((k) => k.id === target.keepInId) ?? null
+  const bp = st.ir.blueprints.find((k) => k.id === target.blueprintId) ?? null
+  if (!comp && !keep && !bp) return
+  e.stopPropagation()
+  if (comp && st.selection.componentId !== comp.id) st.select({ componentId: comp.id })
+  if (keep && st.selection.keepInId !== keep.id) st.select({ keepInId: keep.id })
+  const camera = e.camera
+  const canvas = e.nativeEvent.target as HTMLElement
+  // flat views: the view plane (two exact axes). 3D view: slide level, along X and Y, with height
+  // kept, unless the camera looks nearly level, where that plane would run away from the cursor
+  const dir = camera.getWorldDirection(new THREE.Vector3())
+  const level = !(camera as THREE.OrthographicCamera).isOrthographicCamera && Math.abs(e.ray.direction.z) > 0.3
+  const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(level ? new THREE.Vector3(0, 0, 1) : dir, e.point)
+  const p0 = e.point.clone()
+  const t0: Vec3 = [...(bp ? bp.offset : keep ? keep.transform.translation : ownTransform(comp!).translation)] as Vec3
+  const x0 = e.nativeEvent.clientX, y0 = e.nativeEvent.clientY
+  const ray = new THREE.Raycaster()
+  let moved = false
+  st.beginDrag(bp ? 'Move blueprint' : keep ? `Move ${keep.name}` : `Move ${comp!.name}`)
+  const move = (ev: PointerEvent) => {
+    if (!moved && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 4) return
+    moved = true
+    const r = canvas.getBoundingClientRect()
+    ray.setFromCamera(new THREE.Vector2(((ev.clientX - r.left) / r.width) * 2 - 1, 1 - ((ev.clientY - r.top) / r.height) * 2), camera)
+    const hit = ray.ray.intersectPlane(plane, new THREE.Vector3())
+    if (!hit) return
+    const d: Vec3 = [hit.x - p0.x, hit.y - p0.y, hit.z - p0.z]
+    useEditor.getState().dragMutate((draft) => {
+      if (bp) {
+        const k = draft.blueprints.find((x) => x.id === bp.id)
+        if (k) k.offset = [t0[0] + d[0], t0[1] + d[1], t0[2] + d[2]]
+      } else if (keep) {
+        const k = draft.keep_ins.find((x) => x.id === keep.id)
+        if (k) k.transform.translation = [t0[0] + d[0], t0[1] + d[1], t0[2] + d[2]]
+      } else {
+        const c = draft.components.find((x) => x.id === comp!.id)
+        if (!c) return
+        const l = worldDeltaToParent(draft, c, d)
+        ownTransform(c).translation = [t0[0] + l[0], t0[1] + l[1], t0[2] + l[2]]
+      }
+    })
+  }
+  const up = () => {
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    window.removeEventListener('pointercancel', up)
+    if (moved) handleClock.until = performance.now() + 120
+    useEditor.getState().endDrag()
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+  window.addEventListener('pointercancel', up)
+}
+
 // hovered face lives outside the main store so moving the mouse re-renders only the read-out
 type Listener = (v: number | null) => void
 export const hover = {
@@ -351,12 +416,12 @@ function KeepIn({ k }: { k: KeepInVolume }) {
   return (
     <group matrixAutoUpdate={false} matrix={m} renderOrder={k.xray ? 8 : 1}>
       {k.shape === 'cylinder' ? (
-        <mesh rotation={[0, 0, -Math.PI / 2]} onClick={click} renderOrder={k.xray ? 8 : 1}>
+        <mesh rotation={[0, 0, -Math.PI / 2]} onClick={click} onPointerDown={(e) => startObjectDrag(e, { keepInId: k.id })} renderOrder={k.xray ? 8 : 1}>
           <cylinderGeometry args={[k.radius, k.radius, k.length, 32]} />
           {mat}
         </mesh>
       ) : (
-        <mesh onClick={click} renderOrder={k.xray ? 8 : 1}>
+        <mesh onClick={click} onPointerDown={(e) => startObjectDrag(e, { keepInId: k.id })} renderOrder={k.xray ? 8 : 1}>
           <boxGeometry args={k.shape === 'box' ? k.size : [0.3, 0.3, 0.3]} />
           {mat}
         </mesh>
@@ -522,6 +587,8 @@ function Blueprint({ b }: { b: BlueprintReference }) {
   const matrix = useMemo(() => blueprintMatrix(b), [b.view, b.offset, b.rotation_deg])
   const w = b.image_size[0] * b.meters_per_pixel, h = b.image_size[1] * b.meters_per_pixel
   const cropping = useEditor((s) => (s.cropping?.blueprintId === b.id ? s.cropping : null))
+  // with the Object tool, the selected drawing can be dragged directly
+  const movable = useEditor((s) => s.tool === 'object' && s.selection.blueprintId === b.id)
   const [hoverPx, setHoverPx] = useState<[number, number] | null>(null)
   /** world point on the sheet to image pixels */
   const toPx = (pt: THREE.Vector3): [number, number] => {
@@ -559,7 +626,7 @@ function Blueprint({ b }: { b: BlueprintReference }) {
   const cropBox = cropping?.corner && hoverPx ? [cropping.corner, [hoverPx[0], cropping.corner[1]], hoverPx, [cropping.corner[0], hoverPx[1]]] as [number, number][] : null
   if (!b.visible) return null
   return (
-    <mesh matrixAutoUpdate={false} matrix={matrix} onClick={click} onPointerMove={cropping ? (e) => setHoverPx(toPx(e.point)) : undefined} raycast={calibrating || cropping ? THREE.Mesh.prototype.raycast : () => null} renderOrder={flat ? 3 : -1}>
+    <mesh matrixAutoUpdate={false} matrix={matrix} onClick={click} onPointerDown={(e) => !calibrating && !cropping && startObjectDrag(e, { blueprintId: b.id })} onPointerMove={cropping ? (e) => setHoverPx(toPx(e.point)) : undefined} raycast={calibrating || cropping || movable ? THREE.Mesh.prototype.raycast : () => null} renderOrder={flat ? 3 : -1}>
       <planeGeometry args={[w, h]} />
       {/* in the matching flat view the drawing is laid over the model, so its outline can be traced */}
       <meshBasicMaterial key={flat ? 'over' : 'in'} map={tex} color={tex ? '#ffffff' : '#5b6b80'} transparent opacity={b.opacity} side={THREE.DoubleSide} depthWrite={false} depthTest={!flat} />
@@ -638,7 +705,7 @@ function MoveGizmo() {
   return (
     <TransformControls
       mode="translate"
-      size={0.8}
+      size={1.1}
       position={origin}
       onMouseDown={() => {
         const st = useEditor.getState()
