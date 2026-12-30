@@ -58,7 +58,8 @@ class Build:
 def _permute(resolution: Resolution, shape, to_ref) -> Resolution:
     """Re-index a resolution for another reading of the same geometry (other frame / unit):
     each face of ``shape`` takes the tags of the resolved face with the same signature."""
-    props = [ou.face_props(f) for f in ou.faces(shape)]
+    all_faces = ou.faces(shape)
+    props = [ou.face_props(f) for f in all_faces]
     if len(props) != len(resolution.faces):
         raise RuntimeError("face count changed between two readings of the same STEP geometry")
     ref = np.array([f.centroid for f in resolution.faces]).reshape(-1, 3)
@@ -75,7 +76,8 @@ def _permute(resolution: Resolution, shape, to_ref) -> Resolution:
         remap[j] = i
         f = resolution.faces[j]
         faces.append(type(f)(**{**f.__dict__, "face_index": i, "rule_ids": list(f.rule_ids),
-                                "centroid": tuple(props[i][0])}))
+                                "centroid": tuple(props[i][0]),
+                                **dict(zip(("anchor", "normal"), map(tuple, ou.face_point_normal(all_faces[i]))))}))
     hits = {r: sorted(remap.get(i, i) for i in idx) for r, idx in resolution.rule_hits.items()}
     return Resolution(faces, list(resolution.warnings), hits)
 

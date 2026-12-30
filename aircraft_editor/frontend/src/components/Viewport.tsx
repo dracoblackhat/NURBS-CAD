@@ -1,0 +1,563 @@
+// 3D viewport: fast proxy meshes while editing, the exact B-Rep (GLB with resolved face
+// tags) once the server has rebuilt, plus keep-in volumes, blueprints and edit handles.
+
+import { GizmoHelper, GizmoViewport, Grid, OrbitControls, TransformControls } from '@react-three/drei'
+import { Canvas, useThree, type ThreeEvent } from '@react-three/fiber'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import * as THREE from 'three'
+import { applyPoint, mul, transformMatrix, worldMatrix, ownTransform, type Mat4 } from '../geometry/profiles'
+import { controlSurfaceOutlines, tessellateDuct, tessellateFuselage, tessellateLifting, type ProxyMesh } from '../geometry/proxyTessellator'
+import type { AircraftDesignIR, AttachmentPartComponent, BlueprintReference, Component, KeepInVolume, ResolvedFace, Vec3 } from '../ir/types'
+import { paintAnchors, worldDeltaToParent } from '../state/edits'
+import { findComponent, isFresh, useEditor, type ColorMode } from '../state/store'
+import { FuselageHandles, WingHandles } from './Handles'
+
+THREE.Object3D.DEFAULT_UP.set(0, 0, 1)
+
+export const view: { camera: THREE.Camera | null; size: { width: number; height: number }; controls: { target: THREE.Vector3; update(): void } | null } = { camera: null, size: { width: 1, height: 1 }, controls: null }
+
+const MIRROR_Y: Mat4 = [1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+export const toMatrix4 = (m: Mat4) => new THREE.Matrix4().set(...(m as [number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number]))
+
+export const RCS_COLORS: Record<string, string> = { PEC: '#9aa7b8', RAM: '#3f6fd8', DIELECTRIC: '#35b58a', FSS_RADOME: '#e0b84c', ABSORBER_CAVITY: '#7a4fb5' }
+export const AERO_COLORS: Record<string, string> = { wall: '#9aa7b8', engine_face: '#e2574c', nozzle_exit: '#f08a3c', symmetry: '#4cb7d9' }
+const PALETTE = ['#8fa3bd', '#7fb3a6', '#b9a37f', '#a48fbd', '#bd8f9a', '#8fbd94', '#9fb0c9', '#c2b280']
+
+export function componentColor(ir: AircraftDesignIR | null, id: string): string {
+  const i = ir?.components.findIndex((c) => c.id === id) ?? -1
+  return PALETTE[(i < 0 ? 0 : i) % PALETTE.length]
+}
+
+function faceColor(f: ResolvedFace, mode: ColorMode, ir: AircraftDesignIR | null): string {
+  if (mode === 'rcs') return RCS_COLORS[f.rcs_material] ?? '#9aa7b8'
+  if (mode === 'aero') return AERO_COLORS[f.aero_patch_type] ?? '#9aa7b8'
+  if (mode === 'paint') return f.color ?? '#aab4c2'
+  return f.color ?? componentColor(ir, f.component_id)
+}
+
+// ------------------------------------------------------------------------- proxy meshes
+
+function useGeometry(mesh: ProxyMesh | null) {
+  const geo = useMemo(() => {
+    if (!mesh) return null
+    const g = new THREE.BufferGeometry()
+    g.setAttribute('position', new THREE.BufferAttribute(mesh.positions, 3))
+    g.setAttribute('normal', new THREE.BufferAttribute(mesh.normals, 3))
+    g.setIndex(new THREE.BufferAttribute(mesh.indices, 1))
+    return g
+  }, [mesh])
+  useEffect(() => () => geo?.dispose(), [geo])
+  return geo
+}
+
+function proxyMesh(c: Component): ProxyMesh | null {
+  if (c.kind === 'fuselage') return tessellateFuselage(c)
+  if (c.kind === 'lifting_surface') return tessellateLifting(c)
+  if (c.shape.primitive === 'duct') return tessellateDuct(c.shape)
+  return null
+}
+
+function PrimitiveGeometry({ c }: { c: AttachmentPartComponent }) {
+  const s = c.shape
+  if (c.part_type === 'propulsion' && c.propulsion) {
+    const lo = c.propulsion.bbox_min, hi = c.propulsion.bbox_max
+    const r = 0.5 * Math.max(hi[1] - lo[1], hi[2] - lo[2])
+    return (
+      <mesh position={[0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])]} rotation={[0, 0, -Math.PI / 2]}>
+        <cylinderGeometry args={[r, r, hi[0] - lo[0], 40]} />
+        <meshStandardMaterial color="#b0875a" metalness={0.3} roughness={0.6} />
+      </mesh>
+    )
+  }
+  if (s.primitive === 'box')
+    return (
+      <mesh position={[s.length / 2, 0, 0]}>
+        <boxGeometry args={[s.length, s.width, s.height]} />
+        <meshStandardMaterial color="#a9b4c4" />
+      </mesh>
+    )
+  if (s.primitive === 'cylinder')
+    return (
+      <mesh position={[s.length / 2, 0, 0]} rotation={[0, 0, -Math.PI / 2]}>
+        <cylinderGeometry args={[s.width / 2, s.width / 2, s.length, 32]} />
+        <meshStandardMaterial color="#a9b4c4" />
+      </mesh>
+    )
+  if (s.primitive === 'blade')
+    return (
+      <mesh position={[s.length / 2, 0, s.height / 2]}>
+        <boxGeometry args={[s.length, s.width, s.height]} />
+        <meshStandardMaterial color="#a9b4c4" />
+      </mesh>
+    )
+  const r = s.length / 2, leg = Math.max(s.height - r, 0.05)
+  return (
+    <group>
+      <mesh position={[0, 0, -leg / 2]} rotation={[Math.PI / 2, 0, 0]}>
+        <cylinderGeometry args={[Math.max(s.width / 6, 0.01), Math.max(s.width / 6, 0.01), leg, 16]} />
+        <meshStandardMaterial color="#8e98a8" />
+      </mesh>
+      <mesh position={[0, 0, -leg]}>
+        <cylinderGeometry args={[r, r, s.width, 28]} />
+        <meshStandardMaterial color="#3a3f47" />
+      </mesh>
+    </group>
+  )
+}
+
+function ProxyComponent({ c, ir, ghost }: { c: Component; ir: AircraftDesignIR; ghost: boolean }) {
+  const mesh = useMemo(() => proxyMesh(c), [c])
+  const geo = useGeometry(mesh)
+  const select = useEditor((s) => s.select)
+  const selected = useEditor((s) => s.selection.componentId === c.id)
+  const world = useMemo(() => worldMatrix(ir.components, c), [ir.components, c])
+  const mirrored = c.kind === 'lifting_surface' ? c.symmetry_y : c.kind === 'attachment' ? c.mirror_pair : false
+  const outlines = useMemo(() => (c.kind === 'lifting_surface' ? controlSurfaceOutlines(c) : []), [c])
+  const color = selected ? '#f2c14e' : componentColor(ir, c.id)
+  const onClick = (e: ThreeEvent<MouseEvent>) => {
+    if (useEditor.getState().drag) return
+    e.stopPropagation()
+    select({ componentId: c.id }, false)
+  }
+  const body = (
+    <>
+      {geo ? (
+        <mesh geometry={geo} onClick={onClick}>
+          <meshStandardMaterial color={color} metalness={0.15} roughness={0.55} transparent={ghost} opacity={ghost ? 0.25 : 1} depthWrite={!ghost} side={THREE.DoubleSide} />
+        </mesh>
+      ) : c.kind === 'attachment' ? (
+        <group onClick={onClick}>
+          <PrimitiveGeometry c={c} />
+        </group>
+      ) : null}
+      {outlines.map((pts, i) => (
+        <Polyline key={i} points={pts} color="#1d2733" />
+      ))}
+    </>
+  )
+  return (
+    <>
+      <group matrixAutoUpdate={false} matrix={toMatrix4(world)}>
+        {body}
+      </group>
+      {mirrored && (
+        <group matrixAutoUpdate={false} matrix={toMatrix4(mul(MIRROR_Y, world))}>
+          {body}
+        </group>
+      )}
+    </>
+  )
+}
+
+export function Polyline({ points, color, closed = false, width = 1 }: { points: Vec3[]; color: string; closed?: boolean; width?: number }) {
+  const geo = useMemo(() => {
+    const g = new THREE.BufferGeometry()
+    const arr = new Float32Array((points.length + (closed ? 1 : 0)) * 3)
+    points.forEach((p, i) => arr.set(p, i * 3))
+    if (closed && points.length) arr.set(points[0], points.length * 3)
+    g.setAttribute('position', new THREE.BufferAttribute(arr, 3))
+    return g
+  }, [points, closed])
+  useEffect(() => () => geo.dispose(), [geo])
+  const line = useMemo(() => new THREE.Line(), [])
+  return (
+    <primitive object={line} geometry={geo} renderOrder={5}>
+      <lineBasicMaterial color={color} linewidth={width} depthTest={false} transparent />
+    </primitive>
+  )
+}
+
+// ---------------------------------------------------------------------------- B-Rep mesh
+
+function parseGlb(buf: ArrayBuffer): THREE.BufferGeometry {
+  const dv = new DataView(buf)
+  const jsonLen = dv.getUint32(12, true)
+  const doc = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 20, jsonLen)))
+  const bin = 20 + jsonLen + 8
+  const acc = (i: number) => {
+    const a = doc.accessors[i], v = doc.bufferViews[a.bufferView]
+    return { a, start: bin + (v.byteOffset ?? 0) }
+  }
+  const prim = doc.meshes[0].primitives[0]
+  const g = new THREE.BufferGeometry()
+  const p = acc(prim.attributes.POSITION), n = acc(prim.attributes.NORMAL), f = acc(prim.attributes._FACE_INDEX), ix = acc(prim.indices)
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(buf.slice(p.start, p.start + p.a.count * 12)), 3))
+  g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(buf.slice(n.start, n.start + n.a.count * 12)), 3))
+  g.setAttribute('faceIndex', new THREE.BufferAttribute(new Float32Array(buf.slice(f.start, f.start + f.a.count * 4)), 1))
+  g.setIndex(new THREE.BufferAttribute(new Uint32Array(buf.slice(ix.start, ix.start + ix.a.count * 4)), 1))
+  g.computeBoundingSphere()
+  return g
+}
+
+function BrepMesh() {
+  const glb = useEditor((s) => s.compiled.glb)
+  const summary = useEditor((s) => s.compiled.summary)
+  const colorMode = useEditor((s) => s.colorMode)
+  const selectedFaces = useEditor((s) => s.selection.faces)
+  const selectedComponent = useEditor((s) => s.selection.componentId)
+  const ir = useEditor((s) => s.ir)
+  const geo = useMemo(() => (glb ? parseGlb(glb) : null), [glb])
+  const edges = useMemo(() => (geo ? new THREE.EdgesGeometry(geo, 28) : null), [geo])
+  useEffect(() => () => { geo?.dispose(); edges?.dispose() }, [geo, edges])
+
+  useEffect(() => {
+    if (!geo || !summary) return
+    const fid = geo.getAttribute('faceIndex') as THREE.BufferAttribute
+    if (summary.faces.length === 0) return
+    const colors = new Float32Array(fid.count * 3)
+    const sel = new Set(selectedFaces)
+    const table = summary.faces.map((f) => {
+      const c = new THREE.Color(sel.has(f.face_index) ? '#ffd23f' : faceColor(f, colorMode, ir))
+      if (!sel.has(f.face_index) && selectedComponent === f.component_id && colorMode === 'component') c.lerp(new THREE.Color('#f2c14e'), 0.45)
+      return c
+    })
+    const fallback = new THREE.Color('#9aa7b8')
+    for (let i = 0; i < fid.count; i++) {
+      const c = table[fid.getX(i)] ?? fallback
+      colors[3 * i] = c.r; colors[3 * i + 1] = c.g; colors[3 * i + 2] = c.b
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+  }, [geo, summary, colorMode, selectedFaces, selectedComponent, ir])
+
+  if (!geo) return null
+  // the mesh carries the solver face index on every vertex, so a hit triangle names its face directly
+  const pick = (e: ThreeEvent<MouseEvent>): ResolvedFace | null => {
+    if (e.faceIndex == null || !geo.index) return null
+    const fid = (geo.getAttribute('faceIndex') as THREE.BufferAttribute).getX(geo.index.getX(3 * e.faceIndex))
+    return useEditor.getState().compiled.summary?.faces[fid] ?? null
+  }
+  const onClick = (e: ThreeEvent<MouseEvent>) => {
+    const st = useEditor.getState()
+    // a sculpt handle under the cursor (often inside the body) owns this click
+    if (st.drag || st.calibrating || performance.now() < handleClock.until || e.intersections.some((i) => i.object.userData.handle)) return
+    const f = pick(e)
+    if (!f) return
+    e.stopPropagation()
+    if (st.tool === 'paint') {
+      if (st.paint.lasso || e.shiftKey) {
+        const cur = st.selection.faces
+        st.select({ faces: cur.includes(f.face_index) ? cur.filter((i) => i !== f.face_index) : [...cur, f.face_index], componentId: f.component_id })
+      } else {
+        const p: Vec3 = [e.point.x, e.point.y, e.point.z]
+        const mirror = st.paint.mirror && f.side !== 'center'
+        st.mutate(`Paint face ${f.face_index}`, (d) => paintAnchors(d, [p], st.paint.rcs, st.paint.aero, st.paint.color, mirror))
+        st.select({ faces: [f.face_index], componentId: f.component_id })
+      }
+      return
+    }
+    st.select({ componentId: f.component_id, faces: [f.face_index] })
+  }
+  return (
+    <group>
+      <mesh
+        geometry={geo}
+        onClick={onClick}
+        onPointerMove={(e) => {
+          const f = pick(e)
+          hover.set(f ? f.face_index : null)
+        }}
+        onPointerOut={() => hover.set(null)}
+      >
+        <meshStandardMaterial vertexColors metalness={0.2} roughness={0.5} side={THREE.DoubleSide} polygonOffset polygonOffsetFactor={1} polygonOffsetUnits={1} />
+      </mesh>
+      {edges && (
+        <lineSegments geometry={edges}>
+          <lineBasicMaterial color="#1b2430" transparent opacity={0.55} />
+        </lineSegments>
+      )}
+    </group>
+  )
+}
+
+/** Set by the sculpt handles: face clicks are ignored until this time (ms). */
+export const handleClock = { until: 0 }
+
+// hovered face lives outside the main store so moving the mouse re-renders only the read-out
+type Listener = (v: number | null) => void
+export const hover = {
+  value: null as number | null,
+  listeners: new Set<Listener>(),
+  set(v: number | null) {
+    if (v === this.value) return
+    this.value = v
+    this.listeners.forEach((l) => l(v))
+  },
+}
+
+export function useHoveredFace(): number | null {
+  const [v, setV] = useState<number | null>(hover.value)
+  useEffect(() => {
+    hover.listeners.add(setV)
+    return () => void hover.listeners.delete(setV)
+  }, [])
+  return v
+}
+
+// ----------------------------------------------------------------------------- keep-ins
+
+const KEEP_COLORS: Record<string, string> = { ok: '#3fbf7f', protrudes: '#ff4d4f', outside: '#ff4d4f', clearance: '#f0a13c', overlaps: '#f0a13c', error: '#b0b0b0' }
+
+function KeepIn({ k }: { k: KeepInVolume }) {
+  const status = useEditor((s) => s.compiled.summary?.keep_ins.find((r) => r.id === k.id)?.status)
+  const selected = useEditor((s) => s.selection.keepInId === k.id)
+  const select = useEditor((s) => s.select)
+  const m = useMemo(() => toMatrix4(transformMatrix(k.transform)), [k.transform])
+  const color = selected ? '#f2c14e' : KEEP_COLORS[status ?? 'ok'] ?? '#3fbf7f'
+  const mat = <meshBasicMaterial color={color} transparent opacity={selected ? 0.45 : 0.28} depthTest={!k.xray} depthWrite={false} />
+  const click = (e: ThreeEvent<MouseEvent>) => {
+    if (useEditor.getState().tool !== 'object') return
+    e.stopPropagation()
+    select({ keepInId: k.id })
+  }
+  return (
+    <group matrixAutoUpdate={false} matrix={m} renderOrder={k.xray ? 8 : 1}>
+      {k.shape === 'cylinder' ? (
+        <mesh rotation={[0, 0, -Math.PI / 2]} onClick={click} renderOrder={k.xray ? 8 : 1}>
+          <cylinderGeometry args={[k.radius, k.radius, k.length, 32]} />
+          {mat}
+        </mesh>
+      ) : (
+        <mesh onClick={click} renderOrder={k.xray ? 8 : 1}>
+          <boxGeometry args={k.shape === 'box' ? k.size : [0.3, 0.3, 0.3]} />
+          {mat}
+        </mesh>
+      )}
+    </group>
+  )
+}
+
+function CollisionRegions() {
+  const meshes = useEditor((s) => s.compiled.summary?.keep_in_meshes)
+  const fresh = useEditor(isFresh)
+  const geos = useMemo(
+    () =>
+      (meshes ?? [])
+        .filter((m) => m.kind === 'collision')
+        .map((m) => {
+          const g = new THREE.BufferGeometry()
+          g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(m.positions), 3))
+          g.setIndex(m.indices)
+          g.computeVertexNormals()
+          return g
+        }),
+    [meshes],
+  )
+  useEffect(() => () => geos.forEach((g) => g.dispose()), [geos])
+  if (!fresh) return null
+  return (
+    <>
+      {geos.map((g, i) => (
+        <mesh key={i} geometry={g} renderOrder={9}>
+          <meshBasicMaterial color="#ff2d2d" transparent opacity={0.8} depthTest={false} side={THREE.DoubleSide} />
+        </mesh>
+      ))}
+    </>
+  )
+}
+
+// --------------------------------------------------------------------------- blueprints
+
+const BLUEPRINT_BASIS: Record<BlueprintReference['view'], THREE.Matrix4> = {
+  top: new THREE.Matrix4().makeBasis(new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)),
+  side: new THREE.Matrix4().makeBasis(new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 0, 1), new THREE.Vector3(0, -1, 0)),
+  front: new THREE.Matrix4().makeBasis(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1), new THREE.Vector3(1, 0, 0)),
+}
+
+function Blueprint({ b }: { b: BlueprintReference }) {
+  const [tex, setTex] = useState<THREE.Texture | null>(null)
+  const calibrating = useEditor((s) => s.calibrating?.blueprintId === b.id)
+  useEffect(() => {
+    if (!b.image_url) return
+    let alive = true
+    new THREE.TextureLoader().load(b.image_url, (t) => {
+      t.colorSpace = THREE.SRGBColorSpace
+      if (alive) setTex(t)
+    })
+    return () => {
+      alive = false
+    }
+  }, [b.image_url])
+  const matrix = useMemo(() => BLUEPRINT_BASIS[b.view].clone().setPosition(...b.offset), [b.view, b.offset])
+  const w = b.image_size[0] * b.meters_per_pixel, h = b.image_size[1] * b.meters_per_pixel
+  const click = (e: ThreeEvent<MouseEvent>) => {
+    const st = useEditor.getState()
+    if (!st.calibrating || st.calibrating.blueprintId !== b.id) return
+    e.stopPropagation()
+    const pts = [...st.calibrating.points, [e.point.x, e.point.y, e.point.z] as Vec3]
+    // the second point completes the ruler; the inspector then asks for the real distance
+    if (st.calibrating.points.length < 2) st.set('calibrating', { blueprintId: b.id, points: pts })
+  }
+  if (!b.visible) return null
+  return (
+    <mesh matrixAutoUpdate={false} matrix={matrix} onClick={click} raycast={calibrating ? THREE.Mesh.prototype.raycast : () => null} renderOrder={-1}>
+      <planeGeometry args={[w, h]} />
+      <meshBasicMaterial map={tex} color={tex ? '#ffffff' : '#5b6b80'} transparent opacity={b.opacity} side={THREE.DoubleSide} depthWrite={false} />
+    </mesh>
+  )
+}
+
+/** Finish the 2-point ruler: rescale the blueprint so the two picked points are `real` metres apart. */
+export function calibrateBlueprint(real: number) {
+  const st = useEditor.getState()
+  const cal = st.calibrating
+  const b = st.ir?.blueprints.find((k) => k.id === cal?.blueprintId)
+  if (!cal || !b || cal.points.length < 2) return
+  const pts = cal.points
+  const measured = Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1], pts[1][2] - pts[0][2])
+  st.set('calibrating', null)
+  if (!(real > 0) || !(measured > 1e-6)) return
+  const inv = BLUEPRINT_BASIS[b.view].clone().setPosition(...b.offset).invert()
+  const px = pts.map((p) => {
+    const l = new THREE.Vector3(...p).applyMatrix4(inv)
+    return [l.x / b.meters_per_pixel + b.image_size[0] / 2, b.image_size[1] / 2 - l.y / b.meters_per_pixel] as [number, number]
+  })
+  st.mutate('Calibrate blueprint', (d) => {
+    const t = d.blueprints.find((k) => k.id === b.id)
+    if (!t) return
+    t.meters_per_pixel = (t.meters_per_pixel * real) / measured
+    t.calibration_px = [px[0], px[1]]
+    t.calibration_length_m = real
+  })
+}
+
+function CalibrationMarks() {
+  const cal = useEditor((s) => s.calibrating)
+  if (!cal) return null
+  return (
+    <>
+      {cal.points.map((p, i) => (
+        <mesh key={i} position={p} renderOrder={10}>
+          <sphereGeometry args={[0.06, 12, 12]} />
+          <meshBasicMaterial color="#ff3b7f" depthTest={false} />
+        </mesh>
+      ))}
+    </>
+  )
+}
+
+// ------------------------------------------------------------------- object-mode gizmo
+
+function MoveGizmo() {
+  const ir = useEditor((s) => s.ir)
+  const tool = useEditor((s) => s.tool)
+  const sel = useEditor((s) => s.selection)
+  const ref = useRef<THREE.Group>(null!)
+  const start = useRef<{ obj: THREE.Vector3; t: Vec3 } | null>(null)
+  const comp = findComponent(ir, sel.componentId)
+  const keep = ir?.keep_ins.find((k) => k.id === sel.keepInId) ?? null
+  const origin: Vec3 | null = useMemo(() => {
+    if (!ir) return null
+    if (keep) return keep.transform.translation
+    if (comp) return applyPoint(worldMatrix(ir.components, comp), [0, 0, 0])
+    return null
+  }, [ir, comp, keep])
+  if (tool !== 'object' || !origin || !ir) return null
+  return (
+    <TransformControls
+      mode="translate"
+      size={0.8}
+      position={origin}
+      onMouseDown={() => {
+        const st = useEditor.getState()
+        st.beginDrag(keep ? `Move ${keep.name}` : `Move ${comp?.name}`)
+        const t = keep ? keep.transform.translation : ownTransform(comp!).translation
+        start.current = { obj: new THREE.Vector3(...origin), t: [...t] as Vec3 }
+      }}
+      onMouseUp={() => {
+        start.current = null
+        useEditor.getState().endDrag()
+      }}
+      onObjectChange={() => {
+        const s0 = start.current
+        const obj = ref.current?.parent
+        if (!s0 || !obj) return
+        const d: Vec3 = [obj.position.x - s0.obj.x, obj.position.y - s0.obj.y, obj.position.z - s0.obj.z]
+        useEditor.getState().dragMutate((draft) => {
+          if (keep) {
+            const k = draft.keep_ins.find((x) => x.id === keep.id)
+            if (k) k.transform.translation = [s0.t[0] + d[0], s0.t[1] + d[1], s0.t[2] + d[2]]
+            return
+          }
+          const c = draft.components.find((x) => x.id === comp!.id)
+          if (!c) return
+          const l = worldDeltaToParent(draft, c, d)
+          ownTransform(c).translation = [s0.t[0] + l[0], s0.t[1] + l[1], s0.t[2] + l[2]]
+        })
+      }}
+    >
+      <group ref={ref} />
+    </TransformControls>
+  )
+}
+
+// --------------------------------------------------------------------------------- scene
+
+function Bridge() {
+  const { camera, size, controls } = useThree()
+  useEffect(() => {
+    view.camera = camera
+    view.size = size
+    view.controls = controls as unknown as typeof view.controls
+  }, [camera, size, controls])
+  return null
+}
+
+function Scene() {
+  const ir = useEditor((s) => s.ir)
+  const fresh = useEditor(isFresh)
+  const viewMode = useEditor((s) => s.viewMode)
+  const tool = useEditor((s) => s.tool)
+  const hasGlb = useEditor((s) => s.compiled.glb !== null)
+  const sel = useEditor((s) => s.selection)
+  if (!ir) return null
+  const showBrep = viewMode === 'brep' ? hasGlb : viewMode === 'auto' ? fresh : false
+  const selected = findComponent(ir, sel.componentId)
+  const editing = tool === 'station' || tool === 'vertex' || tool === 'crease'
+  return (
+    <>
+      {showBrep && <BrepMesh />}
+      {!showBrep && ir.components.filter((c) => c.visible).map((c) => <ProxyComponent key={c.id} c={c} ir={ir} ghost={false} />)}
+      {ir.keep_ins.filter((k) => k.visible).map((k) => <KeepIn key={k.id} k={k} />)}
+      <CollisionRegions />
+      {ir.blueprints.map((b) => <Blueprint key={b.id} b={b} />)}
+      <CalibrationMarks />
+      {editing && selected?.kind === 'fuselage' && selected.visible && <FuselageHandles comp={selected} />}
+      {editing && selected?.kind === 'lifting_surface' && selected.visible && <WingHandles comp={selected} />}
+      <MoveGizmo />
+    </>
+  )
+}
+
+export function setView(kind: 'iso' | 'top' | 'side' | 'front') {
+  const cam = view.camera, ctl = view.controls
+  if (!cam || !ctl) return
+  const t = ctl.target
+  const d = Math.max(cam.position.distanceTo(t), 4)
+  const dir: Record<string, Vec3> = { iso: [-0.6, -0.65, 0.45], top: [0, -0.0001, 1], side: [0, -1, 0], front: [-1, 0, 0] }
+  const v = new THREE.Vector3(...dir[kind]).normalize().multiplyScalar(d)
+  cam.position.set(t.x + v.x, t.y + v.y, t.z + v.z)
+  cam.up.set(0, 0, 1)
+  if (kind === 'top') cam.up.set(0, 1, 0)
+  cam.lookAt(t)
+  ctl.update()
+}
+
+export function Viewport() {
+  const dragging = useEditor((s) => s.drag !== null)
+  const lasso = useEditor((s) => s.tool === 'paint' && s.paint.lasso)
+  return (
+    <Canvas camera={{ position: [-6, -13, 7], fov: 40, near: 0.05, far: 2000, up: [0, 0, 1] }} gl={{ antialias: true, preserveDrawingBuffer: true }} dpr={[1, 2]} onPointerMissed={() => !useEditor.getState().drag && useEditor.getState().tool !== 'paint' && useEditor.getState().select({})}>
+      <color attach="background" args={['#10161f']} />
+      <hemisphereLight args={['#dfe8f5', '#28303c', 0.9]} />
+      <directionalLight position={[-8, -10, 14]} intensity={1.6} />
+      <directionalLight position={[10, 6, -4]} intensity={0.5} />
+      <Grid args={[80, 80]} rotation={[Math.PI / 2, 0, 0]} position={[7, 0, -2]} cellSize={1} sectionSize={5} cellColor="#263242" sectionColor="#34465c" fadeDistance={70} infiniteGrid />
+      <Scene />
+      <OrbitControls makeDefault enabled={!dragging} target={[7, 0, 0]} enableDamping={false} mouseButtons={lasso ? { LEFT: -1 as THREE.MOUSE, MIDDLE: THREE.MOUSE.ROTATE, RIGHT: THREE.MOUSE.PAN } : { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN }} />
+      <GizmoHelper alignment="top-right" margin={[64, 64]}>
+        <GizmoViewport axisColors={['#e2574c', '#4caf6e', '#4c8fe2']} labelColor="#10161f" />
+      </GizmoHelper>
+      <Bridge />
+    </Canvas>
+  )
+}

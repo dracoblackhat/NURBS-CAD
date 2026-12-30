@@ -1,0 +1,225 @@
+// Direct-manipulation handles: fuselage station rings, loop vertices, chine creases and
+// wing planform nodes. A drag calls the same edit operations the CAD tables use, on every
+// pointer-move; the proxy tessellator redraws the component in the same frame.
+
+import { useFrame, type ThreeEvent } from '@react-three/fiber'
+import { useMemo, useRef, type ReactNode } from 'react'
+import * as THREE from 'three'
+import { stationLoop, transformMatrix, wingLayout, type Loop } from '../geometry/profiles'
+import type { FuselageComponent, LiftingSurfaceComponent, Vec3 } from '../ir/types'
+import { fuselageOf, liftingOf, moveStationX, movePlanformLE, movePlanformTE, moveVertex, setCrease, setStationHalfSize } from '../state/edits'
+import { useEditor } from '../state/store'
+import { Polyline, toMatrix4, handleClock } from './Viewport'
+
+interface DragSpec {
+  label: string
+  /** drag plane in the component frame */
+  plane: (e: ThreeEvent<PointerEvent>, toLocal: THREE.Matrix4) => THREE.Plane
+  move: (local: THREE.Vector3, e: ThreeEvent<PointerEvent>) => void
+  click?: (e: ThreeEvent<PointerEvent>) => void
+}
+
+function Handle({ position, color, world, drag, size = 1, shape = 'sphere', title }: { position: Vec3; color: string; world: THREE.Matrix4; drag: DragSpec; size?: number; shape?: 'sphere' | 'box' | 'diamond'; title?: string }) {
+  const ref = useRef<THREE.Mesh>(null!)
+  const state = useRef<{ plane: THREE.Plane; inv: THREE.Matrix4; moved: boolean } | null>(null)
+  const tmp = useMemo(() => new THREE.Vector3(), [])
+  useFrame(({ camera }) => {
+    if (!ref.current) return
+    ref.current.getWorldPosition(tmp)
+    const s = Math.max(camera.position.distanceTo(tmp) * 0.011 * size, 0.004)
+    ref.current.scale.setScalar(s)
+  })
+  const down = (e: ThreeEvent<PointerEvent>) => {
+    if (e.button !== 0) return
+    e.stopPropagation()
+    ;(e.target as Element).setPointerCapture(e.pointerId)
+    const inv = world.clone().invert()
+    state.current = { plane: drag.plane(e, inv).applyMatrix4(world), inv, moved: false }
+    useEditor.getState().beginDrag(drag.label)
+  }
+  const move = (e: ThreeEvent<PointerEvent>) => {
+    const s = state.current
+    if (!s) return
+    e.stopPropagation()
+    const hit = e.ray.intersectPlane(s.plane, tmp)
+    if (!hit) return
+    s.moved = true
+    drag.move(hit.clone().applyMatrix4(s.inv), e)
+  }
+  const up = (e: ThreeEvent<PointerEvent>) => {
+    const s = state.current
+    if (!s) return
+    e.stopPropagation()
+    ;(e.target as Element).releasePointerCapture(e.pointerId)
+    state.current = null
+    handleClock.until = performance.now() + 80
+    useEditor.getState().endDrag()
+    if (!s.moved) drag.click?.(e)
+  }
+  return (
+    <mesh ref={ref} position={position} onPointerDown={down} onPointerMove={move} onPointerUp={up} renderOrder={20} userData={{ title, handle: true }} rotation={shape === 'diamond' ? [Math.PI / 4, 0, Math.PI / 4] : [0, 0, 0]}>
+      {shape === 'sphere' ? <sphereGeometry args={[1, 14, 10]} /> : <boxGeometry args={[1.5, 1.5, 1.5]} />}
+      <meshBasicMaterial color={color} depthTest={false} transparent />
+    </mesh>
+  )
+}
+
+const X = new THREE.Vector3(1, 0, 0)
+
+/** Plane through `p` that contains the local X axis and faces the camera as squarely as it can. */
+function axisPlane(p: Vec3, e: ThreeEvent<PointerEvent>, toLocal: THREE.Matrix4): THREE.Plane {
+  const dir = e.camera.getWorldDirection(new THREE.Vector3()).transformDirection(toLocal)
+  const n = dir.sub(X.clone().multiplyScalar(dir.dot(X)))
+  if (n.lengthSq() < 1e-8) n.set(0, 0, 1)
+  return new THREE.Plane().setFromNormalAndCoplanarPoint(n.normalize(), new THREE.Vector3(...p))
+}
+
+const stationPlane = (x: number) => () => new THREE.Plane(new THREE.Vector3(1, 0, 0), -x)
+
+export function FuselageHandles({ comp }: { comp: FuselageComponent }) {
+  const tool = useEditor((s) => s.tool)
+  const sel = useEditor((s) => s.selection)
+  const world = useMemo(() => toMatrix4(transformMatrix(comp.transform)), [comp.transform])
+  const n = comp.n_vertices_per_ring
+  const loops = useMemo(() => comp.stations.map((st) => stationLoop(st, n, comp.symmetry_y)), [comp, n])
+  const edit = (fn: (c: FuselageComponent) => void) =>
+    useEditor.getState().dragMutate((d) => {
+      const c = fuselageOf(d, comp.id)
+      if (c) fn(c)
+    })
+  const centre = (l: Loop): [number, number] => {
+    let y = 0, z = 0
+    for (let k = 0; k < n; k++) {
+      y += l.y[k] / n
+      z += l.z[k] / n
+    }
+    return [y, z]
+  }
+  const chineLines = useMemo(() => {
+    const idx = new Set<number>()
+    loops.forEach((l) => l.sharp.forEach((s, k) => s && idx.add(k)))
+    return [...idx].map((k) => comp.stations.map((st, i) => [st.x, loops[i].y[k], loops[i].z[k]] as Vec3))
+  }, [loops, comp.stations])
+
+  const out: ReactNode[] = []
+  comp.stations.forEach((st, i) => {
+    const l = loops[i]
+    const isSel = sel.stationId === st.station_id
+    const ring: Vec3[] = Array.from({ length: n }, (_, k) => [st.x, l.y[k], l.z[k]] as Vec3)
+    out.push(<Polyline key={`r${st.station_id}`} points={ring} closed color={isSel ? '#ffd23f' : '#6fd3ff'} />)
+    const [cy, cz] = centre(l)
+    const c: Vec3 = [st.x, cy, cz]
+    // centre box: click selects the station, drag slides it along the body axis
+    out.push(
+      <Handle
+        key={`c${st.station_id}`}
+        position={c}
+        world={world}
+        color={isSel ? '#ffd23f' : '#6fd3ff'}
+        shape="box"
+        size={isSel ? 1.15 : 0.9}
+        drag={{
+          label: `Move station ${st.station_id}`,
+          plane: (e, inv) => axisPlane(c, e, inv),
+          move: (p) => tool === 'station' && edit((d) => moveStationX(d, st.station_id, p.x)),
+          click: () => useEditor.getState().select({ componentId: comp.id, stationId: st.station_id }),
+        }}
+      />,
+    )
+    if (tool === 'station' && isSel) {
+      const sizeHandle = (key: string, k: number, axis: 0 | 1, sign: number) => (
+        <Handle
+          key={key}
+          position={[st.x, l.y[k], l.z[k]]}
+          world={world}
+          color="#ff8a3c"
+          drag={{
+            label: axis === 0 ? 'Change station width' : 'Change station height',
+            plane: stationPlane(st.x),
+            move: (p) => edit((d) => setStationHalfSize(d, st.station_id, axis, sign * ((axis === 0 ? p.y : p.z) - st.offset[axis]))),
+          }}
+        />
+      )
+      out.push(sizeHandle(`w${st.station_id}`, n / 4, 0, 1), sizeHandle(`h${st.station_id}`, 0, 1, 1))
+    }
+    if ((tool === 'vertex' && isSel) || tool === 'crease') {
+      for (let k = 0; k < n; k++) {
+        const stored = st.vertices.find((v) => v.index === (comp.symmetry_y && k > n / 2 ? n - k : k))
+        const sharp = l.sharp[k] === 1
+        const picked = isSel && sel.vertices.includes(k)
+        const mirrorSide = comp.symmetry_y && k > n / 2
+        const color = stored?.locked ? '#7c8794' : picked ? '#ffffff' : sharp ? '#ff5d3c' : mirrorSide ? '#5b8fb0' : '#9be7ff'
+        out.push(
+          <Handle
+            key={`v${st.station_id}_${k}`}
+            position={[st.x, l.y[k], l.z[k]]}
+            world={world}
+            color={color}
+            shape={sharp ? 'diamond' : 'sphere'}
+            size={tool === 'crease' ? (sharp ? 0.75 : 0.5) : sharp ? 0.85 : 0.7}
+            drag={{
+              label: tool === 'crease' ? 'Toggle crease' : `Sculpt vertex ${k}`,
+              plane: stationPlane(st.x),
+              move: (p) => {
+                if (tool !== 'vertex' || stored?.locked) return
+                const s = useEditor.getState()
+                edit((d) => moveVertex(d, st.station_id, k, p.y, p.z, s.uiMode === 'sculpt' ? s.softRadius : 0))
+              },
+              click: (e) => {
+                const s = useEditor.getState()
+                if (tool === 'crease') {
+                  s.mutate(sharp ? 'Smooth crease' : 'Sharpen crease', (d) => {
+                    const c2 = fuselageOf(d, comp.id)
+                    if (c2) setCrease(c2, s.chineWholeLine && !e.altKey ? null : st.station_id, k, !sharp)
+                  })
+                  return
+                }
+                const cur = s.selection.vertices
+                s.select({ componentId: comp.id, stationId: st.station_id, vertices: e.shiftKey ? (cur.includes(k) ? cur.filter((v) => v !== k) : [...cur, k]) : [k] })
+              },
+            }}
+          />,
+        )
+      }
+    }
+  })
+  return (
+    <group matrixAutoUpdate={false} matrix={world}>
+      {out}
+      {chineLines.map((pts, i) => (
+        <Polyline key={`chine${i}`} points={pts} color="#ff5d3c" />
+      ))}
+    </group>
+  )
+}
+
+export function WingHandles({ comp }: { comp: LiftingSurfaceComponent }) {
+  const world = useMemo(() => toMatrix4(transformMatrix(comp.root_transform)), [comp.root_transform])
+  const sel = useEditor((s) => s.selection)
+  const l = useMemo(() => wingLayout(comp), [comp])
+  const edit = (fn: (c: LiftingSurfaceComponent) => void) =>
+    useEditor.getState().dragMutate((d) => {
+      const c = liftingOf(d, comp.id)
+      if (c) fn(c)
+    })
+  const outline: Vec3[] = [...l.le, ...l.le.map((p, i) => [p[0] + l.chord[i], p[1], p[2]] as Vec3).reverse()]
+  const zPlane = (z: number) => () => new THREE.Plane(new THREE.Vector3(0, 0, 1), -z)
+  return (
+    <group matrixAutoUpdate={false} matrix={world}>
+      <Polyline points={outline} closed color="#6fd3ff" />
+      {comp.stations.map((st, i) => {
+        const le = l.le[i]
+        const te: Vec3 = [le[0] + l.chord[i], le[1], le[2]]
+        const isSel = sel.stationId === st.station_id
+        const pick = () => useEditor.getState().select({ componentId: comp.id, stationId: st.station_id })
+        return (
+          <group key={st.station_id}>
+            <Polyline points={[le, te]} color={isSel ? '#ffd23f' : '#6fd3ff'} />
+            <Handle position={le} world={world} color={isSel ? '#ffd23f' : '#9be7ff'} drag={{ label: `Pull leading edge ${st.station_id}`, plane: zPlane(le[2]), move: (p) => edit((d) => movePlanformLE(d, i, p.x, p.y)), click: pick }} />
+            <Handle position={te} world={world} color="#ff8a3c" shape="box" size={0.8} drag={{ label: `Pull trailing edge ${st.station_id}`, plane: zPlane(le[2]), move: (p) => edit((d) => movePlanformTE(d, i, p.x)), click: pick }} />
+          </group>
+        )
+      })}
+    </group>
+  )
+}

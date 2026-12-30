@@ -1,0 +1,276 @@
+// Edit operations on the IR (immer drafts). Sculpt handles and CAD tables both call these,
+// which is what keeps the two workflows bi-directional: there is one model and one set of
+// operations on it.
+
+import { baseLoop, invertRigid, applyPoint, applyVector, parentFrame, stationLoop, toVertexFrame, wingLayout, ownTransform } from '../geometry/profiles'
+import type { AeroPatchType, AircraftDesignIR, Component, FuselageComponent, LiftingSurfaceComponent, LoopVertex, RcsMaterial, StationLoop, Vec3 } from '../ir/types'
+import { newRule, uid } from '../ir/types'
+
+const D2R = Math.PI / 180
+
+export const fuselageOf = (ir: AircraftDesignIR, id: string): FuselageComponent | null => {
+  const c = ir.components.find((k) => k.id === id)
+  return c && c.kind === 'fuselage' ? c : null
+}
+
+export const liftingOf = (ir: AircraftDesignIR, id: string): LiftingSurfaceComponent | null => {
+  const c = ir.components.find((k) => k.id === id)
+  return c && c.kind === 'lifting_surface' ? c : null
+}
+
+/** Make sure a station stores one vertex per ring index (needed before a vertex is edited). */
+export function ensureVertices(st: StationLoop, n: number) {
+  if (st.vertices.length === n) return
+  const old = new Map(st.vertices.map((v) => [v.index, v]))
+  const out: LoopVertex[] = []
+  if (st.profile_mode === 'freeform') {
+    for (let k = 0; k < n; k++) out.push(old.get(k) ?? { index: k, y: 0, z: 0, crease: 'smooth', locked: false })
+  } else {
+    for (let k = 0; k < n; k++) {
+      const o = old.get(k)
+      out.push({ index: k, y: st.profile_mode === 'hybrid' ? o?.y ?? 0 : 0, z: st.profile_mode === 'hybrid' ? o?.z ?? 0 : 0, crease: o?.crease ?? 'smooth', locked: o?.locked ?? false })
+    }
+  }
+  st.vertices = out
+}
+
+/**
+ * Drag vertex `index` of a station to (y, z) in the component frame. Neighbours within
+ * `softRadius` ring steps follow with a cosine falloff. A superellipse station becomes
+ * `hybrid`: its analytic parameters stay editable and the sculpt is stored as offsets.
+ */
+export function moveVertex(comp: FuselageComponent, stationId: string, index: number, y: number, z: number, softRadius: number) {
+  const st = comp.stations.find((s) => s.station_id === stationId)
+  if (!st) return
+  const n = comp.n_vertices_per_ring
+  const h = n / 2
+  ensureVertices(st, n)
+  if (st.profile_mode === 'superellipse') st.profile_mode = 'hybrid'
+  const loop = stationLoop(st, n, comp.symmetry_y)
+  const a = toVertexFrame(st, loop.y[index], loop.z[index])
+  const b = toVertexFrame(st, y, z)
+  let dy = b[0] - a[0]
+  const dz = b[1] - a[1]
+  let k0 = index
+  if (comp.symmetry_y && index > h) {
+    k0 = n - index // edit the starboard twin; the port side is derived
+    dy = -dy
+  }
+  for (let d = -softRadius; d <= softRadius; d++) {
+    let k = k0 + d
+    if (comp.symmetry_y) {
+      if (k < 0 || k > h) continue
+    } else k = ((k % n) + n) % n
+    const v = st.vertices[k]
+    if (v.locked) continue
+    const w = d === 0 ? 1 : 0.5 * (1 + Math.cos((Math.PI * Math.abs(d)) / (softRadius + 1)))
+    if (!(comp.symmetry_y && (k === 0 || k === h))) v.y += w * dy
+    v.z += w * dz
+  }
+}
+
+export function setCrease(comp: FuselageComponent, stationId: string | null, index: number, sharp: boolean) {
+  const n = comp.n_vertices_per_ring
+  const k = comp.symmetry_y && index > n / 2 ? n - index : index
+  for (const st of comp.stations) {
+    if (stationId && st.station_id !== stationId) continue
+    ensureVertices(st, n)
+    st.vertices[k].crease = sharp ? 'sharp' : 'smooth'
+    if (comp.symmetry_y && k !== 0 && k !== n / 2) st.vertices[n - k].crease = st.vertices[k].crease
+  }
+}
+
+export function isSharp(comp: FuselageComponent, st: StationLoop, index: number): boolean {
+  return stationLoop(st, comp.n_vertices_per_ring, comp.symmetry_y).sharp[index] === 1
+}
+
+export function moveStationX(comp: FuselageComponent, stationId: string, x: number) {
+  const i = comp.stations.findIndex((s) => s.station_id === stationId)
+  if (i < 0) return
+  const lo = i > 0 ? comp.stations[i - 1].x + 0.02 : -Infinity
+  const hi = i < comp.stations.length - 1 ? comp.stations[i + 1].x - 0.02 : Infinity
+  comp.stations[i].x = Math.min(Math.max(x, lo), hi)
+}
+
+/** Set the half-width (axis 0) or half-height (axis 1) of a station, analytic or freeform. */
+export function setStationHalfSize(comp: FuselageComponent, stationId: string, axis: 0 | 1, half: number) {
+  const st = comp.stations.find((s) => s.station_id === stationId)
+  if (!st) return
+  const v = Math.max(half, 0.01)
+  if (st.profile_mode !== 'freeform' && st.superellipse) {
+    const s = Math.abs(st.scale[axis]) > 1e-9 ? st.scale[axis] : 1
+    if (Math.abs(st.scale[axis]) <= 1e-9) st.scale[axis] = 1
+    if (axis === 0) st.superellipse.width = (2 * v) / s
+    else st.superellipse.height = (2 * v) / s
+  } else {
+    const n = comp.n_vertices_per_ring
+    const base = baseLoop(st, n)
+    let cur = 0
+    for (const p of st.vertices) cur = Math.max(cur, Math.abs((axis === 0 ? p.y + base.y[p.index] : p.z + base.z[p.index])))
+    if (cur > 1e-9) st.scale[axis] = v / cur
+  }
+}
+
+export function insertStation(comp: FuselageComponent, afterId: string) {
+  const i = comp.stations.findIndex((s) => s.station_id === afterId)
+  if (i < 0) return
+  const a = comp.stations[i], b = comp.stations[Math.min(i + 1, comp.stations.length - 1)]
+  const n = comp.n_vertices_per_ring
+  const id = uid('s', comp.stations.map((s) => s.station_id))
+  if (a === b) {
+    comp.stations.push({ ...JSON.parse(JSON.stringify(a)), station_id: id, x: a.x + 1 })
+    return
+  }
+  // new station halfway, shaped as the average loop of its neighbours (freeform keeps it exact)
+  const la = stationLoop(a, n, comp.symmetry_y), lb = stationLoop(b, n, comp.symmetry_y)
+  const analytic = a.profile_mode === 'superellipse' && b.profile_mode === 'superellipse' && a.superellipse && b.superellipse
+  if (analytic) {
+    const sa = a.superellipse!, sb = b.superellipse!
+    const wa = sa.width * a.scale[0], wb = sb.width * b.scale[0], ha = sa.height * a.scale[1], hb = sb.height * b.scale[1]
+    comp.stations.splice(i + 1, 0, {
+      station_id: id,
+      x: 0.5 * (a.x + b.x),
+      scale: [1, 1],
+      offset: [0.5 * (a.offset[0] + b.offset[0]), 0.5 * (a.offset[1] + b.offset[1])],
+      roll_deg: 0.5 * (a.roll_deg + b.roll_deg),
+      profile_mode: 'superellipse',
+      superellipse: { width: Math.max(0.5 * (wa + wb), 0.02), height: Math.max(0.5 * (ha + hb), 0.02), n_top: 0.5 * (sa.n_top + sb.n_top), n_bottom: 0.5 * (sa.n_bottom + sb.n_bottom), chine_angle_deg: sa.chine_angle_deg != null && sb.chine_angle_deg != null ? 0.5 * (sa.chine_angle_deg + sb.chine_angle_deg) : sa.chine_angle_deg ?? sb.chine_angle_deg },
+      vertices: [],
+    })
+    return
+  }
+  const vertices: LoopVertex[] = []
+  for (let k = 0; k < n; k++) vertices.push({ index: k, y: 0.5 * (la.y[k] + lb.y[k]), z: 0.5 * (la.z[k] + lb.z[k]), crease: la.sharp[k] && lb.sharp[k] ? 'sharp' : 'smooth', locked: false })
+  comp.stations.splice(i + 1, 0, { station_id: id, x: 0.5 * (a.x + b.x), scale: [1, 1], offset: [0, 0], roll_deg: 0, profile_mode: 'freeform', superellipse: null, vertices })
+}
+
+/** Bake a station to explicit freeform vertices (what you see becomes what is stored). */
+export function bakeFreeform(comp: FuselageComponent, stationId: string) {
+  const st = comp.stations.find((s) => s.station_id === stationId)
+  if (!st) return
+  const n = comp.n_vertices_per_ring
+  const l = stationLoop({ ...st, scale: [1, 1], offset: [0, 0], roll_deg: 0 } as StationLoop, n, comp.symmetry_y)
+  const old = new Map(st.vertices.map((v) => [v.index, v]))
+  st.vertices = Array.from({ length: n }, (_, k) => ({ index: k, y: l.y[k], z: l.z[k], crease: l.sharp[k] ? 'sharp' : 'smooth', locked: old.get(k)?.locked ?? false }))
+  st.profile_mode = 'freeform'
+  st.superellipse = null
+}
+
+/** Back to the pure analytic section: sculpt offsets are dropped, crease flags kept. */
+export function resetToAnalytic(comp: FuselageComponent, stationId: string) {
+  const st = comp.stations.find((s) => s.station_id === stationId)
+  if (!st) return
+  if (!st.superellipse) {
+    const n = comp.n_vertices_per_ring
+    const l = stationLoop({ ...st, scale: [1, 1], offset: [0, 0], roll_deg: 0 } as StationLoop, n, comp.symmetry_y)
+    let w = 0, h = 0
+    for (let k = 0; k < n; k++) {
+      w = Math.max(w, Math.abs(l.y[k]))
+      h = Math.max(h, Math.abs(l.z[k]))
+    }
+    st.superellipse = { width: Math.max(2 * w, 0.02), height: Math.max(2 * h, 0.02), n_top: 2, n_bottom: 2, chine_angle_deg: null }
+  }
+  st.profile_mode = 'superellipse'
+  st.vertices = st.vertices.filter((v) => v.crease === 'sharp' || v.locked).map((v) => ({ ...v, y: 0, z: 0 }))
+}
+
+/** Resample every station to a new ring resolution (16 / 32 / 64) without changing its shape much. */
+export function setRingResolution(comp: FuselageComponent, n: 16 | 32 | 64) {
+  const old = comp.n_vertices_per_ring
+  if (n === old) return
+  for (const st of comp.stations) {
+    if (!st.vertices.length) continue
+    const src = new Map(st.vertices.map((v) => [v.index, v]))
+    const out: LoopVertex[] = []
+    for (let k = 0; k < n; k++) {
+      const t = (k * old) / n
+      const k0 = Math.floor(t) % old, k1 = (k0 + 1) % old, f = t - Math.floor(t)
+      const a = src.get(k0), b = src.get(k1)
+      const exact = f < 1e-9 ? a : undefined
+      out.push({ index: k, y: (1 - f) * (a?.y ?? 0) + f * (b?.y ?? 0), z: (1 - f) * (a?.z ?? 0) + f * (b?.z ?? 0), crease: exact?.crease ?? 'smooth', locked: exact?.locked ?? false })
+    }
+    st.vertices = out
+  }
+  comp.n_vertices_per_ring = n
+}
+
+// ------------------------------------------------------------------------------ wings
+
+/** Pull the leading-edge node of station i to (x, y) in the wing frame. */
+export function movePlanformLE(comp: LiftingSurfaceComponent, i: number, x: number, y: number) {
+  const l = wingLayout(comp)
+  if (i === 0) {
+    const dy = Math.max(y, 0) - comp.stations[0].span_offset
+    for (const s of comp.stations) s.span_offset += dy
+    return
+  }
+  const prev = l.le[i - 1]
+  const st = comp.stations[i]
+  const dih = st.dihedral_deg * D2R
+  const ds = Math.max((y - prev[1]) / Math.max(Math.cos(dih), 0.05), 0.05)
+  const old = st.span_offset - comp.stations[i - 1].span_offset
+  for (let j = i; j < comp.stations.length; j++) comp.stations[j].span_offset += ds - old
+  st.sweep_le_deg = Math.min(Math.max(Math.atan((x - prev[0]) / ds) / D2R, -80), 80)
+}
+
+export function movePlanformTE(comp: LiftingSurfaceComponent, i: number, x: number) {
+  const l = wingLayout(comp)
+  comp.stations[i].chord = Math.max(x - l.le[i][0], 0.05)
+}
+
+export function insertWingStation(comp: LiftingSurfaceComponent, after: number) {
+  const a = comp.stations[after], b = comp.stations[after + 1]
+  const id = uid('w', comp.stations.map((s) => s.station_id))
+  if (!b) {
+    comp.stations.push({ ...JSON.parse(JSON.stringify(a)), station_id: id, span_offset: a.span_offset + 1, chord: a.chord * 0.7, sweep_le_deg: a.sweep_le_deg, dihedral_deg: 0 })
+    return
+  }
+  comp.stations.splice(after + 1, 0, { ...JSON.parse(JSON.stringify(b)), station_id: id, span_offset: 0.5 * (a.span_offset + b.span_offset), chord: 0.5 * (a.chord + b.chord), twist_deg: 0.5 * (a.twist_deg + b.twist_deg) })
+}
+
+// -------------------------------------------------------------------------- placement
+
+/** Move a component so its origin sits at a world position (attachments: in the parent frame). */
+export function translateTo(ir: AircraftDesignIR, comp: Component, world: Vec3) {
+  const t = ownTransform(comp)
+  if (comp.kind === 'attachment' && comp.parent_id) {
+    t.translation = applyPoint(invertRigid(parentFrame(ir.components, comp)), world)
+  } else t.translation = world
+}
+
+export function worldDeltaToParent(ir: AircraftDesignIR, comp: Component, d: Vec3): Vec3 {
+  if (comp.kind !== 'attachment' || !comp.parent_id) return d
+  return applyVector(invertRigid(parentFrame(ir.components, comp)), d)
+}
+
+// ------------------------------------------------------------------------------ paint
+
+/** Add painted anchors: reuses the last paint rule with the same tags, else adds a rule. */
+export function paintAnchors(ir: AircraftDesignIR, points: Vec3[], rcs: RcsMaterial | null, aero: AeroPatchType | null, color: string, mirror: boolean) {
+  if (!points.length || (rcs == null && aero == null)) return
+  const last = ir.zone_rules[ir.zone_rules.length - 1]
+  const rounded = points.map((p) => p.map((v) => Math.round(v * 1e5) / 1e5) as Vec3)
+  if (last && last.selector_type === 'face_centroid_anchor' && last.rcs_material === rcs && last.aero_patch_type === aero && last.color === color && last.mirror === mirror) {
+    last.anchor_points.push(...rounded)
+    return
+  }
+  const id = uid('paint', ir.zone_rules.map((r) => r.rule_id))
+  ir.zone_rules.push(newRule(id, { selector_type: 'face_centroid_anchor', label: `Painted ${rcs ?? ''}${rcs && aero ? ' / ' : ''}${aero ?? ''}`, anchor_points: rounded, rcs_material: rcs, aero_patch_type: aero, color, mirror }))
+}
+
+export function removeEntity(ir: AircraftDesignIR, id: string) {
+  const doomed = new Set<string>([id])
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const c of ir.components) if (c.kind === 'attachment' && c.parent_id && doomed.has(c.parent_id) && !doomed.has(c.id)) {
+      doomed.add(c.id)
+      grew = true
+    }
+  }
+  ir.components = ir.components.filter((c) => !doomed.has(c.id))
+  ir.keep_ins = ir.keep_ins.filter((k) => !doomed.has(k.id))
+  for (const k of ir.keep_ins) if (k.container_id && doomed.has(k.container_id)) k.container_id = null
+  ir.zone_rules = ir.zone_rules.filter((r) => !doomed.has(r.rule_id) && !(r.component_id && doomed.has(r.component_id)))
+  ir.blueprints = ir.blueprints.filter((b) => !doomed.has(b.id))
+}

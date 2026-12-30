@@ -1,0 +1,169 @@
+import { describe, expect, it } from 'vitest'
+import type { AircraftDesignIR, AirfoilSpec, Component, FuselageComponent, LiftingSurfaceComponent, StationLoop } from '../ir/types'
+import ref from './__fixtures__/reference.json'
+import { airfoilSection, implicitSockets, stationLoop, toVertexFrame, transformMatrix, wingLayout, worldMatrix, ownTransform } from './profiles'
+import { tessellateDuct, tessellateFuselage, tessellateLifting, type ProxyMesh } from './proxyTessellator'
+
+const ir = ref.ir as unknown as AircraftDesignIR
+const close = (a: ArrayLike<number>, b: ArrayLike<number>, tol = 1e-7) => {
+  expect(a.length).toBe(b.length)
+  let worst = 0
+  for (let i = 0; i < a.length; i++) worst = Math.max(worst, Math.abs(a[i] - b[i]))
+  expect(worst).toBeLessThan(tol)
+}
+
+describe('profiles.ts matches profiles.py', () => {
+  it('station loops (superellipse, chine, hybrid, roll, symmetry)', () => {
+    expect(ref.loops.length).toBeGreaterThan(15)
+    for (const l of ref.loops) {
+      const got = stationLoop(l.station as unknown as StationLoop, l.n, l.symmetry)
+      close(got.y, l.y)
+      close(got.z, l.z)
+      expect(Array.from(got.sharp)).toEqual(l.sharp)
+    }
+  })
+  it('airfoil sections (NACA 4/5, sharp and overridden noses, wedge, custom .dat)', () => {
+    for (const f of ref.airfoils) {
+      const got = airfoilSection(f.spec as unknown as AirfoilSpec, 25, f.te)
+      close(got.upper, f.upper, f.spec.type === 'custom_dat' ? 1e-6 : 1e-8)
+      close(got.lower, f.lower, f.spec.type === 'custom_dat' ? 1e-6 : 1e-8)
+      expect(got.sharpLE).toBe(f.sharp)
+    }
+  })
+  it('wing layout, sockets and world matrices', () => {
+    for (const w of ref.wings) {
+      const got = wingLayout(w.component as unknown as LiftingSurfaceComponent)
+      close(got.le.flat(), (w.le as number[][]).flat())
+      close(got.chord, w.chord)
+      close(got.eta, w.eta)
+    }
+    for (const c of ir.components) {
+      const want = (ref.sockets as Record<string, Record<string, number[]>>)[c.id]
+      const got = implicitSockets(c as Component)
+      expect(Object.keys(got).sort()).toEqual(Object.keys(want).sort())
+      for (const k of Object.keys(want)) close(got[k], want[k])
+      close(transformMatrix(ownTransform(c)), (ref.own as Record<string, number[]>)[c.id])
+      // attachments without surface snapping sit exactly where the compiler puts them
+      close(worldMatrix(ir.components, c), (ref.world as Record<string, number[]>)[c.id])
+    }
+  })
+  it('toVertexFrame inverts scale, roll and offset', () => {
+    const st = ref.loops[10].station as unknown as StationLoop
+    const [y, z] = toVertexFrame({ ...st, roll_deg: 20, scale: [1.3, 0.7], offset: [0.1, -0.2] }, 0.9, 0.4)
+    const r = (20 * Math.PI) / 180
+    const ys = y * 1.3, zs = z * 0.7
+    expect(ys * Math.cos(r) - zs * Math.sin(r) + 0.1).toBeCloseTo(0.9, 12)
+    expect(ys * Math.sin(r) + zs * Math.cos(r) - 0.2).toBeCloseTo(0.4, 12)
+  })
+})
+
+function check(mesh: ProxyMesh) {
+  const nv = mesh.positions.length / 3
+  expect(mesh.normals.length).toBe(mesh.positions.length)
+  expect(mesh.indices.length % 3).toBe(0)
+  for (const i of mesh.indices) expect(i).toBeLessThan(nv)
+  for (const v of mesh.positions) expect(Number.isFinite(v)).toBe(true)
+  let unit = 0
+  for (let i = 0; i < nv; i++) if (Math.abs(Math.hypot(mesh.normals[3 * i], mesh.normals[3 * i + 1], mesh.normals[3 * i + 2]) - 1) < 1e-3) unit++
+  expect(unit).toBe(nv)
+}
+
+/** Signed volume by the divergence theorem: positive when the triangles face outward. */
+function volume(m: ProxyMesh): number {
+  let v = 0
+  const p = m.positions
+  for (let t = 0; t < m.indices.length; t += 3) {
+    const a = m.indices[t] * 3, b = m.indices[t + 1] * 3, c = m.indices[t + 2] * 3
+    v += (p[a] * (p[b + 1] * p[c + 2] - p[b + 2] * p[c + 1]) + p[a + 1] * (p[b + 2] * p[c] - p[b] * p[c + 2]) + p[a + 2] * (p[b] * p[c + 1] - p[b + 1] * p[c])) / 6
+  }
+  return v
+}
+
+/** Mean of (vertex normal . geometric normal) over the triangles: 1 = normals agree with the winding. */
+function normalAgreement(m: ProxyMesh): number {
+  let s = 0, n = 0
+  const p = m.positions
+  for (let t = 0; t < m.indices.length; t += 3) {
+    const a = m.indices[t] * 3, b = m.indices[t + 1] * 3, c = m.indices[t + 2] * 3
+    const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2]
+    const vx = p[c] - p[a], vy = p[c + 1] - p[a + 1], vz = p[c + 2] - p[a + 2]
+    const gx = uy * vz - uz * vy, gy = uz * vx - ux * vz, gz = ux * vy - uy * vx
+    const len = Math.hypot(gx, gy, gz)
+    if (len < 1e-12) continue
+    s += (gx * m.normals[a] + gy * m.normals[a + 1] + gz * m.normals[a + 2]) / len
+    n++
+  }
+  return s / n
+}
+
+describe('proxyTessellator', () => {
+  const fus = ir.components.find((c) => c.id === 'fuselage') as FuselageComponent
+  const wing = ir.components.find((c) => c.id === 'wing') as LiftingSurfaceComponent
+
+  it('fuselage: closed, outward, volume close to the B-Rep (16.8 m3)', () => {
+    const m = tessellateFuselage(fus)
+    check(m)
+    expect(volume(m)).toBeGreaterThan(16.0)
+    expect(volume(m)).toBeLessThan(17.6)
+    expect(normalAgreement(m)).toBeGreaterThan(0.97)
+  })
+
+  it('chine columns split the normals; a smooth body does not', () => {
+    const m = tessellateFuselage(fus)
+    // vertices sharing a position at the chine (max width, mid body) carry different normals
+    const seen = new Map<string, number[]>()
+    let split = 0
+    for (let i = 0; i < m.positions.length / 3; i++) {
+      const key = `${m.positions[3 * i].toFixed(5)},${m.positions[3 * i + 1].toFixed(5)},${m.positions[3 * i + 2].toFixed(5)}`
+      const nrm = [m.normals[3 * i], m.normals[3 * i + 1], m.normals[3 * i + 2]]
+      const prev = seen.get(key)
+      if (prev && prev[0] * nrm[0] + prev[1] * nrm[1] + prev[2] * nrm[2] < 0.9 && Math.abs(m.positions[3 * i] - 7) < 2) split++
+      seen.set(key, nrm)
+    }
+    expect(split).toBeGreaterThan(10)
+    const smooth: FuselageComponent = { ...fus, stations: fus.stations.map((s) => ({ ...s, superellipse: { ...s.superellipse!, chine_angle_deg: null } })) }
+    const ms = tessellateFuselage(smooth)
+    check(ms)
+    expect(ms.positions.length).toBeLessThan(m.positions.length) // no duplicated chine columns
+  })
+
+  it('lifting surface: closed, outward, volume close to the B-Rep', () => {
+    const m = tessellateLifting(wing)
+    check(m)
+    // the B-Rep wing half is 1.185 + 0.059 + 0.022 m3 (main + flap + aileron)
+    expect(volume(m)).toBeGreaterThan(1.2)
+    expect(volume(m)).toBeLessThan(1.3)
+    expect(normalAgreement(m)).toBeGreaterThan(0.97)
+    check(tessellateLifting({ ...wing, spanwise_blend: 'smooth', te_thickness: 0.004 }))
+  })
+
+  it('duct proxy is closed and outward', () => {
+    const intake = ir.components.find((c) => c.id === 'intake')!
+    if (intake.kind !== 'attachment') throw new Error('fixture')
+    const m = tessellateDuct(intake.shape)
+    check(m)
+    expect(volume(m)).toBeGreaterThan(0.8)
+  })
+
+  it('re-tessellates the whole starter aircraft well inside a 60 FPS frame', () => {
+    const run = () => {
+      for (const c of ir.components) {
+        if (c.kind === 'fuselage') tessellateFuselage(c)
+        else if (c.kind === 'lifting_surface') tessellateLifting(c)
+        else if (c.shape.primitive === 'duct') tessellateDuct(c.shape)
+      }
+    }
+    for (let i = 0; i < 20; i++) run() // warm up the JIT
+    const t0 = performance.now()
+    const reps = 50
+    for (let i = 0; i < reps; i++) run()
+    const ms = (performance.now() - t0) / reps
+    console.log(`proxy tessellation of the starter aircraft: ${ms.toFixed(2)} ms`)
+    expect(ms).toBeLessThan(8) // a frame at 60 FPS is 16.7 ms
+    // one fuselage with 64-vertex rings (the heaviest setting) during a vertex drag
+    const big: FuselageComponent = { ...fus, n_vertices_per_ring: 64 }
+    const t1 = performance.now()
+    for (let i = 0; i < reps; i++) tessellateFuselage(big)
+    expect((performance.now() - t1) / reps).toBeLessThan(8)
+  })
+})

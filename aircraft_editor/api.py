@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import threading
 import uuid
 from pathlib import Path
@@ -320,6 +321,7 @@ class _Session:
                 await self.ws.send_json({"type": "error", "seq": seq, "errors": _errors(exc)})
                 continue
             tmp = Path(tempfile.mkdtemp(prefix="aircraft_ws_"))
+            t0 = time.perf_counter()
             try:
                 def stage1():
                     with _GEOM_LOCK:
@@ -332,7 +334,8 @@ class _Session:
                 b, summ, glb = await asyncio.to_thread(stage1)
                 if self.stale(seq):
                     continue
-                await self.ws.send_json({"type": "mesh", "seq": seq, "canonical": False, "has_glb": bool(glb), **summ})
+                await self.ws.send_json({"type": "mesh", "seq": seq, "canonical": False, "has_glb": bool(glb),
+                                         "elapsed": round(time.perf_counter() - t0, 3), **summ})
                 if glb:
                     await self.ws.send_bytes(glb)
                 if not b.compiled.face_count:
@@ -349,7 +352,8 @@ class _Session:
                 s2, glb2 = await asyncio.to_thread(stage2)
                 if self.stale(seq):
                     continue
-                await self.ws.send_json({"type": "resolved", "seq": seq, "canonical": True, "has_glb": bool(glb2), **s2})
+                await self.ws.send_json({"type": "resolved", "seq": seq, "canonical": True, "has_glb": bool(glb2),
+                                         "elapsed": round(time.perf_counter() - t0, 3), **s2})
                 if glb2:
                     await self.ws.send_bytes(glb2)
 

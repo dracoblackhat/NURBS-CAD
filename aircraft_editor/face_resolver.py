@@ -124,11 +124,15 @@ class ResolvedFace:
     interface: Optional[str] = None
     lineage: str = "signature"  # signature | nearest | none
     centroid: tuple = (0.0, 0.0, 0.0)
+    anchor: tuple = (0.0, 0.0, 0.0)  # a point on the face itself (the centroid of a curved face is not)
+    normal: tuple = (0.0, 0.0, 1.0)  # outward normal at the anchor
     area: float = 0.0
 
     def to_json(self) -> dict:
         d = dict(self.__dict__)
         d["centroid"] = [round(float(v), 6) for v in self.centroid]
+        d["anchor"] = [round(float(v), 6) for v in self.anchor]
+        d["normal"] = [round(float(v), 5) for v in self.normal]
         d["area"] = round(float(self.area), 8)
         return d
 
@@ -250,17 +254,20 @@ def resolve(final_shape, compiled: CompiledAircraft, scale: float = 1.0) -> Reso
     comps = {c.id: c for c in ir.components}
     faces: List[ResolvedFace] = []
     warnings: List[str] = []
+    final_faces = ou.faces(final_shape)
     for i, ((o, how), (c, a)) in enumerate(zip(matches, props)):
+        anchor, normal = ou.face_point_normal(final_faces[i])
+        anchor, normal = tuple(anchor / scale), tuple(normal)
         if o is None:
             warnings.append(f"face {i}: no lineage (not produced by the compiler)")
             faces.append(ResolvedFace(i, "", "", "fuselage", "fuselage", "center", "unknown", lineage="none",
-                                      centroid=tuple(c / scale), area=a / scale**2))
+                                      centroid=tuple(c / scale), anchor=anchor, normal=normal, area=a / scale**2))
             continue
         faces.append(ResolvedFace(
             face_index=i, component_id=o.component_id, body_id=o.body_id, body_role=o.body_role,
             body_name=body_name(o.body_role), side=o.side, part=o.part,
             aero_patch_type=o.interface or "wall", control_surface_id=o.control_surface_id, interface=o.interface,
-            lineage=how, centroid=tuple(c / scale), area=a / scale**2))
+            lineage=how, centroid=tuple(c / scale), anchor=anchor, normal=normal, area=a / scale**2))
     index: Optional[_FaceIndex] = None
     hits: Dict[str, List[int]] = {}
     for rule in ir.zone_rules:
