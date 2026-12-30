@@ -687,6 +687,15 @@ function BlueprintPanel({ b }: { b: BlueprintReference }) {
       <Row label="Centre x y z" title="World position of the image centre">
         <Vec3Field value={b.offset} step={0.05} onChange={(v) => up('Move blueprint', (d) => void (d.offset = v))} />
       </Row>
+      <Row label="Turn" title="In-plane rotation in degrees, counter-clockwise as seen in this view. Any angle, for crooked scans too">
+        <Num value={b.rotation_deg ?? 0} step={0.5} digits={2} onChange={(v) => up('Turn blueprint', (d) => void (d.rotation_deg = ((v % 360) + 360) % 360))} />
+        <span className="text-[10px] text-slate-500">°</span>
+        <Btn onClick={() => up('Rotate blueprint', (d) => void (d.rotation_deg = ((d.rotation_deg ?? 0) + 90) % 360))} title="Quarter turn">+90°</Btn>
+      </Row>
+      <Row label="Flip" title="Mirror the image, for a drawing that shows the other side or is upside down">
+        <Chk value={!!b.flip_h} label="left-right" onChange={(v) => up('Flip blueprint', (d) => void (d.flip_h = v))} />
+        <Chk value={!!b.flip_v} label="top-bottom" onChange={(v) => up('Flip blueprint', (d) => void (d.flip_v = v))} />
+      </Row>
       <Row label="Metres / pixel">
         <Num value={b.meters_per_pixel} digits={6} step={0.0005} min={1e-6} onChange={(v) => up('Set blueprint scale', (d) => void (d.meters_per_pixel = v))} />
       </Row>
@@ -696,8 +705,8 @@ function BlueprintPanel({ b }: { b: BlueprintReference }) {
         </span>
       </Row>
       <div className="mt-1 flex items-center gap-2">
-        <Btn active={mine} onClick={() => setEditor('calibrating', mine ? null : { blueprintId: b.id, points: [] })}>
-          {mine ? (calibrating!.points.length < 2 ? `Click point ${calibrating!.points.length + 1} of 2 on the image` : 'Cancel ruler') : '2-point ruler calibration'}
+        <Btn active={mine} title="Click two points a known distance apart. Clicking the nose tip, then the tail end, can also orient and place the drawing" onClick={() => setEditor('calibrating', mine ? null : { blueprintId: b.id, points: [] })}>
+          {mine ? (calibrating!.points.length < 2 ? `Click point ${calibrating!.points.length + 1} of 2 on the image` : 'Cancel ruler') : '2-point ruler / nose-tail align'}
         </Btn>
         <Btn tone="danger" onClick={() => mutate('Delete blueprint', (d) => void (d.blueprints = d.blueprints.filter((x) => x.id !== b.id)))}>Delete</Btn>
       </div>
@@ -712,6 +721,12 @@ function BlueprintPanel({ b }: { b: BlueprintReference }) {
             </div>
             <Btn active onClick={() => { calibrateBlueprint(real ?? measured); setReal(null) }}>Apply scale</Btn>
           </div>
+          {b.view !== 'front' && (
+            <div className="mt-2">
+              <Btn onClick={() => { calibrateBlueprint(real ?? measured, true); setReal(null) }} title="Use when point 1 is the nose tip and point 2 the tail end">Points are nose, then tail: scale, turn and place</Btn>
+              <div className="mt-1 text-[10px] leading-snug text-slate-400">Turns the drawing so nose to tail runs along +X, sets the scale from that length, and puts the nose on x = 0{b.view === 'top' ? ' on the centre line' : ''}. This also corrects a scan that is slightly crooked.</div>
+            </div>
+          )}
         </div>
       )}
       <div className="mt-3 rounded bg-slate-800/40 p-2 ring-1 ring-slate-700">

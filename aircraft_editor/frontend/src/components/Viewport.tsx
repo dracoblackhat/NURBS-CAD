@@ -404,7 +404,33 @@ const BLUEPRINT_BASIS: Record<BlueprintReference['view'], THREE.Matrix4> = {
 
 /** Image plane to world: view basis, the in-plane turn, then the centre offset. */
 export function blueprintMatrix(b: BlueprintReference): THREE.Matrix4 {
-  return BLUEPRINT_BASIS[b.view].clone().multiply(new THREE.Matrix4().makeRotationZ(((b.rotation_deg ?? 0) * Math.PI) / 180)).setPosition(...b.offset)
+  return BLUEPRINT_BASIS[b.view]
+    .clone()
+    .multiply(new THREE.Matrix4().makeRotationZ(((b.rotation_deg ?? 0) * Math.PI) / 180))
+    .multiply(new THREE.Matrix4().makeScale(b.flip_h ? -1 : 1, b.flip_v ? -1 : 1, 1))
+    .setPosition(...b.offset)
+}
+
+/**
+ * Orient, scale and place a blueprint from two points clicked on it, nose first, then tail.
+ * The nose-to-tail line is turned onto +X (top and side views), its length becomes `real` metres,
+ * and the nose lands on x = 0 (and on the centre line y = 0 in a top view). In a front view there
+ * is no X axis in the picture, so only the scale is set.
+ */
+export function alignNoseTail(b: BlueprintReference, nose: Vec3, tail: Vec3, real: number) {
+  const inv = blueprintMatrix(b).invert()
+  // points in image-plane units (pixels from the image centre, y up), before flip and turn
+  const [u0, u1] = [nose, tail].map((p) => new THREE.Vector3(...p).applyMatrix4(inv).divideScalar(b.meters_per_pixel))
+  const len = u0.distanceTo(u1)
+  if (!(len > 1e-6) || !(real > 0)) return
+  b.meters_per_pixel = real / len
+  if (b.view === 'front') return
+  const fx = b.flip_h ? -1 : 1, fy = b.flip_v ? -1 : 1
+  const d = new THREE.Vector2((u1.x - u0.x) * fx, (u1.y - u0.y) * fy)
+  // world +X is the plane's own +x in the top and side bases
+  b.rotation_deg = +(((-Math.atan2(d.y, d.x) * 180) / Math.PI + 360) % 360).toFixed(3)
+  const w = u0.clone().multiplyScalar(b.meters_per_pixel).applyMatrix4(blueprintMatrix({ ...b, offset: [0, 0, 0] }))
+  b.offset = b.view === 'top' ? [-w.x, -w.y, b.offset[2]] : [-w.x, b.offset[1], nose[2] - w.z]
 }
 
 /**
@@ -507,7 +533,7 @@ function Blueprint({ b }: { b: BlueprintReference }) {
 }
 
 /** Finish the 2-point ruler: rescale the blueprint so the two picked points are `real` metres apart. */
-export function calibrateBlueprint(real: number) {
+export function calibrateBlueprint(real: number, noseTail = false) {
   const st = useEditor.getState()
   const cal = st.calibrating
   const b = st.ir?.blueprints.find((k) => k.id === cal?.blueprintId)
@@ -524,7 +550,8 @@ export function calibrateBlueprint(real: number) {
   st.mutate('Calibrate blueprint', (d) => {
     const t = d.blueprints.find((k) => k.id === b.id)
     if (!t) return
-    t.meters_per_pixel = (t.meters_per_pixel * real) / measured
+    if (noseTail) alignNoseTail(t, pts[0], pts[1], real)
+    else t.meters_per_pixel = (t.meters_per_pixel * real) / measured
     t.calibration_px = [px[0], px[1]]
     t.calibration_length_m = real
   })
@@ -555,12 +582,14 @@ function MoveGizmo() {
   const start = useRef<{ obj: THREE.Vector3; t: Vec3 } | null>(null)
   const comp = findComponent(ir, sel.componentId)
   const keep = ir?.keep_ins.find((k) => k.id === sel.keepInId) ?? null
+  const bp = ir?.blueprints.find((k) => k.id === sel.blueprintId) ?? null
   const origin: Vec3 | null = useMemo(() => {
     if (!ir) return null
+    if (bp) return bp.offset
     if (keep) return keep.transform.translation
     if (comp) return applyPoint(worldMatrix(ir.components, comp), [0, 0, 0])
     return null
-  }, [ir, comp, keep])
+  }, [ir, comp, keep, bp])
   if (tool !== 'object' || !origin || !ir) return null
   return (
     <TransformControls
@@ -569,8 +598,8 @@ function MoveGizmo() {
       position={origin}
       onMouseDown={() => {
         const st = useEditor.getState()
-        st.beginDrag(keep ? `Move ${keep.name}` : `Move ${comp?.name}`)
-        const t = keep ? keep.transform.translation : ownTransform(comp!).translation
+        st.beginDrag(bp ? 'Move blueprint' : keep ? `Move ${keep.name}` : `Move ${comp?.name}`)
+        const t = bp ? bp.offset : keep ? keep.transform.translation : ownTransform(comp!).translation
         start.current = { obj: new THREE.Vector3(...origin), t: [...t] as Vec3 }
       }}
       onMouseUp={() => {
@@ -583,6 +612,11 @@ function MoveGizmo() {
         if (!s0 || !obj) return
         const d: Vec3 = [obj.position.x - s0.obj.x, obj.position.y - s0.obj.y, obj.position.z - s0.obj.z]
         useEditor.getState().dragMutate((draft) => {
+          if (bp) {
+            const k = draft.blueprints.find((x) => x.id === bp.id)
+            if (k) k.offset = [s0.t[0] + d[0], s0.t[1] + d[1], s0.t[2] + d[2]]
+            return
+          }
           if (keep) {
             const k = draft.keep_ins.find((x) => x.id === keep.id)
             if (k) k.transform.translation = [s0.t[0] + d[0], s0.t[1] + d[1], s0.t[2] + d[2]]

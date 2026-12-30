@@ -350,6 +350,8 @@ class BlueprintReference(_Base):
     calibration_px: Optional[Tuple[Vec2, Vec2]] = None  # the two ruler points, image pixels
     calibration_length_m: Optional[float] = None
     rotation_deg: float = 0.0  # in-plane turn of the image, counter-clockwise as seen in its view
+    flip_h: bool = False  # mirror the image left-right (before the turn)
+    flip_v: bool = False  # mirror the image top-bottom (before the turn)
     measured_box: Optional[Tuple[int, int, int, int]] = None  # drawing extent x0, y0, x1, y1 (pixels)
     real_dimension: Optional[Literal["span", "length", "height", "width", "vertical"]] = None
     real_length_m: Optional[float] = Field(None, gt=0)  # the real size the scale was set from
