@@ -7,7 +7,7 @@ import { useMemo, useRef, type ReactNode } from 'react'
 import * as THREE from 'three'
 import { stationLoop, transformMatrix, wingLayout, type Loop } from '../geometry/profiles'
 import type { FuselageComponent, LiftingSurfaceComponent, Vec3 } from '../ir/types'
-import { fuselageOf, liftingOf, moveStationX, movePlanformLE, movePlanformTE, moveVertex, setCrease, setStationHalfSize, stretchFuselage } from '../state/edits'
+import { fuselageOf, liftingOf, moveStationX, movePlanformLE, movePlanformTE, moveVertex, setCrease, setStationEdge, stretchFuselage } from '../state/edits'
 import { useEditor } from '../state/store'
 import { Polyline, toMatrix4, handleClock } from './Viewport'
 
@@ -21,7 +21,7 @@ interface DragSpec {
 
 // the ring menu opens after the cursor rests on a point, and closes a moment after it leaves
 let menuTimer: ReturnType<typeof setTimeout> | null = null
-export function scheduleRingMenu(next: { componentId: string; stationId: string; x: number; y: number } | null, delay: number) {
+export function scheduleRingMenu(next: { componentId: string; stationId: string | null; x: number; y: number } | null, delay: number) {
   if (menuTimer) clearTimeout(menuTimer)
   menuTimer = setTimeout(() => {
     const s = useEditor.getState()
@@ -37,8 +37,10 @@ function Handle({ position, color, world, drag, size = 1, shape = 'sphere', titl
   const tmp = useMemo(() => new THREE.Vector3(), [])
   useFrame(({ camera }) => {
     if (!ref.current) return
+    // constant size on screen: about 12 px, in a perspective and in an orthographic view
+    const ortho = (camera as THREE.OrthographicCamera).isOrthographicCamera
     ref.current.getWorldPosition(tmp)
-    const s = Math.max(camera.position.distanceTo(tmp) * 0.011 * size, 0.004)
+    const s = ortho ? (12 / (camera as THREE.OrthographicCamera).zoom) * size : Math.max(camera.position.distanceTo(tmp) * 0.011 * size, 0.004)
     ref.current.scale.setScalar(s)
   })
   const down = (e: ThreeEvent<PointerEvent>) => {
@@ -83,6 +85,15 @@ function Handle({ position, color, world, drag, size = 1, shape = 'sphere', titl
       <meshBasicMaterial color={color} depthTest={false} transparent />
     </mesh>
   )
+}
+
+const isPoint = (l: Loop) => {
+  let y0 = Infinity, y1 = -Infinity, z0 = Infinity, z1 = -Infinity
+  for (let k = 0; k < l.y.length; k++) {
+    y0 = Math.min(y0, l.y[k]); y1 = Math.max(y1, l.y[k])
+    z0 = Math.min(z0, l.z[k]); z1 = Math.max(z1, l.z[k])
+  }
+  return Math.max(y1 - y0, z1 - z0) < 1e-6
 }
 
 const X = new THREE.Vector3(1, 0, 0)
@@ -152,21 +163,28 @@ export function FuselageHandles({ comp }: { comp: FuselageComponent }) {
         }}
       />,
     )
-    if (tool === 'station' && isSel) {
-      const sizeHandle = (key: string, k: number, axis: 0 | 1, sign: number) => (
+    if (tool === 'station' && !isPoint(l)) {
+      // edge dots on every ring: top and bottom move independently (side-view tracing), the side
+      // dot sets the half width (top-view tracing)
+      const edgeHandle = (key: string, k: number, edge: 'top' | 'bottom' | 'side') => (
         <Handle
           key={key}
           position={[st.x, l.y[k], l.z[k]]}
           world={world}
           color="#ff8a3c"
+          size={isSel ? 1 : 0.7}
           drag={{
-            label: axis === 0 ? 'Change station width' : 'Change station height',
+            label: edge === 'side' ? 'Change station width' : `Move station ${edge} edge`,
             plane: stationPlane(st.x),
-            move: (p) => edit((d) => setStationHalfSize(d, st.station_id, axis, sign * ((axis === 0 ? p.y : p.z) - st.offset[axis]))),
+            move: (p) => {
+              const s = useEditor.getState()
+              if (s.selection.stationId !== st.station_id) s.select({ componentId: comp.id, stationId: st.station_id })
+              edit((d) => setStationEdge(d, st.station_id, edge, edge === 'side' ? p.y : p.z))
+            },
           }}
         />
       )
-      out.push(sizeHandle(`w${st.station_id}`, n / 4, 0, 1), sizeHandle(`h${st.station_id}`, 0, 1, 1))
+      out.push(edgeHandle(`w${st.station_id}`, n / 4, 'side'), edgeHandle(`t${st.station_id}`, 0, 'top'), edgeHandle(`b${st.station_id}`, n / 2, 'bottom'))
     }
     // every ring shows its points, so a point can be grabbed without selecting the station first
     if (tool === 'vertex' || tool === 'crease') {

@@ -1,14 +1,14 @@
 // 3D viewport: fast proxy meshes while editing, the exact B-Rep (GLB with resolved face
 // tags) once the server has rebuilt, plus keep-in volumes, blueprints and edit handles.
 
-import { GizmoHelper, GizmoViewport, Grid, OrbitControls, TransformControls } from '@react-three/drei'
-import { Canvas, useThree, type ThreeEvent } from '@react-three/fiber'
+import { GizmoHelper, GizmoViewport, Grid, OrbitControls, OrthographicCamera, TransformControls } from '@react-three/drei'
+import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
-import { applyPoint, mul, transformMatrix, worldMatrix, ownTransform, type Mat4 } from '../geometry/profiles'
+import { applyPoint, invertRigid, mul, transformMatrix, worldMatrix, ownTransform, type Mat4 } from '../geometry/profiles'
 import { controlSurfaceOutlines, tessellateDuct, tessellateFuselage, tessellateLifting, type ProxyMesh } from '../geometry/proxyTessellator'
 import type { AircraftDesignIR, AttachmentPartComponent, BlueprintReference, Component, KeepInVolume, ResolvedFace, Vec3 } from '../ir/types'
-import { paintAnchors, worldDeltaToParent } from '../state/edits'
+import { insertStationAt, paintAnchors, worldDeltaToParent } from '../state/edits'
 import { findComponent, isFresh, useEditor, type ColorMode } from '../state/store'
 import { FuselageHandles, WingHandles } from './Handles'
 
@@ -116,13 +116,14 @@ function ProxyComponent({ c, ir, ghost }: { c: Component; ir: AircraftDesignIR; 
   const color = selected ? '#f2c14e' : componentColor(ir, c.id)
   const onClick = (e: ThreeEvent<MouseEvent>) => {
     if (useEditor.getState().drag) return
+    if (placeRing(e, c.id)) return
     e.stopPropagation()
-    select({ componentId: c.id }, false)
+    if (useEditor.getState().selection.componentId !== c.id) select({ componentId: c.id }, false)
   }
   const body = (
     <>
       {geo ? (
-        <mesh geometry={geo} onClick={onClick}>
+        <mesh geometry={geo} onClick={onClick} onDoubleClick={(e) => openBodyMenu(e, c.id)}>
           <meshStandardMaterial color={color} metalness={0.15} roughness={0.55} transparent={ghost} opacity={ghost ? 0.25 : 1} depthWrite={!ghost} side={THREE.DoubleSide} />
         </mesh>
       ) : c.kind === 'attachment' ? (
@@ -232,6 +233,7 @@ function BrepMesh() {
     if (st.drag || st.calibrating || performance.now() < handleClock.until || e.intersections.some((i) => i.object.userData.handle)) return
     const f = pick(e)
     if (!f) return
+    if (placeRing(e, f.component_id)) return
     e.stopPropagation()
     if (st.tool === 'paint') {
       if (st.paint.lasso || e.shiftKey) {
@@ -254,6 +256,7 @@ function BrepMesh() {
       <mesh
         geometry={geo}
         onClick={onClick}
+        onDoubleClick={(e) => { const f = pick(e); if (f) openBodyMenu(e, f.component_id) }}
         onPointerMove={(e) => {
           const f = pick(e)
           hover.set(f ? f.face_index : null)
@@ -269,6 +272,39 @@ function BrepMesh() {
       )}
     </group>
   )
+}
+
+/** Double-click on a fuselage skin: open the ring menu for the body. */
+function openBodyMenu(e: ThreeEvent<MouseEvent>, componentId: string) {
+  const st = useEditor.getState()
+  const c = findComponent(st.ir, componentId)
+  if (!c || c.kind !== 'fuselage' || st.drag || st.addingRing) return
+  e.stopPropagation()
+  st.select({ componentId })
+  st.set('ringMenu', { componentId, stationId: null, x: e.nativeEvent.clientX, y: e.nativeEvent.clientY })
+}
+
+/** While "Add vertex" is armed: a click on the body places a new ring at that station. */
+function placeRing(e: ThreeEvent<MouseEvent>, componentId: string): boolean {
+  const st = useEditor.getState()
+  if (!st.addingRing) return false
+  e.stopPropagation()
+  const c = findComponent(st.ir, st.addingRing)
+  if (!c || c.kind !== 'fuselage' || componentId !== c.id || !st.ir) return true
+  const local = applyPoint(invertRigid(worldMatrix(st.ir.components, c)), [e.point.x, e.point.y, e.point.z])
+  let id: string | null = null
+  st.mutate('Add ring of vertices', (ir) => {
+    const d = ir.components.find((k) => k.id === c.id)
+    if (d && d.kind === 'fuselage') id = insertStationAt(d, local[0])
+  })
+  if (!id) {
+    useEditor.setState({ statusText: 'Click between the first and last ring, away from an existing ring' })
+    return true
+  }
+  if (!e.shiftKey) st.set('addingRing', null)
+  if (st.tool !== 'vertex' && st.tool !== 'station') st.set('tool', 'vertex')
+  st.select({ componentId: c.id, stationId: id })
+  return true
 }
 
 /** Set by the sculpt handles: face clicks are ignored until this time (ms). */
@@ -368,6 +404,7 @@ const BLUEPRINT_BASIS: Record<BlueprintReference['view'], THREE.Matrix4> = {
 function Blueprint({ b }: { b: BlueprintReference }) {
   const [tex, setTex] = useState<THREE.Texture | null>(null)
   const calibrating = useEditor((s) => s.calibrating?.blueprintId === b.id)
+  const flat = useEditor((s) => s.viewKind === b.view)
   useEffect(() => {
     if (!b.image_url) return
     let alive = true
@@ -391,9 +428,10 @@ function Blueprint({ b }: { b: BlueprintReference }) {
   }
   if (!b.visible) return null
   return (
-    <mesh matrixAutoUpdate={false} matrix={matrix} onClick={click} raycast={calibrating ? THREE.Mesh.prototype.raycast : () => null} renderOrder={-1}>
+    <mesh matrixAutoUpdate={false} matrix={matrix} onClick={click} raycast={calibrating ? THREE.Mesh.prototype.raycast : () => null} renderOrder={flat ? 3 : -1}>
       <planeGeometry args={[w, h]} />
-      <meshBasicMaterial map={tex} color={tex ? '#ffffff' : '#5b6b80'} transparent opacity={b.opacity} side={THREE.DoubleSide} depthWrite={false} />
+      {/* in the matching flat view the drawing is laid over the model, so its outline can be traced */}
+      <meshBasicMaterial key={flat ? 'over' : 'in'} map={tex} color={tex ? '#ffffff' : '#5b6b80'} transparent opacity={b.opacity} side={THREE.DoubleSide} depthWrite={false} depthTest={!flat} />
     </mesh>
   )
 }
@@ -531,31 +569,66 @@ function Scene() {
 }
 
 export function setView(kind: 'iso' | 'top' | 'side' | 'front') {
-  const cam = view.camera, ctl = view.controls
-  if (!cam || !ctl) return
-  const t = ctl.target
-  const d = Math.max(cam.position.distanceTo(t), 4)
-  const dir: Record<string, Vec3> = { iso: [-0.6, -0.65, 0.45], top: [0, -0.0001, 1], side: [0, -1, 0], front: [-1, 0, 0] }
-  const v = new THREE.Vector3(...dir[kind]).normalize().multiplyScalar(d)
-  cam.position.set(t.x + v.x, t.y + v.y, t.z + v.z)
-  cam.up.set(0, 0, 1)
-  if (kind === 'top') cam.up.set(0, 1, 0)
-  cam.lookAt(t)
-  ctl.update()
+  const st = useEditor.getState()
+  useEditor.setState({ viewKind: kind, viewTick: st.viewTick + 1 })
+}
+
+const VIEW_DIR: Record<string, Vec3> = { iso: [-0.6, -0.65, 0.45], top: [0, 0, 1], side: [0, -1, 0], front: [-1, 0, 0] }
+
+/** Applies the chosen view once the matching camera is live. Top, Side and Front are true orthographic. */
+function ViewApplier() {
+  const kind = useEditor((s) => s.viewKind)
+  const tick = useEditor((s) => s.viewTick)
+  const { camera, controls, size } = useThree()
+  const span = useRef(14) // metres visible vertically, carried between cameras
+  useEffect(() => {
+    const ctl = controls as unknown as { target: THREE.Vector3; update(): void } | null
+    if (!ctl || tick === 0) return
+    const t = ctl.target
+    const ortho = (camera as THREE.OrthographicCamera).isOrthographicCamera
+    if (ortho !== (kind !== 'iso')) return // the other camera is still mounting
+    const dir = new THREE.Vector3(...VIEW_DIR[kind]).normalize()
+    camera.up.set(0, kind === 'top' ? 1 : 0, kind === 'top' ? 0 : 1)
+    if (ortho) {
+      const o = camera as THREE.OrthographicCamera
+      o.position.copy(t).addScaledVector(dir, 400)
+      o.zoom = size.height / span.current
+      o.updateProjectionMatrix()
+    } else {
+      const d = span.current / (2 * Math.tan((20 * Math.PI) / 180))
+      camera.position.copy(t).addScaledVector(dir, Math.max(d, 4))
+    }
+    camera.lookAt(t)
+    ctl.update()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [kind, tick, camera, controls])
+  useFrame(() => {
+    const ctl = controls as unknown as { target: THREE.Vector3 } | null
+    if (!ctl) return
+    const o = camera as THREE.OrthographicCamera
+    span.current = o.isOrthographicCamera ? size.height / o.zoom : 2 * camera.position.distanceTo(ctl.target) * Math.tan((20 * Math.PI) / 180)
+  })
+  return null
 }
 
 export function Viewport() {
   const dragging = useEditor((s) => s.drag !== null)
   const lasso = useEditor((s) => s.tool === 'paint' && s.paint.lasso)
+  const flat = useEditor((s) => s.viewKind !== 'iso')
+  const adding = useEditor((s) => s.addingRing !== null)
+  const L = THREE.MOUSE
   return (
-    <Canvas camera={{ position: [-6, -13, 7], fov: 40, near: 0.05, far: 2000, up: [0, 0, 1] }} gl={{ antialias: true, preserveDrawingBuffer: true }} dpr={[1, 2]} onPointerMissed={() => !useEditor.getState().drag && useEditor.getState().tool === 'object' && useEditor.getState().select({})}>
+    <Canvas style={{ cursor: adding ? 'crosshair' : undefined }} camera={{ position: [-6, -13, 7], fov: 40, near: 0.05, far: 2000, up: [0, 0, 1] }} gl={{ antialias: true, preserveDrawingBuffer: true }} dpr={[1, 2]} onPointerMissed={() => !useEditor.getState().drag && useEditor.getState().tool === 'object' && useEditor.getState().select({})}>
       <color attach="background" args={['#10161f']} />
       <hemisphereLight args={['#dfe8f5', '#28303c', 0.9]} />
       <directionalLight position={[-8, -10, 14]} intensity={1.6} />
       <directionalLight position={[10, 6, -4]} intensity={0.5} />
       <Grid args={[80, 80]} rotation={[Math.PI / 2, 0, 0]} position={[7, 0, -2]} cellSize={1} sectionSize={5} cellColor="#263242" sectionColor="#34465c" fadeDistance={70} infiniteGrid />
       <Scene />
-      <OrbitControls makeDefault enabled={!dragging} target={[7, 0, 0]} enableDamping={false} mouseButtons={lasso ? { LEFT: -1 as THREE.MOUSE, MIDDLE: THREE.MOUSE.ROTATE, RIGHT: THREE.MOUSE.PAN } : { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN }} />
+      {flat && <OrthographicCamera makeDefault position={[7, 0, 400]} zoom={50} near={0.1} far={2000} />}
+      {/* fixed views do not rotate: left and right drag pan, the wheel zooms */}
+      <OrbitControls makeDefault enabled={!dragging} target={[7, 0, 0]} enableDamping={false} enableRotate={!flat} mouseButtons={lasso ? { LEFT: -1 as THREE.MOUSE, MIDDLE: flat ? L.PAN : L.ROTATE, RIGHT: L.PAN } : { LEFT: flat ? L.PAN : L.ROTATE, MIDDLE: L.DOLLY, RIGHT: L.PAN }} />
+      <ViewApplier />
       <GizmoHelper alignment="top-right" margin={[64, 64]}>
         <GizmoViewport axisColors={['#e2574c', '#4caf6e', '#4c8fe2']} labelColor="#10161f" />
       </GizmoHelper>

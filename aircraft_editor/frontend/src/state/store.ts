@@ -64,7 +64,12 @@ export interface EditorState {
   paint: PaintState
   calibrating: { blueprintId: string; points: [number, number, number][] } | null
   /** pop-up on a fuselage ring point: client coordinates of the point */
-  ringMenu: { componentId: string; stationId: string; x: number; y: number } | null
+  ringMenu: { componentId: string; stationId: string | null; x: number; y: number } | null
+  /** fuselage id while the cursor is a plus: the next click on that body places a new ring */
+  addingRing: string | null
+  /** camera: perspective for 'iso', true orthographic for the fixed views */
+  viewKind: 'iso' | 'top' | 'side' | 'front'
+  viewTick: number
   compiled: Compiled
   status: 'offline' | 'idle' | 'compiling' | 'error'
   statusText: string
@@ -190,6 +195,9 @@ export const useEditor = create<EditorState>((set, get) => ({
   paint: { rcs: 'RAM', aero: null, color: '#3f6fd8', lasso: false, mirror: true },
   calibrating: null,
   ringMenu: null,
+  addingRing: null,
+  viewKind: 'iso',
+  viewTick: 0,
   compiled: { elapsed: 0, seq: -1, glbSeq: -1, canonical: false, summary: null, glb: null },
   status: 'offline',
   statusText: 'Connecting to the CAD server',

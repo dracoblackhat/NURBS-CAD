@@ -70,6 +70,72 @@ export function moveVertex(comp: FuselageComponent, stationId: string, index: nu
   }
 }
 
+/**
+ * Insert a ring at body station `x` (component frame), shaped by blending its two neighbours, so
+ * the skin barely changes until the new ring is sculpted. Returns the new station id.
+ */
+export function insertStationAt(comp: FuselageComponent, x: number): string | null {
+  const sts = comp.stations
+  if (sts.length < 2) return null
+  const first = sts[0].x, last = sts[sts.length - 1].x
+  const eps = Math.max(1e-3 * (last - first), 1e-4)
+  if (!(x > first + eps && x < last - eps)) return null
+  let i = 0
+  while (i < sts.length - 2 && sts[i + 1].x <= x) i++
+  const a = sts[i], b = sts[i + 1]
+  if (x - a.x < eps || b.x - x < eps) return null
+  const t = (x - a.x) / (b.x - a.x)
+  const mix = (p: number, q: number) => p + (q - p) * t
+  const n = comp.n_vertices_per_ring
+  const id = uid('s', sts.map((s) => s.station_id))
+  const plain = (st: StationLoop) => st.profile_mode === 'superellipse' && st.superellipse && st.superellipse.chine_angle_deg == null
+  if (plain(a) && plain(b)) {
+    const sa = a.superellipse!, sb = b.superellipse!
+    sts.splice(i + 1, 0, {
+      station_id: id,
+      x,
+      scale: [1, 1],
+      offset: [mix(a.offset[0], b.offset[0]), mix(a.offset[1], b.offset[1])],
+      roll_deg: mix(a.roll_deg, b.roll_deg),
+      profile_mode: 'superellipse',
+      superellipse: { width: Math.max(mix(sa.width * a.scale[0], sb.width * b.scale[0]), 0.02), height: Math.max(mix(sa.height * a.scale[1], sb.height * b.scale[1]), 0.02), n_top: mix(sa.n_top, sb.n_top), n_bottom: mix(sa.n_bottom, sb.n_bottom), chine_angle_deg: null },
+      vertices: [],
+    })
+    return id
+  }
+  // anything else (chines, sculpted rings): an explicit loop that is the blend of the two neighbours
+  const la = stationLoop(a, n, comp.symmetry_y), lb = stationLoop(b, n, comp.symmetry_y)
+  const vertices: LoopVertex[] = []
+  for (let k = 0; k < n; k++) vertices.push({ index: k, y: mix(la.y[k], lb.y[k]), z: mix(la.z[k], lb.z[k]), crease: la.sharp[k] || lb.sharp[k] ? 'sharp' : 'smooth', locked: false })
+  sts.splice(i + 1, 0, { station_id: id, x, scale: [1, 1], offset: [0, 0], roll_deg: 0, profile_mode: 'freeform', superellipse: null, vertices })
+  return id
+}
+
+/**
+ * Move one edge of a ring (top, bottom or side) to an absolute position and keep the opposite
+ * edge where it is. This is what tracing a side or top view needs: the upper and lower outlines
+ * are set independently.
+ */
+export function setStationEdge(comp: FuselageComponent, stationId: string, edge: 'top' | 'bottom' | 'side', value: number) {
+  const st = comp.stations.find((s) => s.station_id === stationId)
+  if (!st) return
+  const se = st.superellipse
+  const simple = se && st.profile_mode !== 'freeform' && Math.abs(st.scale[0] - 1) < 1e-9 && Math.abs(st.scale[1] - 1) < 1e-9 && Math.abs(st.roll_deg) < 1e-9
+  if (edge === 'side') {
+    setStationHalfSize(comp, stationId, 0, Math.abs(value - st.offset[0]))
+    return
+  }
+  if (!simple) {
+    setStationHalfSize(comp, stationId, 1, Math.abs(value - st.offset[1]))
+    return
+  }
+  const half = se.height / 2
+  const fixed = edge === 'top' ? st.offset[1] - half : st.offset[1] + half
+  const h = Math.max(edge === 'top' ? value - fixed : fixed - value, 0.02)
+  se.height = h
+  st.offset[1] = edge === 'top' ? fixed + h / 2 : fixed - h / 2
+}
+
 /** True when every vertex of the ring sits on one point (a nose or tail tip). */
 export function isPointRing(comp: FuselageComponent, st: StationLoop): boolean {
   const l = stationLoop(st, comp.n_vertices_per_ring, comp.symmetry_y)

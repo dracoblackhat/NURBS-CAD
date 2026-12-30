@@ -108,7 +108,8 @@ function useShortcuts() {
         st.set('uiMode', st.uiMode === 'sculpt' ? 'cad' : 'sculpt')
       } else if (k === 'r') st.rebuild()
       else if (k === 'escape') {
-        if (st.ringMenu) st.set('ringMenu', null)
+        if (st.addingRing) st.set('addingRing', null)
+        else if (st.ringMenu) st.set('ringMenu', null)
         else if (st.calibrating) st.set('calibrating', null)
         else st.select({})
       } else if (k === 'delete' || k === 'backspace') {
@@ -147,12 +148,14 @@ function RingMenu({ host }: { host: React.RefObject<HTMLDivElement | null> }) {
   const m = useEditor((s) => s.ringMenu)
   const comp = useEditor((s) => (m ? fuselageOf(s.ir!, m.componentId) : null))
   if (!m || !comp || !host.current) return null
-  const st = comp.stations.find((s) => s.station_id === m.stationId)
+  // opened from a ring point it acts on that ring; opened from the skin it acts on the nose ring
+  const st = comp.stations.find((s) => s.station_id === (m.stationId ?? comp.stations[0].station_id))
   if (!st) return null
   const r = host.current.getBoundingClientRect()
   const end = ringEnd(comp, st.station_id)
   const point = isPointRing(comp, st)
   const nosePoint = isPointRing(comp, comp.stations[0])
+  const close = () => useEditor.getState().set('ringMenu', null)
   const run = (label: string, fn: (c: FuselageComponent) => string | null | void) => {
     const s = useEditor.getState()
     let pick: string | null | void = null
@@ -161,31 +164,43 @@ function RingMenu({ host }: { host: React.RefObject<HTMLDivElement | null> }) {
       if (c) pick = fn(c)
     })
     s.select({ componentId: comp.id, stationId: pick || st.station_id })
-    s.set('ringMenu', null)
+    close()
   }
   const item = 'block w-full rounded px-2 py-1 text-left text-[12px] text-slate-100 hover:bg-sky-500/20 disabled:opacity-35 disabled:hover:bg-transparent'
   return (
     <div
       data-ring-menu
-      className="absolute z-20 w-60 rounded-lg border border-slate-600 bg-[#141c28] p-1 shadow-2xl"
-      style={{ left: Math.min(m.x - r.left + 14, r.width - 250), top: Math.min(m.y - r.top + 10, r.height - 190) }}
+      className="absolute z-20 w-64 rounded-lg border border-slate-600 bg-[#141c28] p-1 shadow-2xl"
+      style={{ left: Math.max(Math.min(m.x - r.left + 14, r.width - 266), 4), top: Math.max(Math.min(m.y - r.top + 10, r.height - 215), 4) }}
       onPointerEnter={() => scheduleRingMenu(m, 0)}
       onPointerLeave={() => scheduleRingMenu(null, 300)}
     >
       <div className="px-2 pb-1 pt-0.5 text-[10px] uppercase tracking-wider text-slate-500">
-        Ring {st.station_id} · {end ?? 'mid-body'}{point ? ' · joined point' : ''}
+        {m.stationId ? `Ring ${st.station_id} · ${end ?? 'mid-body'}${point ? ' · joined point' : ''}` : comp.name}
       </div>
       {point ? (
-        <button className={item} onClick={() => run('Separate vertices', (c) => separateRing(c, st.station_id))}>Separate vertices (open the ring again)</button>
+        <button className={item} onClick={() => run('Separate vertices', (c) => separateRing(c, st.station_id))}>Separate vertices (open the {m.stationId ? 'ring' : 'nose'} again)</button>
       ) : (
         <button className={item} disabled={end !== 'nose'} title={end === 'nose' ? 'Collapse the nose ring so the body starts in a point' : 'Only the nose ring can be joined to a point'} onClick={() => run('Join all vertices', (c) => joinRing(c, st.station_id))}>
-          Join all vertices{end === 'nose' ? '' : ' (nose ring only)'}
+          Join all vertices{m.stationId ? (end === 'nose' ? '' : ' (nose ring only)') : ' at the nose'}
         </button>
       )}
       <button className={item} disabled={nosePoint} title="New tip ahead of the first ring; the cone takes the ring's section shape" onClick={() => run('Add nose cone point', (c) => addConePoint(c, 'nose'))}>
         {nosePoint ? 'Nose already ends in a point' : 'Add cone point at the nose'}
       </button>
-      <div className="px-2 pb-0.5 pt-1 text-[10px] leading-snug text-slate-500">Loft continuity C0 gives a straight cone, G1 / G2 a rounded radome. Drag the tip's box to change its length.</div>
+      <button
+        className={item}
+        title="The cursor becomes a plus; click anywhere on this body to place a new ring of vertices there"
+        onClick={() => {
+          const s = useEditor.getState()
+          s.select({ componentId: comp.id })
+          s.set('addingRing', comp.id)
+          close()
+        }}
+      >
+        Add vertex (place a new ring of points)
+      </button>
+      <div className="px-2 pb-0.5 pt-1 text-[10px] leading-snug text-slate-500">Loft continuity C0 gives a straight cone, G1 / G2 a rounded radome.</div>
     </div>
   )
 }
@@ -195,14 +210,18 @@ function Hint() {
   const calibrating = useEditor((s) => s.calibrating)
   const last = useEditor((s) => s.lastAction)
   const kind = useEditor((s) => findComponent(s.ir, s.selection.componentId)?.kind ?? null)
-  const text = calibrating
+  const adding = useEditor((s) => s.addingRing !== null)
+  const flat = useEditor((s) => s.viewKind)
+  const text = adding
+    ? 'Add vertex: click anywhere on the body to place a new ring of points there. Shift-click places several. Esc cancels.'
+    : calibrating
     ? calibrating.points.length < 2
       ? `Ruler calibration: click point ${calibrating.points.length + 1} of 2 on the blueprint. Esc cancels.`
       : 'Ruler calibration: enter the real distance in the inspector on the right.'
     : {
         object: 'Object: click a component, drag the gizmo to move it. Delete removes it.',
-        station: kind === 'lifting_surface' ? 'Station Loop: drag the round nodes for sweep and span, the square nodes for chord.' : 'Station Loop: drag a blue box to slide that ring along the body. Click a box, then drag its orange dots for width and height. The green diamond at the tail stretches the whole body.',
-        vertex: kind === 'fuselage' ? 'Vertex: rest the cursor on a dot (or double-click it) for Join all vertices and cone points. Drag any dot on a ring; it moves in that ring\'s plane and its neighbours follow (Soft selection, right panel). Grey dots are locked.' : 'Vertex sculpting works on fuselage bodies. Click a fuselage, canopy or pod.',
+        station: kind === 'lifting_surface' ? 'Station Loop: drag the round nodes for sweep and span, the square nodes for chord.' : flat !== 'iso' ? `Tracing in the flat ${flat} view: drag the orange dots onto the drawing's outline (top and bottom move separately), blue boxes slide rings. Double-click the body to add rings.` : 'Station Loop: blue boxes slide rings along the body, orange dots set each ring\'s top, bottom and width, the green diamond stretches the whole body. Double-click the body for more options.',
+        vertex: kind === 'fuselage' ? 'Vertex: drag any dot; its neighbours follow (Soft selection, right panel). Double-click the body or a dot to join the nose, add a cone point or add a ring of vertices.' : 'Vertex sculpting works on fuselage bodies. Click a fuselage, canopy or pod.',
         crease: kind === 'fuselage' ? 'Crease: click a dot to switch it between a sharp chine (red diamond) and smooth.' : 'Creases belong to fuselage bodies. Click a fuselage, canopy or pod.',
         paint: 'Face Zone Paint: pick a material or patch type below, then click or lasso faces of the exact B-Rep.',
       }[tool]
