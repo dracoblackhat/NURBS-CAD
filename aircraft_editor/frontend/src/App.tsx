@@ -4,7 +4,9 @@ import { Inspector } from './components/Inspector'
 import { LeftPanel } from './components/LeftPanel'
 import { TopBar } from './components/TopBar'
 import { AERO_COLORS, RCS_COLORS, Viewport, useHoveredFace, view } from './components/Viewport'
-import { removeEntity } from './state/edits'
+import { addConePoint, fuselageOf, isPointRing, joinRing, removeEntity, ringEnd, separateRing } from './state/edits'
+import { scheduleRingMenu } from './components/Handles'
+import type { FuselageComponent } from './ir/types'
 import { connect, fetchDefault, findComponent, pickTool, useEditor } from './state/store'
 import type { Tool } from './state/store'
 import * as THREE from 'three'
@@ -106,7 +108,8 @@ function useShortcuts() {
         st.set('uiMode', st.uiMode === 'sculpt' ? 'cad' : 'sculpt')
       } else if (k === 'r') st.rebuild()
       else if (k === 'escape') {
-        if (st.calibrating) st.set('calibrating', null)
+        if (st.ringMenu) st.set('ringMenu', null)
+        else if (st.calibrating) st.set('calibrating', null)
         else st.select({})
       } else if (k === 'delete' || k === 'backspace') {
         const s = st.selection
@@ -139,6 +142,54 @@ function HoverReadout() {
   )
 }
 
+/** Pop-up on a fuselage ring point (hover or double-click): join the ring to a point, or add a cone point. */
+function RingMenu({ host }: { host: React.RefObject<HTMLDivElement | null> }) {
+  const m = useEditor((s) => s.ringMenu)
+  const comp = useEditor((s) => (m ? fuselageOf(s.ir!, m.componentId) : null))
+  if (!m || !comp || !host.current) return null
+  const st = comp.stations.find((s) => s.station_id === m.stationId)
+  if (!st) return null
+  const r = host.current.getBoundingClientRect()
+  const end = ringEnd(comp, st.station_id)
+  const point = isPointRing(comp, st)
+  const nosePoint = isPointRing(comp, comp.stations[0])
+  const run = (label: string, fn: (c: FuselageComponent) => string | null | void) => {
+    const s = useEditor.getState()
+    let pick: string | null | void = null
+    s.mutate(label, (ir) => {
+      const c = fuselageOf(ir, comp.id)
+      if (c) pick = fn(c)
+    })
+    s.select({ componentId: comp.id, stationId: pick || st.station_id })
+    s.set('ringMenu', null)
+  }
+  const item = 'block w-full rounded px-2 py-1 text-left text-[12px] text-slate-100 hover:bg-sky-500/20 disabled:opacity-35 disabled:hover:bg-transparent'
+  return (
+    <div
+      data-ring-menu
+      className="absolute z-20 w-60 rounded-lg border border-slate-600 bg-[#141c28] p-1 shadow-2xl"
+      style={{ left: Math.min(m.x - r.left + 14, r.width - 250), top: Math.min(m.y - r.top + 10, r.height - 190) }}
+      onPointerEnter={() => scheduleRingMenu(m, 0)}
+      onPointerLeave={() => scheduleRingMenu(null, 300)}
+    >
+      <div className="px-2 pb-1 pt-0.5 text-[10px] uppercase tracking-wider text-slate-500">
+        Ring {st.station_id} · {end ?? 'mid-body'}{point ? ' · joined point' : ''}
+      </div>
+      {point ? (
+        <button className={item} onClick={() => run('Separate vertices', (c) => separateRing(c, st.station_id))}>Separate vertices (open the ring again)</button>
+      ) : (
+        <button className={item} disabled={end !== 'nose'} title={end === 'nose' ? 'Collapse the nose ring so the body starts in a point' : 'Only the nose ring can be joined to a point'} onClick={() => run('Join all vertices', (c) => joinRing(c, st.station_id))}>
+          Join all vertices{end === 'nose' ? '' : ' (nose ring only)'}
+        </button>
+      )}
+      <button className={item} disabled={nosePoint} title="New tip ahead of the first ring; the cone takes the ring's section shape" onClick={() => run('Add nose cone point', (c) => addConePoint(c, 'nose'))}>
+        {nosePoint ? 'Nose already ends in a point' : 'Add cone point at the nose'}
+      </button>
+      <div className="px-2 pb-0.5 pt-1 text-[10px] leading-snug text-slate-500">Loft continuity C0 gives a straight cone, G1 / G2 a rounded radome. Drag the tip's box to change its length.</div>
+    </div>
+  )
+}
+
 function Hint() {
   const tool = useEditor((s) => s.tool)
   const calibrating = useEditor((s) => s.calibrating)
@@ -151,7 +202,7 @@ function Hint() {
     : {
         object: 'Object: click a component, drag the gizmo to move it. Delete removes it.',
         station: kind === 'lifting_surface' ? 'Station Loop: drag the round nodes for sweep and span, the square nodes for chord.' : 'Station Loop: drag a blue box to slide that ring along the body. Click a box, then drag its orange dots for width and height. The green diamond at the tail stretches the whole body.',
-        vertex: kind === 'fuselage' ? 'Vertex: drag any dot on a ring; it moves in that ring\'s plane and its neighbours follow (Soft selection, right panel). Grey dots are locked.' : 'Vertex sculpting works on fuselage bodies. Click a fuselage, canopy or pod.',
+        vertex: kind === 'fuselage' ? 'Vertex: rest the cursor on a dot (or double-click it) for Join all vertices and cone points. Drag any dot on a ring; it moves in that ring\'s plane and its neighbours follow (Soft selection, right panel). Grey dots are locked.' : 'Vertex sculpting works on fuselage bodies. Click a fuselage, canopy or pod.',
         crease: kind === 'fuselage' ? 'Crease: click a dot to switch it between a sharp chine (red diamond) and smooth.' : 'Creases belong to fuselage bodies. Click a fuselage, canopy or pod.',
         paint: 'Face Zone Paint: pick a material or patch type below, then click or lasso faces of the exact B-Rep.',
       }[tool]
@@ -198,6 +249,7 @@ export function App() {
             <Viewport />
             <Lasso host={host} />
             <HoverReadout />
+            <RingMenu host={host} />
             <Hint />
           </div>
           <BottomDock />

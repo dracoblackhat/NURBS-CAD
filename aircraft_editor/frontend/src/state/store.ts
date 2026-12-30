@@ -63,6 +63,8 @@ export interface EditorState {
   chineWholeLine: boolean // crease tool: toggle the vertex on every station
   paint: PaintState
   calibrating: { blueprintId: string; points: [number, number, number][] } | null
+  /** pop-up on a fuselage ring point: client coordinates of the point */
+  ringMenu: { componentId: string; stationId: string; x: number; y: number } | null
   compiled: Compiled
   status: 'offline' | 'idle' | 'compiling' | 'error'
   statusText: string
@@ -187,6 +189,7 @@ export const useEditor = create<EditorState>((set, get) => ({
   chineWholeLine: true,
   paint: { rcs: 'RAM', aero: null, color: '#3f6fd8', lasso: false, mirror: true },
   calibrating: null,
+  ringMenu: null,
   compiled: { elapsed: 0, seq: -1, glbSeq: -1, canonical: false, summary: null, glb: null },
   status: 'offline',
   statusText: 'Connecting to the CAD server',

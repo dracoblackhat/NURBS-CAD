@@ -19,7 +19,19 @@ interface DragSpec {
   click?: (e: ThreeEvent<PointerEvent>) => void
 }
 
-function Handle({ position, color, world, drag, size = 1, shape = 'sphere', title }: { position: Vec3; color: string; world: THREE.Matrix4; drag: DragSpec; size?: number; shape?: 'sphere' | 'box' | 'diamond'; title?: string }) {
+// the ring menu opens after the cursor rests on a point, and closes a moment after it leaves
+let menuTimer: ReturnType<typeof setTimeout> | null = null
+export function scheduleRingMenu(next: { componentId: string; stationId: string; x: number; y: number } | null, delay: number) {
+  if (menuTimer) clearTimeout(menuTimer)
+  menuTimer = setTimeout(() => {
+    const s = useEditor.getState()
+    if (next && s.drag) return
+    if (next || s.ringMenu) s.set('ringMenu', next)
+  }, delay)
+}
+
+function Handle({ position, color, world, drag, size = 1, shape = 'sphere', title, menu }: { position: Vec3; color: string; world: THREE.Matrix4; drag: DragSpec; size?: number; shape?: 'sphere' | 'box' | 'diamond'; title?: string; menu?: { componentId: string; stationId: string } }) {
+  const openMenu = (e: ThreeEvent<MouseEvent>, delay: number) => menu && scheduleRingMenu({ ...menu, x: e.nativeEvent.clientX, y: e.nativeEvent.clientY }, delay)
   const ref = useRef<THREE.Mesh>(null!)
   const state = useRef<{ plane: THREE.Plane; inv: THREE.Matrix4; moved: boolean } | null>(null)
   const tmp = useMemo(() => new THREE.Vector3(), [])
@@ -43,6 +55,7 @@ function Handle({ position, color, world, drag, size = 1, shape = 'sphere', titl
       plane = new THREE.Plane().setFromNormalAndCoplanarPoint(e.camera.getWorldDirection(new THREE.Vector3()), at)
     }
     state.current = { plane, inv, moved: false }
+    scheduleRingMenu(null, 0)
     useEditor.getState().beginDrag(drag.label)
   }
   const move = (e: ThreeEvent<PointerEvent>) => {
@@ -65,7 +78,7 @@ function Handle({ position, color, world, drag, size = 1, shape = 'sphere', titl
     if (!s.moved) drag.click?.(e)
   }
   return (
-    <mesh ref={ref} position={position} onPointerDown={down} onPointerMove={move} onPointerUp={up} renderOrder={20} userData={{ title, handle: true }} rotation={shape === 'diamond' ? [Math.PI / 4, 0, Math.PI / 4] : [0, 0, 0]}>
+    <mesh ref={ref} position={position} onPointerDown={down} onPointerMove={move} onPointerUp={up} onDoubleClick={(e) => { e.stopPropagation(); openMenu(e, 0) }} onPointerOver={(e) => !state.current && openMenu(e, 450)} onPointerOut={() => menu && scheduleRingMenu(null, 350)} renderOrder={20} userData={{ title, handle: true }} rotation={shape === 'diamond' ? [Math.PI / 4, 0, Math.PI / 4] : [0, 0, 0]}>
       {shape === 'sphere' ? <sphereGeometry args={[1, 14, 10]} /> : <boxGeometry args={[1.5, 1.5, 1.5]} />}
       <meshBasicMaterial color={color} depthTest={false} transparent />
     </mesh>
@@ -126,6 +139,7 @@ export function FuselageHandles({ comp }: { comp: FuselageComponent }) {
         color={isSel ? '#ffd23f' : '#6fd3ff'}
         shape="box"
         size={isSel ? 1.15 : 0.9}
+        menu={{ componentId: comp.id, stationId: st.station_id }}
         drag={{
           label: `Move station ${st.station_id}`,
           plane: (e, inv) => axisPlane(c, e, inv),
@@ -169,6 +183,7 @@ export function FuselageHandles({ comp }: { comp: FuselageComponent }) {
             world={world}
             color={color}
             shape={sharp ? 'diamond' : 'sphere'}
+            menu={{ componentId: comp.id, stationId: st.station_id }}
             size={(tool === 'crease' ? (sharp ? 0.75 : 0.5) : sharp ? 0.85 : 0.7) * (isSel || tool === 'crease' ? 1 : 0.72)}
             drag={{
               label: tool === 'crease' ? 'Toggle crease' : `Sculpt vertex ${k}`,

@@ -70,6 +70,62 @@ export function moveVertex(comp: FuselageComponent, stationId: string, index: nu
   }
 }
 
+/** True when every vertex of the ring sits on one point (a nose or tail tip). */
+export function isPointRing(comp: FuselageComponent, st: StationLoop): boolean {
+  const l = stationLoop(st, comp.n_vertices_per_ring, comp.symmetry_y)
+  let y0 = Infinity, y1 = -Infinity, z0 = Infinity, z1 = -Infinity
+  for (let k = 0; k < l.y.length; k++) {
+    y0 = Math.min(y0, l.y[k]); y1 = Math.max(y1, l.y[k])
+    z0 = Math.min(z0, l.z[k]); z1 = Math.max(z1, l.z[k])
+  }
+  return Math.max(y1 - y0, z1 - z0) < 1e-6
+}
+
+/** Which end of the body a station is, or null for a ring in the middle. */
+export function ringEnd(comp: FuselageComponent, stationId: string): 'nose' | 'tail' | null {
+  const i = comp.stations.findIndex((s) => s.station_id === stationId)
+  return i === 0 ? 'nose' : i === comp.stations.length - 1 && i > 0 ? 'tail' : null
+}
+
+/** Join all vertices of the nose ring into one point. The ring's shape is kept, so it can be separated again. */
+export function joinRing(comp: FuselageComponent, stationId: string) {
+  const st = comp.stations.find((s) => s.station_id === stationId)
+  if (!st || ringEnd(comp, stationId) !== 'nose') return // the nose only; a tail stays open
+  const other = comp.stations.filter((s) => s !== st).some((s) => !isPointRing(comp, s))
+  if (other) st.scale = [0, 0]
+}
+
+export function separateRing(comp: FuselageComponent, stationId: string) {
+  const st = comp.stations.find((s) => s.station_id === stationId)
+  if (!st) return
+  st.scale = [1, 1]
+}
+
+/**
+ * Add a cone point beyond the nose or tail ring: a new station with all vertices joined, on the
+ * ring's centre. The loft from the ring to the point takes the ring's own section, so the cone
+ * (or, with G1 / G2 loft continuity, a rounded radome) fits the body shape.
+ */
+export function addConePoint(comp: FuselageComponent, end: 'nose' | 'tail', length?: number): string | null {
+  const ring = end === 'nose' ? comp.stations[0] : comp.stations[comp.stations.length - 1]
+  if (!ring || isPointRing(comp, ring)) return null
+  const l = stationLoop(ring, comp.n_vertices_per_ring, comp.symmetry_y)
+  let y0 = Infinity, y1 = -Infinity, z0 = Infinity, z1 = -Infinity
+  for (let k = 0; k < l.y.length; k++) {
+    y0 = Math.min(y0, l.y[k]); y1 = Math.max(y1, l.y[k])
+    z0 = Math.min(z0, l.z[k]); z1 = Math.max(z1, l.z[k])
+  }
+  const len = length ?? 1.5 * Math.max(y1 - y0, z1 - z0)
+  const tip: StationLoop = JSON.parse(JSON.stringify(ring))
+  tip.station_id = uid('s', comp.stations.map((s) => s.station_id))
+  tip.x = ring.x + (end === 'nose' ? -len : len)
+  tip.scale = [0, 0]
+  tip.offset = [0.5 * (y0 + y1), 0.5 * (z0 + z1)]
+  if (end === 'nose') comp.stations.unshift(tip)
+  else comp.stations.push(tip)
+  return tip.station_id
+}
+
 /** Overall length (first to last station) and the widest / tallest ring of a body. */
 export function fuselageSize(comp: FuselageComponent): Vec3 {
   const n = comp.n_vertices_per_ring
