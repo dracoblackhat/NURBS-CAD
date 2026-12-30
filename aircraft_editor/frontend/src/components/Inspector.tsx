@@ -639,7 +639,9 @@ function BlueprintPanel({ b }: { b: BlueprintReference }) {
   const setEditor = useEditor((s) => s.set)
   const up = (label: string, fn: (d: BlueprintReference) => void) => mutate(label, (d) => fn(d.blueprints.find((x) => x.id === b.id)!))
   const [real, setReal] = useState<number | null>(null)
-  const mine = calibrating?.blueprintId === b.id
+  const aligning = calibrating?.blueprintId === b.id && !!calibrating.noseTail
+  const [noseLen, setNoseLen] = useState<number | null>(b.real_dimension === 'length' ? b.real_length_m : null)
+  const mine = calibrating?.blueprintId === b.id && !calibrating.noseTail
   // scale from a real dimension (scale_views.py)
   const [dim, setDim] = useState<RealDimension>(b.real_dimension ?? (b.view === 'front' ? 'span' : 'length'))
   const [metres, setMetres] = useState<number | null>(b.real_length_m)
@@ -727,6 +729,20 @@ function BlueprintPanel({ b }: { b: BlueprintReference }) {
               <div className="mt-1 text-[10px] leading-snug text-slate-400">Turns the drawing so nose to tail runs along +X, sets the scale from that length, and puts the nose on x = 0{b.view === 'top' ? ' on the centre line' : ''}. This also corrects a scan that is slightly crooked.</div>
             </div>
           )}
+        </div>
+      )}
+      {b.view !== 'front' && (
+        <div className="mt-3 rounded bg-sky-500/10 p-2 ring-1 ring-sky-500/40">
+          <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-sky-200">Align drawing to the model</div>
+          <Row label="Real length" title="The aircraft's real nose-to-tail length in metres">
+            <Num value={noseLen} min={0.001} step={0.1} digits={4} onChange={setNoseLen} />
+            <span className="text-[10px] text-slate-500">m</span>
+          </Row>
+          <Btn active={aligning} disabled={!(noseLen && noseLen > 0)} onClick={() => setEditor('calibrating', aligning ? null : { blueprintId: b.id, points: [], noseTail: noseLen! })}>
+            {aligning ? (calibrating!.points.length ? 'Now click the TAIL end' : 'Now click the NOSE tip') : 'Click nose, then tail'}
+          </Btn>
+          <div className="mt-1 text-[10px] leading-snug text-slate-400">Type the real length, press the button, then click the nose tip and the tail end on the drawing. It is turned so the nose points forward (−X) with the fuselage along X, scaled to that length, and moved so the nose sits at x = 0{b.view === 'top' ? ' on the centre line' : ''}, where a new fuselage starts.</div>
+          {b.calibration_length_m != null && <div className="mt-1 text-[11px] text-sky-100">Now turned {(b.rotation_deg ?? 0).toFixed(1)}°, {(1 / b.meters_per_pixel).toFixed(1)} px per metre.</div>}
         </div>
       )}
       <div className="mt-3 rounded bg-slate-800/40 p-2 ring-1 ring-slate-700">

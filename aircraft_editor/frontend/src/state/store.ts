@@ -62,7 +62,8 @@ export interface EditorState {
   softRadius: number // soft selection: ring vertices affected on each side of the dragged one
   chineWholeLine: boolean // crease tool: toggle the vertex on every station
   paint: PaintState
-  calibrating: { blueprintId: string; points: [number, number, number][] } | null
+  /** two clicked points on a blueprint; with noseTail (real length, m) the second click aligns at once */
+  calibrating: { blueprintId: string; points: [number, number, number][]; noseTail?: number } | null
   /** cutting one view out of a multi-view sheet: two clicks on opposite corners */
   cropping: { blueprintId: string; view: 'top' | 'side' | 'front'; corner: [number, number] | null } | null
   /** pop-up on a fuselage ring point: client coordinates of the point */

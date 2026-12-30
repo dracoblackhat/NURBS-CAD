@@ -510,7 +510,9 @@ function Blueprint({ b }: { b: BlueprintReference }) {
     e.stopPropagation()
     const pts = [...st.calibrating.points, [e.point.x, e.point.y, e.point.z] as Vec3]
     // the second point completes the ruler; the inspector then asks for the real distance
-    if (st.calibrating.points.length < 2) st.set('calibrating', { blueprintId: b.id, points: pts })
+    if (st.calibrating.points.length < 2) st.set('calibrating', { ...st.calibrating, points: pts })
+    // nose-to-tail alignment needs no further step: the second click applies it
+    if (pts.length === 2 && st.calibrating.noseTail) calibrateBlueprint(st.calibrating.noseTail, true)
   }
   const cropBox = cropping?.corner && hoverPx ? [cropping.corner, [hoverPx[0], cropping.corner[1]], hoverPx, [cropping.corner[0], hoverPx[1]]] as [number, number][] : null
   if (!b.visible) return null
@@ -564,7 +566,7 @@ function CalibrationMarks() {
     <>
       {cal.points.map((p, i) => (
         <mesh key={i} position={p} renderOrder={10}>
-          <sphereGeometry args={[0.06, 12, 12]} />
+          <sphereGeometry args={[0.12, 12, 12]} />
           <meshBasicMaterial color="#ff3b7f" depthTest={false} />
         </mesh>
       ))}
