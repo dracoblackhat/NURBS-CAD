@@ -63,6 +63,8 @@ export interface EditorState {
   chineWholeLine: boolean // crease tool: toggle the vertex on every station
   paint: PaintState
   calibrating: { blueprintId: string; points: [number, number, number][] } | null
+  /** cutting one view out of a multi-view sheet: two clicks on opposite corners */
+  cropping: { blueprintId: string; view: 'top' | 'side' | 'front'; corner: [number, number] | null } | null
   /** pop-up on a fuselage ring point: client coordinates of the point */
   ringMenu: { componentId: string; stationId: string | null; x: number; y: number } | null
   /** fuselage id while the cursor is a plus: the next click on that body places a new ring */
@@ -194,6 +196,7 @@ export const useEditor = create<EditorState>((set, get) => ({
   chineWholeLine: true,
   paint: { rcs: 'RAM', aero: null, color: '#3f6fd8', lasso: false, mirror: true },
   calibrating: null,
+  cropping: null,
   ringMenu: null,
   addingRing: null,
   viewKind: 'iso',

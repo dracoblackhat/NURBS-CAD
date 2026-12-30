@@ -74,7 +74,8 @@ distance. *Scale from real size* (`blueprint_scale.py`, after `scale_views.py`) 
 drawing's ink extent in pixels, ignoring specks and thin tick marks, and divides the real span,
 length or height by it. The image is not resampled; the editor stores `meters_per_pixel`, turns a
 nose-up top view to point along −X, and places the drawing with its forward end at x = 0 on the
-centre line. The red box on the image shows what was measured. Top, Side and Front are
+centre line. The red box on the image shows what was measured. A sheet with several views is
+split with *Cut out top / side / front*: two clicks box a view and it becomes its own layer. Top, Side and Front are
 orthographic views, so a calibrated drawing and the model agree across the whole picture.
 
 ## Things worth knowing

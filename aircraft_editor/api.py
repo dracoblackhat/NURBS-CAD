@@ -28,7 +28,7 @@ import time
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from fastapi import APIRouter, FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -285,6 +285,39 @@ async def measure_blueprint(req: MeasureRequest):
         raise HTTPException(404, "blueprint image not found; upload it again")
     try:
         return await asyncio.to_thread(measure_file, path, req.threshold, req.min_blob, req.margin)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+
+
+class CropRequest(BaseModel):
+    image_url: str
+    box: Tuple[int, int, int, int]  # x0, y0, x1, y1 in image pixels, inclusive
+
+
+@router.post("/blueprint/crop")
+async def crop_blueprint(req: CropRequest):
+    """Cut one view out of a multi-view sheet. The cut-out is stored as a new blueprint image."""
+    from PIL import Image
+
+    folder = assets_dir() / "blueprints"
+    path = folder / _safe(req.image_url.rsplit("/", 1)[-1], "x")
+    if not path.is_file():
+        raise HTTPException(404, "blueprint image not found; upload it again")
+
+    def cut() -> Dict[str, Any]:
+        with Image.open(path) as im:
+            w, h = im.size
+            x0, x1 = sorted((max(0, min(w - 1, req.box[0])), max(0, min(w - 1, req.box[2]))))
+            y0, y1 = sorted((max(0, min(h - 1, req.box[1])), max(0, min(h - 1, req.box[3]))))
+            if x1 - x0 < 4 or y1 - y0 < 4:
+                raise ValueError("the cut-out is too small; click two opposite corners around the view")
+            out = im.convert("RGBA" if im.mode in ("RGBA", "LA", "P") else "RGB").crop((x0, y0, x1 + 1, y1 + 1))
+            name = f"{uuid.uuid4().hex[:12]}.png"
+            out.save(folder / name)
+            return {"image_url": f"/api/aircraft/assets/blueprints/{name}", "image_size": list(out.size), "box": [x0, y0, x1, y1]}
+
+    try:
+        return await asyncio.to_thread(cut)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
 

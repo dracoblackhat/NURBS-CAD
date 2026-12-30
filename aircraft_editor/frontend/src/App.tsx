@@ -110,6 +110,7 @@ function useShortcuts() {
       else if (k === 'escape') {
         if (st.addingRing) st.set('addingRing', null)
         else if (st.ringMenu) st.set('ringMenu', null)
+        else if (st.cropping) st.set('cropping', null)
         else if (st.calibrating) st.set('calibrating', null)
         else st.select({})
       } else if (k === 'delete' || k === 'backspace') {
@@ -208,12 +209,15 @@ function RingMenu({ host }: { host: React.RefObject<HTMLDivElement | null> }) {
 function Hint() {
   const tool = useEditor((s) => s.tool)
   const calibrating = useEditor((s) => s.calibrating)
+  const cropping = useEditor((s) => s.cropping)
   const last = useEditor((s) => s.lastAction)
   const kind = useEditor((s) => findComponent(s.ir, s.selection.componentId)?.kind ?? null)
   const adding = useEditor((s) => s.addingRing !== null)
   const flat = useEditor((s) => s.viewKind)
   const text = adding
     ? 'Add vertex: click anywhere on the body to place a new ring of points there. Shift-click places several. Esc cancels.'
+    : cropping
+    ? `Cut out the ${cropping.view} view: click ${cropping.corner ? 'the opposite corner' : 'one corner'} of a box drawn tight around that view on the sheet. Esc cancels.`
     : calibrating
     ? calibrating.points.length < 2
       ? `Ruler calibration: click point ${calibrating.points.length + 1} of 2 on the blueprint. Esc cancels.`

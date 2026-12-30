@@ -635,6 +635,7 @@ function RulePanel({ r }: { r: SurfaceZoneRule }) {
 function BlueprintPanel({ b }: { b: BlueprintReference }) {
   const mutate = useEditor((s) => s.mutate)
   const calibrating = useEditor((s) => s.calibrating)
+  const cropping = useEditor((s) => s.cropping)
   const setEditor = useEditor((s) => s.set)
   const up = (label: string, fn: (d: BlueprintReference) => void) => mutate(label, (d) => fn(d.blueprints.find((x) => x.id === b.id)!))
   const [real, setReal] = useState<number | null>(null)
@@ -714,6 +715,17 @@ function BlueprintPanel({ b }: { b: BlueprintReference }) {
         </div>
       )}
       <div className="mt-3 rounded bg-slate-800/40 p-2 ring-1 ring-slate-700">
+        <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">Sheet with several views</div>
+        <div className="flex items-center gap-2">
+          {(['top', 'side', 'front'] as const).map((v) => (
+            <Btn key={v} active={cropping?.blueprintId === b.id && cropping.view === v} onClick={() => setEditor('cropping', cropping?.blueprintId === b.id && cropping.view === v ? null : { blueprintId: b.id, view: v, corner: null })}>
+              Cut out {v}
+            </Btn>
+          ))}
+        </div>
+        <div className="mt-1 text-[10px] leading-snug text-slate-500">Press a button, then click two opposite corners of a box drawn tight around that view (nose, tail and wingtips just inside). Each cut-out becomes its own blueprint layer in the right view. Hide or delete the sheet when all views are cut.</div>
+      </div>
+      <div className="mt-3 rounded bg-slate-800/40 p-2 ring-1 ring-slate-700">
         <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">Scale from real size</div>
         <Row label="This drawing shows" title="span: wingtip to wingtip, horizontal. length: horizontal in a side view, vertical in a top view. height: vertical. width / vertical: the raw horizontal / vertical extent">
           <Sel value={dim} options={['span', 'length', 'height', 'width', 'vertical'] as const} onChange={setDim} />
@@ -738,10 +750,10 @@ function BlueprintPanel({ b }: { b: BlueprintReference }) {
         </Row>
         <div className="mt-1 flex items-center gap-2">
           <Btn active disabled={busy} onClick={() => scaleFromSize(true)}>{busy ? 'Measuring…' : 'Measure and scale'}</Btn>
-          <Btn onClick={() => up('Rotate blueprint', (d) => void (d.rotation_deg = ((d.rotation_deg ?? 0) + 90) % 360))} title="Turn the image a quarter turn, e.g. a nose-up top view">Rotate 90° ({b.rotation_deg ?? 0}°)</Btn>
+          <Btn onClick={() => up('Rotate blueprint', (d) => { d.rotation_deg = ((d.rotation_deg ?? 0) + 90) % 360; if (d.measured_box && align) scaleBlueprintFromSize(d, 1, d.meters_per_pixel, true) })} title="Turn the image a quarter turn, e.g. a nose-up top view">Rotate 90° ({b.rotation_deg ?? 0}°)</Btn>
         </div>
         {note && <div className="mt-1 text-[11px] text-amber-100">{note}</div>}
-        <div className="mt-1 text-[10px] leading-snug text-slate-500">The red box on the image shows what was measured; it should hug the drawing. Do this for each view with the same aircraft's real sizes and all views share one true scale.</div>
+        <div className="mt-1 text-[10px] leading-snug text-slate-500">The red box on the image shows what was measured; it should hug the drawing. If the nose ends up pointing aft, press Rotate 90° twice. Do this for each view with the same aircraft's real sizes and all views share one true scale.</div>
       </div>
       {b.calibration_length_m != null && <div className="mt-1 text-[10px] text-slate-500">Calibrated: the ruler points are {b.calibration_length_m} m apart.</div>}
     </Section>

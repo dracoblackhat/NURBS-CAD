@@ -9,7 +9,8 @@ import { applyPoint, invertRigid, mul, transformMatrix, worldMatrix, ownTransfor
 import { controlSurfaceOutlines, tessellateDuct, tessellateFuselage, tessellateLifting, type ProxyMesh } from '../geometry/proxyTessellator'
 import type { AircraftDesignIR, AttachmentPartComponent, BlueprintReference, Component, KeepInVolume, ResolvedFace, Vec3 } from '../ir/types'
 import { insertStationAt, paintAnchors, worldDeltaToParent } from '../state/edits'
-import { findComponent, isFresh, useEditor, type ColorMode } from '../state/store'
+import { allIds, findComponent, isFresh, postJson, useEditor, type ColorMode } from '../state/store'
+import { newBlueprint, uid } from '../ir/types'
 import { FuselageHandles, WingHandles } from './Handles'
 
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1)
@@ -230,7 +231,7 @@ function BrepMesh() {
   const onClick = (e: ThreeEvent<MouseEvent>) => {
     const st = useEditor.getState()
     // a sculpt handle under the cursor (often inside the body) owns this click
-    if (st.drag || st.calibrating || performance.now() < handleClock.until || e.intersections.some((i) => i.object.userData.handle)) return
+    if (st.drag || st.calibrating || st.cropping || performance.now() < handleClock.until || e.intersections.some((i) => i.object.userData.handle)) return
     const f = pick(e)
     if (!f) return
     if (placeRing(e, f.component_id)) return
@@ -425,6 +426,26 @@ export function scaleBlueprintFromSize(b: BlueprintReference, px: number, metres
   b.offset = o
 }
 
+/** Cut the boxed part of a sheet into its own blueprint, already assigned to a view. */
+async function cutOutView(src: BlueprintReference, view: BlueprintReference['view'], a: [number, number], c: [number, number]) {
+  const st = useEditor.getState()
+  st.set('cropping', null)
+  try {
+    const r = await postJson<{ image_url: string; image_size: [number, number] }>('/blueprint/crop', { image_url: src.image_url, box: [Math.min(a[0], c[0]), Math.min(a[1], c[1]), Math.max(a[0], c[0]), Math.max(a[1], c[1])] })
+    let id = ''
+    useEditor.getState().mutate(`Cut out ${view} view`, (d) => {
+      const nb = newBlueprint(uid(`${view}_view`, allIds(d)), view, r.image_url, r.image_size)
+      nb.meters_per_pixel = src.meters_per_pixel
+      nb.opacity = src.opacity
+      d.blueprints.push(nb)
+      id = nb.id
+    })
+    useEditor.getState().select({ blueprintId: id })
+  } catch (e) {
+    useEditor.setState({ lastAction: `Cut out view failed: ${(e as Error).message}` })
+  }
+}
+
 function Blueprint({ b }: { b: BlueprintReference }) {
   const [tex, setTex] = useState<THREE.Texture | null>(null)
   const calibrating = useEditor((s) => s.calibrating?.blueprintId === b.id)
@@ -442,20 +463,37 @@ function Blueprint({ b }: { b: BlueprintReference }) {
   }, [b.image_url])
   const matrix = useMemo(() => blueprintMatrix(b), [b.view, b.offset, b.rotation_deg])
   const w = b.image_size[0] * b.meters_per_pixel, h = b.image_size[1] * b.meters_per_pixel
+  const cropping = useEditor((s) => (s.cropping?.blueprintId === b.id ? s.cropping : null))
+  const [hoverPx, setHoverPx] = useState<[number, number] | null>(null)
+  /** world point on the sheet to image pixels */
+  const toPx = (pt: THREE.Vector3): [number, number] => {
+    const l = pt.clone().applyMatrix4(blueprintMatrix(b).invert())
+    return [Math.round(l.x / b.meters_per_pixel + b.image_size[0] / 2), Math.round(b.image_size[1] / 2 - l.y / b.meters_per_pixel)]
+  }
+  const pxToLocal = ([x, y]: [number, number]): Vec3 => [(x - b.image_size[0] / 2) * b.meters_per_pixel, (b.image_size[1] / 2 - y) * b.meters_per_pixel, 0]
   const click = (e: ThreeEvent<MouseEvent>) => {
     const st = useEditor.getState()
+    if (st.cropping?.blueprintId === b.id) {
+      e.stopPropagation()
+      const p = toPx(e.point)
+      if (!st.cropping.corner) st.set('cropping', { ...st.cropping, corner: p })
+      else void cutOutView(b, st.cropping.view, st.cropping.corner, p)
+      return
+    }
     if (!st.calibrating || st.calibrating.blueprintId !== b.id) return
     e.stopPropagation()
     const pts = [...st.calibrating.points, [e.point.x, e.point.y, e.point.z] as Vec3]
     // the second point completes the ruler; the inspector then asks for the real distance
     if (st.calibrating.points.length < 2) st.set('calibrating', { blueprintId: b.id, points: pts })
   }
+  const cropBox = cropping?.corner && hoverPx ? [cropping.corner, [hoverPx[0], cropping.corner[1]], hoverPx, [cropping.corner[0], hoverPx[1]]] as [number, number][] : null
   if (!b.visible) return null
   return (
-    <mesh matrixAutoUpdate={false} matrix={matrix} onClick={click} raycast={calibrating ? THREE.Mesh.prototype.raycast : () => null} renderOrder={flat ? 3 : -1}>
+    <mesh matrixAutoUpdate={false} matrix={matrix} onClick={click} onPointerMove={cropping ? (e) => setHoverPx(toPx(e.point)) : undefined} raycast={calibrating || cropping ? THREE.Mesh.prototype.raycast : () => null} renderOrder={flat ? 3 : -1}>
       <planeGeometry args={[w, h]} />
       {/* in the matching flat view the drawing is laid over the model, so its outline can be traced */}
       <meshBasicMaterial key={flat ? 'over' : 'in'} map={tex} color={tex ? '#ffffff' : '#5b6b80'} transparent opacity={b.opacity} side={THREE.DoubleSide} depthWrite={false} depthTest={!flat} />
+      {cropBox && <Polyline closed color="#22d3ee" points={cropBox.map(pxToLocal)} />}
       {/* red box: what was measured as the drawing's extent; it should hug the drawing */}
       {b.measured_box && (
         <Polyline

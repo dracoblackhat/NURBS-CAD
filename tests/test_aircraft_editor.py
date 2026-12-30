@@ -574,6 +574,11 @@ def test_blueprint_scale_from_real_dimension(client):
     loose = client.post("/api/aircraft/blueprint/measure", json={"image_url": r.json()["image_url"], "margin": 1}).json()
     assert loose["box"][0] == 60 and loose["box"][2] == 860  # margin 1 keeps the dimension line
     assert client.post("/api/aircraft/blueprint/measure", json={"image_url": "/x/none.png"}).status_code == 404
+    # one view cut out of a sheet becomes its own image
+    c = client.post("/api/aircraft/blueprint/crop", json={"image_url": r.json()["image_url"], "box": [90, 240, 810, 360]})
+    assert c.status_code == 200 and c.json()["image_size"] == [721, 121], c.text
+    assert client.get(c.json()["image_url"]).status_code == 200
+    assert client.post("/api/aircraft/blueprint/crop", json={"image_url": r.json()["image_url"], "box": [5, 5, 6, 6]}).status_code == 422
     b = load_ir({**json.loads(default_ir().model_dump_json()), "blueprints": [dict(
         id="bp", view="top", rotation_deg=90, measured_box=box, real_dimension="length", real_length_m=15.03)]}).blueprints[0]
     assert b.rotation_deg == 90 and b.real_length_m == 15.03
