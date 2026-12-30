@@ -5,12 +5,12 @@
 import { useRef, useState } from 'react'
 import { socketNames } from '../geometry/profiles'
 import { AERO_PATCH_TYPES, RCS_MATERIALS, airfoil } from '../ir/types'
-import type { AeroPatchType, AirfoilSpec, AttachmentPartComponent, BlueprintReference, FuselageComponent, KeepInVolume, LiftingSurfaceComponent, RcsMaterial, StationLoop, SurfaceZoneRule, Transform3D, Vec2 } from '../ir/types'
+import type { AeroPatchType, AirfoilSpec, AttachmentPartComponent, BlueprintReference, FuselageComponent, KeepInVolume, LiftingSurfaceComponent, RcsMaterial, StationLoop, SurfaceZoneRule, Transform3D, Vec2, RealDimension } from '../ir/types'
 import { uid } from '../ir/types'
 import { SECTION_SHAPES, applySectionShape, fuselageSize, stretchFuselage, bakeFreeform, ensureVertices, fuselageOf, insertStation, insertWingStation, liftingOf, resetToAnalytic, setRingResolution } from '../state/edits'
-import { findComponent, upload, useEditor } from '../state/store'
+import { findComponent, postJson, upload, useEditor } from '../state/store'
 import { Btn, Chk, Num, Row, Section, Sel, Txt, Vec3Field } from './fields'
-import { AERO_COLORS, RCS_COLORS, calibrateBlueprint } from './Viewport'
+import { AERO_COLORS, RCS_COLORS, calibrateBlueprint, scaleBlueprintFromSize } from './Viewport'
 
 const NONE = '(none)'
 
@@ -639,6 +639,40 @@ function BlueprintPanel({ b }: { b: BlueprintReference }) {
   const up = (label: string, fn: (d: BlueprintReference) => void) => mutate(label, (d) => fn(d.blueprints.find((x) => x.id === b.id)!))
   const [real, setReal] = useState<number | null>(null)
   const mine = calibrating?.blueprintId === b.id
+  // scale from a real dimension (scale_views.py)
+  const [dim, setDim] = useState<RealDimension>(b.real_dimension ?? (b.view === 'front' ? 'span' : 'length'))
+  const [metres, setMetres] = useState<number | null>(b.real_length_m)
+  const [pxOverride, setPxOverride] = useState<number | null>(null)
+  const [align, setAlign] = useState(true)
+  const [tune, setTune] = useState({ threshold: 128, margin: 3 })
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState<string | null>(null)
+  const axis = dim === 'span' || dim === 'width' ? 'x' : dim === 'length' ? (b.view === 'top' ? 'y' : 'x') : 'y'
+  const boxPx = b.measured_box ? (axis === 'x' ? b.measured_box[2] - b.measured_box[0] + 1 : b.measured_box[3] - b.measured_box[1] + 1) : null
+  const scaleFromSize = async (remeasure: boolean) => {
+    if (!(metres && metres > 0)) return setNote('Type the real size in metres first.')
+    setBusy(true)
+    setNote(null)
+    try {
+      let box = b.measured_box
+      if (remeasure || !box) box = (await postJson<{ box: [number, number, number, number] }>('/blueprint/measure', { image_url: b.image_url, threshold: tune.threshold, margin: tune.margin })).box
+      const auto = axis === 'x' ? box[2] - box[0] + 1 : box[3] - box[1] + 1
+      const px = pxOverride && pxOverride > 0 ? pxOverride : auto
+      up('Scale blueprint from real size', (d) => {
+        d.measured_box = box
+        d.real_dimension = dim
+        d.real_length_m = metres
+        // a top view whose length runs up the image is nose-up: turn it so the nose points to -X
+        if (d.view === 'top' && dim === 'length' && d.rotation_deg === 0) d.rotation_deg = 90
+        scaleBlueprintFromSize(d, px, metres, align)
+      })
+      setNote(`${px.toFixed(0)} px = ${metres} m, so ${(px / metres).toFixed(1)} px/m (${((1000 * metres) / px).toFixed(2)} mm per pixel).`)
+    } catch (e) {
+      setNote(`Could not measure: ${(e as Error).message}`)
+    } finally {
+      setBusy(false)
+    }
+  }
   const pts = mine ? calibrating!.points : []
   const measured = pts.length === 2 ? Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1], pts[1][2] - pts[0][2]) : 0
   return (
@@ -679,6 +713,36 @@ function BlueprintPanel({ b }: { b: BlueprintReference }) {
           </div>
         </div>
       )}
+      <div className="mt-3 rounded bg-slate-800/40 p-2 ring-1 ring-slate-700">
+        <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">Scale from real size</div>
+        <Row label="This drawing shows" title="span: wingtip to wingtip, horizontal. length: horizontal in a side view, vertical in a top view. height: vertical. width / vertical: the raw horizontal / vertical extent">
+          <Sel value={dim} options={['span', 'length', 'height', 'width', 'vertical'] as const} onChange={setDim} />
+        </Row>
+        <Row label="Real size" title="The object's real dimension in metres, e.g. 15.03 for an F-16's length">
+          <Num value={metres} min={0.001} step={0.1} digits={4} onChange={setMetres} />
+          <span className="text-[10px] text-slate-500">m</span>
+        </Row>
+        <Row label="Pixel extent" title="Leave empty to use the measured extent. Type a value when the red box picks up labels, arrows or ticks">
+          <Num value={pxOverride} min={1} step={1} digits={1} onChange={setPxOverride} />
+          <span className="whitespace-nowrap text-[10px] text-slate-500">{boxPx != null ? `measured ${boxPx}` : 'auto'}</span>
+          {pxOverride != null && <button className="text-[10px] text-slate-500 hover:text-sky-300" title="Back to the measured extent" onClick={() => setPxOverride(null)}>↺</button>}
+        </Row>
+        <Row label="Ink threshold" title="Grey level (1 to 255) below which a pixel counts as part of the drawing">
+          <Num value={tune.threshold} min={1} max={255} step={8} digits={0} onChange={(v) => setTune({ ...tune, threshold: v })} />
+        </Row>
+        <Row label="Edge margin" title="Trims the ends of the extent where fewer than this many ink pixels sit in a row or column. Removes thin tick marks; it also trims a needle-sharp tip by a few pixels, so use 1 for those">
+          <Num value={tune.margin} min={1} max={50} step={1} digits={0} onChange={(v) => setTune({ ...tune, margin: v })} />
+        </Row>
+        <Row label="Place on axes" title="Top and side views: forward end of the drawing at x = 0. Top and front views: centred on y = 0">
+          <Chk value={align} label="nose at x = 0, centred on the centre line" onChange={setAlign} />
+        </Row>
+        <div className="mt-1 flex items-center gap-2">
+          <Btn active disabled={busy} onClick={() => scaleFromSize(true)}>{busy ? 'Measuring…' : 'Measure and scale'}</Btn>
+          <Btn onClick={() => up('Rotate blueprint', (d) => void (d.rotation_deg = ((d.rotation_deg ?? 0) + 90) % 360))} title="Turn the image a quarter turn, e.g. a nose-up top view">Rotate 90° ({b.rotation_deg ?? 0}°)</Btn>
+        </div>
+        {note && <div className="mt-1 text-[11px] text-amber-100">{note}</div>}
+        <div className="mt-1 text-[10px] leading-snug text-slate-500">The red box on the image shows what was measured; it should hug the drawing. Do this for each view with the same aircraft's real sizes and all views share one true scale.</div>
+      </div>
       {b.calibration_length_m != null && <div className="mt-1 text-[10px] text-slate-500">Calibrated: the ruler points are {b.calibration_length_m} m apart.</div>}
     </Section>
   )

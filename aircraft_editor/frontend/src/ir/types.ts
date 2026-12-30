@@ -207,8 +207,16 @@ export interface BlueprintReference {
   meters_per_pixel: number
   calibration_px: [Vec2, Vec2] | null
   calibration_length_m: number | null
+  /** in-plane turn of the image, counter-clockwise as seen in its view */
+  rotation_deg: number
+  /** drawing extent x0, y0, x1, y1 in image pixels, from the last measurement */
+  measured_box: [number, number, number, number] | null
+  real_dimension: RealDimension | null
+  real_length_m: number | null
   visible: boolean
 }
+
+export type RealDimension = 'span' | 'length' | 'height' | 'width' | 'vertical'
 
 export type Component = FuselageComponent | LiftingSurfaceComponent | AttachmentPartComponent
 
@@ -475,5 +483,5 @@ export function newRule(id: string, partial: Partial<SurfaceZoneRule> & { select
 }
 
 export function newBlueprint(id: string, view: BlueprintReference['view'], url: string, size: [number, number]): BlueprintReference {
-  return { id, view, image_url: url, image_size: size, opacity: 0.5, offset: [7, 0, 0], meters_per_pixel: 14 / Math.max(size[0], 1), calibration_px: null, calibration_length_m: null, visible: true }
+  return { id, view, image_url: url, image_size: size, opacity: 0.5, offset: [7, 0, 0], meters_per_pixel: 14 / Math.max(size[0], 1), calibration_px: null, calibration_length_m: null, rotation_deg: 0, measured_box: null, real_dimension: null, real_length_m: null, visible: true }
 }

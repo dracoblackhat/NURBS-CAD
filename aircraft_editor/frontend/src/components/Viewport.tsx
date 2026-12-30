@@ -401,6 +401,30 @@ const BLUEPRINT_BASIS: Record<BlueprintReference['view'], THREE.Matrix4> = {
   front: new THREE.Matrix4().makeBasis(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1), new THREE.Vector3(1, 0, 0)),
 }
 
+/** Image plane to world: view basis, the in-plane turn, then the centre offset. */
+export function blueprintMatrix(b: BlueprintReference): THREE.Matrix4 {
+  return BLUEPRINT_BASIS[b.view].clone().multiply(new THREE.Matrix4().makeRotationZ(((b.rotation_deg ?? 0) * Math.PI) / 180)).setPosition(...b.offset)
+}
+
+/**
+ * Scale a blueprint from a real dimension (the scale_views.py method): `px` pixels of the drawing
+ * are `metres` long. Then put the drawing on the axes: its forward end at x = 0 in top and side
+ * views, and centred on the centre line (y = 0) in top and front views.
+ */
+export function scaleBlueprintFromSize(b: BlueprintReference, px: number, metres: number, align: boolean) {
+  b.meters_per_pixel = metres / px
+  const box = b.measured_box
+  if (!align || !box) return
+  const [W, H] = b.image_size
+  const m = blueprintMatrix({ ...b, offset: [0, 0, 0] })
+  const corners = [[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]].map(([x, y]) => new THREE.Vector3((x - W / 2) * b.meters_per_pixel, (H / 2 - y) * b.meters_per_pixel, 0).applyMatrix4(m))
+  const lo = corners.reduce((a, c) => a.clone().min(c)), hi = corners.reduce((a, c) => a.clone().max(c))
+  const o: Vec3 = [...b.offset]
+  if (b.view !== 'front') o[0] = -lo.x
+  if (b.view !== 'side') o[1] = -(lo.y + hi.y) / 2
+  b.offset = o
+}
+
 function Blueprint({ b }: { b: BlueprintReference }) {
   const [tex, setTex] = useState<THREE.Texture | null>(null)
   const calibrating = useEditor((s) => s.calibrating?.blueprintId === b.id)
@@ -416,7 +440,7 @@ function Blueprint({ b }: { b: BlueprintReference }) {
       alive = false
     }
   }, [b.image_url])
-  const matrix = useMemo(() => BLUEPRINT_BASIS[b.view].clone().setPosition(...b.offset), [b.view, b.offset])
+  const matrix = useMemo(() => blueprintMatrix(b), [b.view, b.offset, b.rotation_deg])
   const w = b.image_size[0] * b.meters_per_pixel, h = b.image_size[1] * b.meters_per_pixel
   const click = (e: ThreeEvent<MouseEvent>) => {
     const st = useEditor.getState()
@@ -432,6 +456,14 @@ function Blueprint({ b }: { b: BlueprintReference }) {
       <planeGeometry args={[w, h]} />
       {/* in the matching flat view the drawing is laid over the model, so its outline can be traced */}
       <meshBasicMaterial key={flat ? 'over' : 'in'} map={tex} color={tex ? '#ffffff' : '#5b6b80'} transparent opacity={b.opacity} side={THREE.DoubleSide} depthWrite={false} depthTest={!flat} />
+      {/* red box: what was measured as the drawing's extent; it should hug the drawing */}
+      {b.measured_box && (
+        <Polyline
+          closed
+          color="#ff3b3b"
+          points={[[b.measured_box[0], b.measured_box[1]], [b.measured_box[2] + 1, b.measured_box[1]], [b.measured_box[2] + 1, b.measured_box[3] + 1], [b.measured_box[0], b.measured_box[3] + 1]].map(([x, y]) => [(x - b.image_size[0] / 2) * b.meters_per_pixel, (b.image_size[1] / 2 - y) * b.meters_per_pixel, 0] as Vec3)}
+        />
+      )}
     </mesh>
   )
 }
@@ -446,7 +478,7 @@ export function calibrateBlueprint(real: number) {
   const measured = Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1], pts[1][2] - pts[0][2])
   st.set('calibrating', null)
   if (!(real > 0) || !(measured > 1e-6)) return
-  const inv = BLUEPRINT_BASIS[b.view].clone().setPosition(...b.offset).invert()
+  const inv = blueprintMatrix(b).invert()
   const px = pts.map((p) => {
     const l = new THREE.Vector3(...p).applyMatrix4(inv)
     return [l.x / b.meters_per_pixel + b.image_size[0] / 2, b.image_size[1] / 2 - l.y / b.meters_per_pixel] as [number, number]

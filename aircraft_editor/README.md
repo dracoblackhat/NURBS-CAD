@@ -67,6 +67,16 @@ mirrors, booleans, splits and sewing using the OCC history (`Modified` / `IsDele
 | `structural/` | Untagged watertight `oml.step` / `oml.brep` and `oml_meta.json` (unit, axes, suggested gmsh groups `OML_SKIN`, `AERO_LOAD`, `ROOT_FIX`). |
 | `propulsion/<id>/` | The imported STEP with its `manifest.json` / `tags.json`, untouched. |
 
+### Blueprints to scale
+
+Each blueprint can be scaled two ways. The 2-point ruler takes two clicked points and their real
+distance. *Scale from real size* (`blueprint_scale.py`, after `scale_views.py`) measures the
+drawing's ink extent in pixels, ignoring specks and thin tick marks, and divides the real span,
+length or height by it. The image is not resampled; the editor stores `meters_per_pixel`, turns a
+nose-up top view to point along −X, and places the drawing with its forward end at x = 0 on the
+centre line. The red box on the image shows what was measured. Top, Side and Front are
+orthographic views, so a calibrated drawing and the model agree across the whole picture.
+
 ## Things worth knowing
 
 - **+X forward** in the export dialog mirrors x → −x and keeps +Y starboard, so that frame is

@@ -547,3 +547,33 @@ def test_api_airfoil_and_schema(client):
     assert r.status_code == 200 and len(r.json()["coordinates"]) == 61 and r.json()["name"] == "naca4415"
     schema = client.get("/api/aircraft/schema").json()
     assert "SurfaceZoneRule" in schema["$defs"] and "face_index" not in json.dumps(schema)
+
+
+def test_blueprint_scale_from_real_dimension(client):
+    """Drawing extent is measured ignoring specks and tick marks; the scale follows from a real size."""
+    from PIL import Image, ImageDraw
+
+    from aircraft_editor.blueprint_scale import axis_for
+
+    im = Image.new("RGB", (900, 600), "white")
+    d = ImageDraw.Draw(im)
+    d.polygon([(100, 300), (400, 250), (800, 280), (800, 320), (400, 350)], fill="black")  # 701 px long
+    d.point((20, 20), fill="black")  # a speck
+    d.line([(60, 450), (860, 450)], fill="black", width=1)  # a thin dimension line, longer than the drawing
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    r = client.post("/api/aircraft/assets/blueprint", files={"image": ("side.png", buf.getvalue(), "image/png")})
+    assert r.status_code == 200, r.text
+    m = client.post("/api/aircraft/blueprint/measure", json={"image_url": r.json()["image_url"]})
+    assert m.status_code == 200, m.text
+    box = m.json()["box"]
+    # along x the speck and the thin dimension line are left out; the margin also trims the last
+    # few pixels of the needle nose, which is why the editor shows the box and takes an override
+    assert 100 <= box[0] <= 108 and box[2] == 800 and 250 <= box[1] <= 252
+    assert axis_for("side", "length") == "x" and axis_for("top", "length") == "y" and axis_for("front", "span") == "x"
+    loose = client.post("/api/aircraft/blueprint/measure", json={"image_url": r.json()["image_url"], "margin": 1}).json()
+    assert loose["box"][0] == 60 and loose["box"][2] == 860  # margin 1 keeps the dimension line
+    assert client.post("/api/aircraft/blueprint/measure", json={"image_url": "/x/none.png"}).status_code == 404
+    b = load_ir({**json.loads(default_ir().model_dump_json()), "blueprints": [dict(
+        id="bp", view="top", rotation_deg=90, measured_box=box, real_dimension="length", real_length_m=15.03)]}).blueprints[0]
+    assert b.rotation_deg == 90 and b.real_length_m == 15.03

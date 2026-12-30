@@ -33,7 +33,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from .ir import AircraftDesignIR, InterfaceDef, PropulsionImport, load_ir
 
@@ -266,6 +266,27 @@ async def upload_blueprint(image: UploadFile = File(...)):
     except Exception:
         pass
     return {"image_url": f"/api/aircraft/assets/blueprints/{name}", "image_size": size}
+
+
+class MeasureRequest(BaseModel):
+    image_url: str
+    threshold: int = Field(128, ge=1, le=255)
+    min_blob: float = Field(0.002, ge=0, le=1)
+    margin: int = Field(3, ge=1, le=200)
+
+
+@router.post("/blueprint/measure")
+async def measure_blueprint(req: MeasureRequest):
+    """Pixel extent of the drawing in an uploaded blueprint (see blueprint_scale.py)."""
+    from .blueprint_scale import measure_file
+
+    path = assets_dir() / "blueprints" / _safe(req.image_url.rsplit("/", 1)[-1], "x")
+    if not path.is_file():
+        raise HTTPException(404, "blueprint image not found; upload it again")
+    try:
+        return await asyncio.to_thread(measure_file, path, req.threshold, req.min_blob, req.margin)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
 
 
 @router.get("/assets/blueprints/{name}")

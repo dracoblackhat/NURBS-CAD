@@ -349,6 +349,10 @@ class BlueprintReference(_Base):
     meters_per_pixel: float = Field(0.01, gt=0)
     calibration_px: Optional[Tuple[Vec2, Vec2]] = None  # the two ruler points, image pixels
     calibration_length_m: Optional[float] = None
+    rotation_deg: float = 0.0  # in-plane turn of the image, counter-clockwise as seen in its view
+    measured_box: Optional[Tuple[int, int, int, int]] = None  # drawing extent x0, y0, x1, y1 (pixels)
+    real_dimension: Optional[Literal["span", "length", "height", "width", "vertical"]] = None
+    real_length_m: Optional[float] = Field(None, gt=0)  # the real size the scale was set from
     visible: bool = True
 
 

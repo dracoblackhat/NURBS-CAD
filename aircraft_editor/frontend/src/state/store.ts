@@ -350,6 +350,12 @@ export async function upload<T>(path: string, files: Record<string, File | undef
   return r.json()
 }
 
+export async function postJson<T>(path: string, body: unknown): Promise<T> {
+  const r = await fetch(`${apiBase()}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  if (!r.ok) throw new Error(await detail(r))
+  return r.json()
+}
+
 export async function validate(ir: unknown): Promise<{ ok: boolean; ir?: AircraftDesignIR; errors?: { loc: string; message: string }[] }> {
   const r = await fetch(`${apiBase()}/validate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ir) })
   return r.json()
