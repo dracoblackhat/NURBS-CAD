@@ -218,6 +218,10 @@ function Hint() {
     ? 'Add vertex: click anywhere on the body to place a new ring of points there. Shift-click places several. Esc cancels.'
     : cropping
     ? `Cut out the ${cropping.view} view: click ${cropping.corner ? 'the opposite corner' : 'one corner'} of a box drawn tight around that view on the sheet. Esc cancels.`
+    : calibrating?.datum
+    ? 'Set datum: click the nose tip on the drawing (in a front view, the centre of the nose). Esc cancels.'
+    : calibrating?.span
+    ? `Align wingtips: click the ${calibrating.points.length ? 'other' : 'first'} wingtip on the drawing. Esc cancels.`
     : calibrating?.noseTail
     ? `Align nose to tail: click the ${calibrating.points.length ? 'TAIL end' : 'NOSE tip'} of the fuselage on the drawing. Esc cancels.`
     : calibrating

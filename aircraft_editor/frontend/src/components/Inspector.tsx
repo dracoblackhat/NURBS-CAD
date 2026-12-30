@@ -640,8 +640,11 @@ function BlueprintPanel({ b }: { b: BlueprintReference }) {
   const up = (label: string, fn: (d: BlueprintReference) => void) => mutate(label, (d) => fn(d.blueprints.find((x) => x.id === b.id)!))
   const [real, setReal] = useState<number | null>(null)
   const aligning = calibrating?.blueprintId === b.id && !!calibrating.noseTail
+  const spanning = calibrating?.blueprintId === b.id && !!calibrating.span
+  const datuming = calibrating?.blueprintId === b.id && !!calibrating.datum
+  const [spanLen, setSpanLen] = useState<number | null>(b.real_dimension === 'span' ? b.real_length_m : null)
   const [noseLen, setNoseLen] = useState<number | null>(b.real_dimension === 'length' ? b.real_length_m : null)
-  const mine = calibrating?.blueprintId === b.id && !calibrating.noseTail
+  const mine = calibrating?.blueprintId === b.id && !calibrating.noseTail && !calibrating.span && !calibrating.datum
   // scale from a real dimension (scale_views.py)
   const [dim, setDim] = useState<RealDimension>(b.real_dimension ?? (b.view === 'front' ? 'span' : 'length'))
   const [metres, setMetres] = useState<number | null>(b.real_length_m)
@@ -731,20 +734,39 @@ function BlueprintPanel({ b }: { b: BlueprintReference }) {
           )}
         </div>
       )}
-      {b.view !== 'front' && (
-        <div className="mt-3 rounded bg-sky-500/10 p-2 ring-1 ring-sky-500/40">
-          <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-sky-200">Align drawing to the model</div>
-          <Row label="Real length" title="The aircraft's real nose-to-tail length in metres">
-            <Num value={noseLen} min={0.001} step={0.1} digits={4} onChange={setNoseLen} />
-            <span className="text-[10px] text-slate-500">m</span>
-          </Row>
-          <Btn active={aligning} disabled={!(noseLen && noseLen > 0)} onClick={() => setEditor('calibrating', aligning ? null : { blueprintId: b.id, points: [], noseTail: noseLen! })}>
-            {aligning ? (calibrating!.points.length ? 'Now click the TAIL end' : 'Now click the NOSE tip') : 'Click nose, then tail'}
+      <div className="mt-3 rounded bg-sky-500/10 p-2 ring-1 ring-sky-500/40">
+        <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-sky-200">Align drawing to the model</div>
+        {b.view !== 'front' ? (
+          <>
+            <Row label="Real length" title="The aircraft's real nose-to-tail length in metres">
+              <Num value={noseLen} min={0.001} step={0.1} digits={4} onChange={setNoseLen} />
+              <span className="text-[10px] text-slate-500">m</span>
+            </Row>
+            <Btn active={aligning} disabled={!(noseLen && noseLen > 0)} onClick={() => setEditor('calibrating', aligning ? null : { blueprintId: b.id, points: [], noseTail: noseLen! })}>
+              {aligning ? (calibrating!.points.length ? 'Now click the TAIL end' : 'Now click the NOSE tip') : 'Click nose, then tail'}
+            </Btn>
+            <div className="mt-1 text-[10px] leading-snug text-slate-400">Turns the drawing so the nose points forward (−X), scales it to that length and puts the nose tip on the model origin.</div>
+          </>
+        ) : (
+          <>
+            <Row label="Real span" title="The aircraft's real wingtip-to-wingtip span in metres">
+              <Num value={spanLen} min={0.001} step={0.1} digits={4} onChange={setSpanLen} />
+              <span className="text-[10px] text-slate-500">m</span>
+            </Row>
+            <Btn active={spanning} disabled={!(spanLen && spanLen > 0)} onClick={() => setEditor('calibrating', spanning ? null : { blueprintId: b.id, points: [], span: spanLen! })}>
+              {spanning ? (calibrating!.points.length ? 'Now click the other wingtip' : 'Now click one wingtip') : 'Click both wingtips'}
+            </Btn>
+            <div className="mt-1 text-[10px] leading-snug text-slate-400">Levels the drawing, scales it to that span and centres it on the centre line. Then set the height with the datum button below.</div>
+          </>
+        )}
+        <div className="mt-2">
+          <Btn active={datuming} onClick={() => setEditor('calibrating', datuming ? null : { blueprintId: b.id, points: [], datum: true })}>
+            {datuming ? 'Now click the nose tip' : 'Set datum: click the nose tip'}
           </Btn>
-          <div className="mt-1 text-[10px] leading-snug text-slate-400">Type the real length, press the button, then click the nose tip and the tail end on the drawing. It is turned so the nose points forward (−X) with the fuselage along X, scaled to that length, and moved so the nose sits at x = 0{b.view === 'top' ? ' on the centre line' : ''}, where a new fuselage starts.</div>
-          {b.calibration_length_m != null && <div className="mt-1 text-[11px] text-sky-100">Now turned {(b.rotation_deg ?? 0).toFixed(1)}°, {(1 / b.meters_per_pixel).toFixed(1)} px per metre.</div>}
+          <div className="mt-1 text-[10px] leading-snug text-slate-400">Moves the drawing so the clicked point sits on the model origin (x 0, y 0, z 0), where a new body's nose starts. Click the same point of the aircraft in every view{b.view === 'front' ? ' (here, the centre of the nose)' : ''} and the three drawings and the body share one reference.</div>
         </div>
-      )}
+        <div className="mt-1 text-[11px] text-sky-100">Turned {(b.rotation_deg ?? 0).toFixed(1)}°, {(1 / b.meters_per_pixel).toFixed(1)} px per metre, centre at {b.offset.map((v) => v.toFixed(2)).join(', ')} m.</div>
+      </div>
       <div className="mt-3 rounded bg-slate-800/40 p-2 ring-1 ring-slate-700">
         <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">Sheet with several views</div>
         <div className="flex items-center gap-2">

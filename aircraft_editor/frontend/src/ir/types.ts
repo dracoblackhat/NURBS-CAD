@@ -486,5 +486,5 @@ export function newRule(id: string, partial: Partial<SurfaceZoneRule> & { select
 }
 
 export function newBlueprint(id: string, view: BlueprintReference['view'], url: string, size: [number, number]): BlueprintReference {
-  return { id, view, image_url: url, image_size: size, opacity: 0.5, offset: [7, 0, 0], meters_per_pixel: 14 / Math.max(size[0], 1), calibration_px: null, calibration_length_m: null, rotation_deg: 0, flip_h: false, flip_v: false, measured_box: null, real_dimension: null, real_length_m: null, visible: true }
+  return { id, view, image_url: url, image_size: size, opacity: 0.5, offset: view === 'front' ? [0, 0, 0] : [7, 0, 0], meters_per_pixel: 14 / Math.max(size[0], 1), calibration_px: null, calibration_length_m: null, rotation_deg: 0, flip_h: false, flip_v: false, measured_box: null, real_dimension: null, real_length_m: null, visible: true }
 }

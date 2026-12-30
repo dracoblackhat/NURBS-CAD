@@ -430,7 +430,39 @@ export function alignNoseTail(b: BlueprintReference, nose: Vec3, tail: Vec3, rea
   // world +X is the plane's own +x in the top and side bases
   b.rotation_deg = +(((-Math.atan2(d.y, d.x) * 180) / Math.PI + 360) % 360).toFixed(3)
   const w = u0.clone().multiplyScalar(b.meters_per_pixel).applyMatrix4(blueprintMatrix({ ...b, offset: [0, 0, 0] }))
-  b.offset = b.view === 'top' ? [-w.x, -w.y, b.offset[2]] : [-w.x, b.offset[1], nose[2] - w.z]
+  // the nose tip is the shared datum of all views: the model origin
+  b.offset = b.view === 'top' ? [-w.x, -w.y, b.offset[2]] : [-w.x, b.offset[1], -w.z]
+}
+
+/**
+ * Front view: level, scale and centre the drawing from its two wingtips. The tip-to-tip line is
+ * turned onto the Y axis, its length becomes `real` metres and its middle lands on y = 0.
+ * Height is left alone; the datum click sets it.
+ */
+export function alignWingtips(b: BlueprintReference, a: Vec3, c: Vec3, real: number) {
+  const inv = blueprintMatrix(b).invert()
+  let [u0, u1] = [a, c].map((p) => new THREE.Vector3(...p).applyMatrix4(inv).divideScalar(b.meters_per_pixel))
+  const len = u0.distanceTo(u1)
+  if (!(len > 1e-6) || !(real > 0)) return
+  const fx = b.flip_h ? -1 : 1, fy = b.flip_v ? -1 : 1
+  // order the tips left to right as drawn now, so the picture is levelled, not turned over
+  const rot0 = ((b.rotation_deg ?? 0) * Math.PI) / 180
+  const along = (u: THREE.Vector3) => u.x * fx * Math.cos(rot0) - u.y * fy * Math.sin(rot0)
+  if (along(u0) > along(u1)) [u0, u1] = [u1, u0]
+  const mid0 = new THREE.Vector3(...a).add(new THREE.Vector3(...c)).multiplyScalar(0.5)
+  b.meters_per_pixel = real / len
+  b.rotation_deg = +(((-Math.atan2((u1.y - u0.y) * fy, (u1.x - u0.x) * fx) * 180) / Math.PI + 360) % 360).toFixed(3)
+  const w = u0.clone().add(u1).multiplyScalar(0.5 * b.meters_per_pixel).applyMatrix4(blueprintMatrix({ ...b, offset: [0, 0, 0] }))
+  b.offset = b.view === 'front' ? [b.offset[0], -w.y, mid0.z - w.z] : [mid0.x - w.x, -w.y, b.offset[2]]
+}
+
+/** Move the drawing so the clicked point (the nose tip) sits on the model origin in this view. */
+export function setDatum(b: BlueprintReference, p: Vec3) {
+  const o: Vec3 = [...b.offset]
+  if (b.view !== 'front') o[0] -= p[0]
+  if (b.view !== 'side') o[1] -= p[1]
+  if (b.view !== 'top') o[2] -= p[2]
+  b.offset = o
 }
 
 /**
@@ -510,9 +542,19 @@ function Blueprint({ b }: { b: BlueprintReference }) {
     e.stopPropagation()
     const pts = [...st.calibrating.points, [e.point.x, e.point.y, e.point.z] as Vec3]
     // the second point completes the ruler; the inspector then asks for the real distance
+    if (st.calibrating.datum) {
+      st.set('calibrating', null)
+      st.mutate('Set blueprint datum', (d) => { const t = d.blueprints.find((k) => k.id === b.id); if (t) setDatum(t, pts[0]) })
+      return
+    }
     if (st.calibrating.points.length < 2) st.set('calibrating', { ...st.calibrating, points: pts })
     // nose-to-tail alignment needs no further step: the second click applies it
     if (pts.length === 2 && st.calibrating.noseTail) calibrateBlueprint(st.calibrating.noseTail, true)
+    if (pts.length === 2 && st.calibrating.span) {
+      const span = st.calibrating.span
+      st.set('calibrating', null)
+      st.mutate('Align blueprint to wingtips', (d) => { const t = d.blueprints.find((k) => k.id === b.id); if (t) { alignWingtips(t, pts[0], pts[1], span); t.real_dimension = 'span'; t.real_length_m = span } })
+    }
   }
   const cropBox = cropping?.corner && hoverPx ? [cropping.corner, [hoverPx[0], cropping.corner[1]], hoverPx, [cropping.corner[0], hoverPx[1]]] as [number, number][] : null
   if (!b.visible) return null
