@@ -321,6 +321,10 @@ export function startObjectDrag(e: ThreeEvent<PointerEvent>, target: { component
   const st = useEditor.getState()
   if (st.tool !== 'object' || e.button !== 0 || st.drag || st.calibrating || st.cropping || st.addingRing || !st.ir) return
   if (e.intersections.some((i) => i.object.userData.handle)) return
+  // a selected blueprint owns the press, also where a body lies in front of it: otherwise the
+  // body would be moved instead and the drawing would lose its selection
+  const held = st.ir.blueprints.find((k) => k.id === st.selection.blueprintId && k.visible) ?? null
+  if (held) target = { blueprintId: held.id }
   const comp = target.componentId ? findComponent(st.ir, target.componentId) : null
   const keep = st.ir.keep_ins.find((k) => k.id === target.keepInId) ?? null
   const bp = st.ir.blueprints.find((k) => k.id === target.blueprintId) ?? null

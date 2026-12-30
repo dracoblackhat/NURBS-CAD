@@ -214,8 +214,11 @@ function Hint() {
   const kind = useEditor((s) => findComponent(s.ir, s.selection.componentId)?.kind ?? null)
   const adding = useEditor((s) => s.addingRing !== null)
   const flat = useEditor((s) => s.viewKind)
+  const heldBlueprint = useEditor((s) => s.tool === 'object' && s.selection.blueprintId !== null)
   const text = adding
     ? 'Add vertex: click anywhere on the body to place a new ring of points there. Shift-click places several. Esc cancels.'
+    : heldBlueprint && !calibrating && !cropping
+    ? 'Blueprint selected: press on the drawing or the model and drag to move the drawing. Click a body (without dragging) to go back to moving bodies.'
     : cropping
     ? `Cut out the ${cropping.view} view: click ${cropping.corner ? 'the opposite corner' : 'one corner'} of a box drawn tight around that view on the sheet. Esc cancels.`
     : calibrating?.datum
