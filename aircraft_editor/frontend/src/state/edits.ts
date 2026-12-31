@@ -496,6 +496,7 @@ export function removeEntity(ir: AircraftDesignIR, id: string) {
     }
   }
   ir.components = ir.components.filter((c) => !doomed.has(c.id))
+  ir.traces = (ir.traces ?? []).filter((t) => t.id !== id)
   ir.keep_ins = ir.keep_ins.filter((k) => !doomed.has(k.id))
   for (const k of ir.keep_ins) if (k.container_id && doomed.has(k.container_id)) k.container_id = null
   ir.zone_rules = ir.zone_rules.filter((r) => !doomed.has(r.rule_id) && !(r.component_id && doomed.has(r.component_id)))

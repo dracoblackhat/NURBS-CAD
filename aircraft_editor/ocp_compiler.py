@@ -394,6 +394,8 @@ def _fair_sections(comp: FuselageComponent, sections: list, loops: list, splits:
     track = PchipInterpolator(xs, np.stack(loops), axis=0)
     flags = [pf.station_loop(st, n, comp.symmetry_y)[1] for st in comp.stations]
     point = [isinstance(sec, tuple) for sec in sections]
+    # a body with many stations is already held closely; fewer in-between rings keep the rebuild quick
+    steps = _FAIR_STEPS if len(sections) <= 6 else 2 if len(sections) <= 9 else 1
     out = []
     for i, sec in enumerate(sections):
         out.append(sec)
@@ -401,7 +403,7 @@ def _fair_sections(comp: FuselageComponent, sections: list, loops: list, splits:
             break
         # a chine runs on where both ends of the span have it (or the other end is a tip)
         sharp = flags[i + 1] if point[i] else flags[i] if point[i + 1] else flags[i] & flags[i + 1]
-        for t in np.arange(1, _FAIR_STEPS + 1) / (_FAIR_STEPS + 1):
+        for t in np.arange(1, steps + 1) / (steps + 1):
             x = xs[i] + t * (xs[i + 1] - xs[i])
             pts = track(x)
             if pf.is_degenerate(pts):

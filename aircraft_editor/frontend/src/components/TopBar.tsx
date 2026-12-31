@@ -115,7 +115,7 @@ export function TopBar() {
           <span className={`h-2 w-2 shrink-0 rounded-full ${dot}`} />
           <span className="truncate" title={text}>{text}</span>
         </div>
-        <button className={btn} title="Start an empty design" onClick={async () => { const d = await fetchDefault(); st().load({ ...d, name: 'Untitled design', components: [], keep_ins: [], zone_rules: [], blueprints: [] }, 'New design') }}>
+        <button className={btn} title="Start an empty design" onClick={async () => { const d = await fetchDefault(); st().load({ ...d, name: 'Untitled design', components: [], keep_ins: [], zone_rules: [], blueprints: [], traces: [] }, 'New design') }}>
           New
         </button>
         <button className={btn} title="Load the built-in example aircraft with its keep-in volumes" onClick={async () => st().load(await fetchDefault(), 'Load example')}>

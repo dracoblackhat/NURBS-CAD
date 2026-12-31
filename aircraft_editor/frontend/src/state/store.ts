@@ -9,7 +9,7 @@ import { produce } from 'immer'
 import { create } from 'zustand'
 import type { AeroPatchType, AircraftDesignIR, CompileSummary, Component, KeepInMesh, KeepInResult, RcsMaterial } from '../ir/types'
 
-export type Tool = 'object' | 'station' | 'vertex' | 'crease' | 'paint'
+export type Tool = 'object' | 'station' | 'vertex' | 'crease' | 'paint' | 'trace'
 export type UiMode = 'sculpt' | 'cad'
 export type ViewMode = 'auto' | 'proxy' | 'brep'
 export type ColorMode = 'component' | 'rcs' | 'aero' | 'paint'
@@ -21,10 +21,11 @@ export interface Selection {
   keepInId: string | null
   blueprintId: string | null
   ruleId: string | null
+  traceId: string | null
   faces: number[]
 }
 
-const NO_SELECTION: Selection = { componentId: null, stationId: null, vertices: [], keepInId: null, blueprintId: null, ruleId: null, faces: [] }
+const NO_SELECTION: Selection = { componentId: null, stationId: null, vertices: [], keepInId: null, blueprintId: null, ruleId: null, traceId: null, faces: [] }
 
 interface HistoryEntry {
   label: string
@@ -64,6 +65,8 @@ export interface EditorState {
   paint: PaintState
   /** two clicked points on a blueprint; with noseTail (real length, m) or span (real span, m) the second click aligns at once; datum takes one click */
   calibrating: { blueprintId: string; points: [number, number, number][]; noseTail?: number; span?: number; datum?: boolean } | null
+  /** outline being traced point by point (Trace tool); it joins the design when finished */
+  tracing: { view: 'top' | 'side' | 'front'; points: [number, number][] } | null
   /** cutting one view out of a multi-view sheet: two clicks on opposite corners */
   cropping: { blueprintId: string; view: 'top' | 'side' | 'front'; corner: [number, number] | null } | null
   /** pop-up on a fuselage ring point: client coordinates of the point */
@@ -198,6 +201,7 @@ export const useEditor = create<EditorState>((set, get) => ({
   paint: { rcs: 'RAM', aero: null, color: '#3f6fd8', lasso: false, mirror: true },
   calibrating: null,
   cropping: null,
+  tracing: null,
   ringMenu: null,
   addingRing: null,
   viewKind: 'iso',
@@ -296,6 +300,9 @@ export function pickTool(t: Tool) {
   const st = useEditor.getState()
   st.set('tool', t)
   if (t === 'paint' && st.colorMode === 'component') st.set('colorMode', 'rcs')
+  // outlines are traced in a flat view, straight on
+  if (t === 'trace' && st.viewKind === 'iso') useEditor.setState({ viewKind: 'top', viewTick: st.viewTick + 1 })
+  if (t !== 'trace' && st.tracing) st.set('tracing', null)
   if (t !== 'station' && t !== 'vertex' && t !== 'crease') return
   const cur = st.ir?.components.find((c) => c.id === st.selection.componentId)
   const ok = cur && (cur.kind === 'fuselage' || (t === 'station' && cur.kind === 'lifting_surface'))
@@ -308,7 +315,7 @@ export function findComponent(ir: AircraftDesignIR | null, id: string | null): C
   return ir?.components.find((c) => c.id === id) ?? null
 }
 
-export const allIds = (ir: AircraftDesignIR): string[] => [...ir.components.map((c) => c.id), ...ir.keep_ins.map((k) => k.id), ...ir.zone_rules.map((r) => r.rule_id), ...ir.blueprints.map((b) => b.id)]
+export const allIds = (ir: AircraftDesignIR): string[] => [...ir.components.map((c) => c.id), ...ir.keep_ins.map((k) => k.id), ...ir.zone_rules.map((r) => r.rule_id), ...ir.blueprints.map((b) => b.id), ...(ir.traces ?? []).map((t) => t.id)]
 
 // ------------------------------------------------------------------------------- REST
 

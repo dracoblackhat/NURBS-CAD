@@ -358,6 +358,19 @@ class BlueprintReference(_Base):
     visible: bool = True
 
 
+class TracePath(_Base):
+    """Outline traced point by point over a blueprint, in the plane of its view, metres.
+    top: (x, y); side: (x, z); front: (y, z). Reference geometry only: it is never compiled,
+    the editor turns it into bodies and wings on request."""
+
+    id: str
+    name: str = "Outline"
+    view: Literal["top", "side", "front"]
+    points: List[Vec2] = Field(default_factory=list)
+    closed: bool = False
+    visible: bool = True
+
+
 # ---------------------------------------------------------------------- root
 
 
@@ -375,6 +388,7 @@ class AircraftDesignIR(_Base):
     keep_ins: List[KeepInVolume] = Field(default_factory=list)
     zone_rules: List[SurfaceZoneRule] = Field(default_factory=list)
     blueprints: List[BlueprintReference] = Field(default_factory=list)
+    traces: List[TracePath] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _check(self):

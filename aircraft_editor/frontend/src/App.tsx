@@ -3,6 +3,7 @@ import { BottomDock } from './components/BottomDock'
 import { Inspector } from './components/Inspector'
 import { LeftPanel } from './components/LeftPanel'
 import { TopBar } from './components/TopBar'
+import { finishTrace } from './components/TraceLayer'
 import { AERO_COLORS, RCS_COLORS, Viewport, useHoveredFace, view } from './components/Viewport'
 import { addConePoint, fuselageOf, isPointRing, joinRing, removeEntity, ringEnd, separateRing } from './state/edits'
 import { scheduleRingMenu } from './components/Handles'
@@ -83,7 +84,7 @@ function Lasso({ host }: { host: React.RefObject<HTMLDivElement | null> }) {
   )
 }
 
-const TOOL_KEYS: Record<string, Tool> = { '1': 'object', '2': 'station', '3': 'vertex', '4': 'crease', '5': 'paint' }
+const TOOL_KEYS: Record<string, Tool> = { '1': 'object', '2': 'station', '3': 'vertex', '4': 'crease', '5': 'paint', '6': 'trace' }
 
 function useShortcuts() {
   useEffect(() => {
@@ -107,7 +108,13 @@ function useShortcuts() {
         e.preventDefault()
         st.set('uiMode', st.uiMode === 'sculpt' ? 'cad' : 'sculpt')
       } else if (k === 'r') st.rebuild()
+      else if (k === 'enter' && st.tracing) finishTrace(true)
+      else if ((k === 'backspace' || k === 'delete') && st.tracing) {
+        // step back one point of the outline being traced
+        st.set('tracing', st.tracing.points.length > 1 ? { ...st.tracing, points: st.tracing.points.slice(0, -1) } : null)
+      }
       else if (k === 'escape') {
+        if (st.tracing) return st.set('tracing', null)
         if (st.addingRing) st.set('addingRing', null)
         else if (st.ringMenu) st.set('ringMenu', null)
         else if (st.cropping) st.set('cropping', null)
@@ -115,7 +122,7 @@ function useShortcuts() {
         else st.select({})
       } else if (k === 'delete' || k === 'backspace') {
         const s = st.selection
-        const id = s.ruleId ?? s.keepInId ?? s.blueprintId ?? s.componentId
+        const id = s.ruleId ?? s.keepInId ?? s.blueprintId ?? s.traceId ?? s.componentId
         if (!id) return
         st.mutate(`Delete ${id}`, (ir) => removeEntity(ir, id))
         st.select({})
@@ -236,6 +243,7 @@ function Hint() {
         station: kind === 'lifting_surface' ? 'Station Loop: drag the round nodes for sweep and span, the square nodes for chord.' : flat !== 'iso' ? `Tracing in the flat ${flat} view: drag the orange dots onto the drawing's outline (top and bottom move separately), blue boxes slide rings. Double-click the body to add rings.` : 'Station Loop: blue boxes slide rings along the body, orange dots set each ring\'s top, bottom and width, the green diamond stretches the whole body. Double-click the body for more options.',
         vertex: kind === 'fuselage' ? 'Vertex: drag a dot and only that point moves. Shift+Control-click dots of one ring to select several (yellow); drag any of them and they move together as one rigid group. Double-click for more options.' : 'Vertex sculpting works on fuselage bodies. Click a fuselage, canopy or pod.',
         crease: kind === 'fuselage' ? 'Crease: click a dot to switch it between a sharp chine (red diamond) and smooth.' : 'Creases belong to fuselage bodies. Click a fuselage, canopy or pod.',
+        trace: flat === 'iso' ? 'Trace: pick Top, Side or Front, then click around the outline.' : `Trace (${flat} view): click around the outline; each segment shows its real length. Click the first point, double-click or press Enter to close. Shift keeps a segment straight along an axis, Backspace removes the last point, Esc cancels.`,
         paint: 'Face Zone Paint: pick a material or patch type below, then click or lasso faces of the exact B-Rep.',
       }[tool]
   return (
@@ -257,7 +265,7 @@ export function App() {
       .then((ir) => {
         if (dead) return
         // start with an empty scene; the Example button loads the starter aircraft
-        useEditor.getState().load({ ...ir, name: 'Untitled design', components: [], keep_ins: [], zone_rules: [], blueprints: [] }, 'New design')
+        useEditor.getState().load({ ...ir, name: 'Untitled design', components: [], keep_ins: [], zone_rules: [], blueprints: [], traces: [] }, 'New design')
         useEditor.setState({ past: [], future: [] })
         connect()
       })

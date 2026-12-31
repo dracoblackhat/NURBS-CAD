@@ -78,6 +78,16 @@ centre line. The red box on the image shows what was measured. A sheet with seve
 split with *Cut out top / side / front*: two clicks box a view and it becomes its own layer. Top, Side and Front are
 orthographic views, so a calibrated drawing and the model agree across the whole picture.
 
+### Tracing outlines
+
+The Trace Outline tool (key 6) works in the flat Top, Side and Front views: click point by point
+around an outline, as with a map's distance ruler. Every segment shows its real length; clicking
+the first point, a double-click or Enter closes the outline. Outlines are stored in the save file
+(`traces`), are never compiled, and can be edited by dragging their points or typing coordinates.
+From the inspector a closed outline becomes geometry (`geometry/trace.ts`): *Make body* slices the
+top outline for each ring's width and centre line and the side outline for its height, with a
+ring at every kink; *Make wing* / *Make fin* slice a planform for leading edge and chord.
+
 ## Things worth knowing
 
 - **+X forward** in the export dialog mirrors x → −x and keeps +Y starboard, so that frame is

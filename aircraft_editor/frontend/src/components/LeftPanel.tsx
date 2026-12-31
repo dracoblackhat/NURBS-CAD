@@ -156,6 +156,17 @@ export function LeftPanel() {
         {ir.blueprints.length === 0 && <div className="text-[11px] text-slate-500">No blueprints. Add → Blueprint reference.</div>}
       </Section>
 
+      <Section title="Traced outlines">
+        {(ir.traces ?? []).map((t) => (
+          <div key={t.id} className={`flex cursor-pointer items-center gap-1.5 rounded px-1 py-[3px] text-[12px] text-slate-300 ${sel.traceId === t.id ? 'bg-sky-500/20 ring-1 ring-sky-500/50' : 'hover:bg-slate-800'}`} onClick={() => select({ traceId: t.id })}>
+            <Eye on={t.visible} toggle={() => mutate('Toggle outline', (d) => void (d.traces.find((x) => x.id === t.id)!.visible = !t.visible))} />
+            <span className="flex-1 truncate">{t.name}</span>
+            <span className="text-[9px] uppercase text-slate-500">{t.view}{t.closed ? '' : ' · open'}</span>
+          </div>
+        ))}
+        {(ir.traces ?? []).length === 0 && <div className="text-[11px] text-slate-500">No outlines. Pick Trace Outline below and click around a blueprint.</div>}
+      </Section>
+
       <Section title="Zone rules (solver tags)">
         {ir.zone_rules.map((r) => {
           const hits = summary?.rule_hits[r.rule_id]

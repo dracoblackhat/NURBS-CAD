@@ -14,6 +14,7 @@ const TOOLS: { id: Tool; label: string; key: string; hint: string }[] = [
   { id: 'vertex', label: '3D Vertex', key: '3', hint: 'Sculpt loop vertices in the station plane' },
   { id: 'crease', label: 'Edge / Chine Crease', key: '4', hint: 'Click a loop vertex to toggle sharp (C0) or smooth (G2)' },
   { id: 'paint', label: 'Face Zone Paint', key: '5', hint: 'Tag B-Rep faces with RCS materials and aero patch types' },
+  { id: 'trace', label: 'Trace Outline', key: '6', hint: 'Click point by point around a blueprint outline, with real distances, then turn it into a body or a wing' },
 ]
 
 const fail = (what: string, e: unknown) => useEditor.setState({ status: 'error', statusText: `${what}: ${(e as Error).message}` })

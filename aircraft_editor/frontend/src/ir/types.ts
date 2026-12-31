@@ -223,6 +223,16 @@ export type RealDimension = 'span' | 'length' | 'height' | 'width' | 'vertical'
 
 export type Component = FuselageComponent | LiftingSurfaceComponent | AttachmentPartComponent
 
+/** Outline traced over a blueprint, in the plane of its view (metres). top: x, y; side: x, z; front: y, z. */
+export interface TracePath {
+  id: string
+  name: string
+  view: 'top' | 'side' | 'front'
+  points: Vec2[]
+  closed: boolean
+  visible: boolean
+}
+
 export interface AircraftDesignIR {
   schema_version: string
   name: string
@@ -231,6 +241,7 @@ export interface AircraftDesignIR {
   keep_ins: KeepInVolume[]
   zone_rules: SurfaceZoneRule[]
   blueprints: BlueprintReference[]
+  traces: TracePath[]
 }
 
 // ---- what the back end returns after a rebuild (never stored in the save file) ----

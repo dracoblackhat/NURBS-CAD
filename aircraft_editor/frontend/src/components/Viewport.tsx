@@ -11,6 +11,7 @@ import type { AircraftDesignIR, AttachmentPartComponent, BlueprintReference, Com
 import { insertStationAt, paintAnchors, worldDeltaToParent } from '../state/edits'
 import { allIds, findComponent, isFresh, postJson, useEditor, type ColorMode } from '../state/store'
 import { newBlueprint, uid } from '../ir/types'
+import { TraceLayer } from './TraceLayer'
 import { FuselageHandles, WingHandles } from './Handles'
 
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1)
@@ -116,7 +117,7 @@ function ProxyComponent({ c, ir, ghost }: { c: Component; ir: AircraftDesignIR; 
   const outlines = useMemo(() => (c.kind === 'lifting_surface' ? controlSurfaceOutlines(c) : []), [c])
   const color = selected ? '#f2c14e' : componentColor(ir, c.id)
   const onClick = (e: ThreeEvent<MouseEvent>) => {
-    if (useEditor.getState().drag || performance.now() < handleClock.until) return
+    if (useEditor.getState().drag || useEditor.getState().tool === 'trace' || performance.now() < handleClock.until) return
     if (placeRing(e, c.id)) return
     e.stopPropagation()
     if (useEditor.getState().selection.componentId !== c.id) select({ componentId: c.id }, false)
@@ -231,7 +232,7 @@ function BrepMesh() {
   const onClick = (e: ThreeEvent<MouseEvent>) => {
     const st = useEditor.getState()
     // a sculpt handle under the cursor (often inside the body) owns this click
-    if (st.drag || st.calibrating || st.cropping || performance.now() < handleClock.until || e.intersections.some((i) => i.object.userData.handle)) return
+    if (st.drag || st.tool === 'trace' || st.calibrating || st.cropping || performance.now() < handleClock.until || e.intersections.some((i) => i.object.userData.handle)) return
     const f = pick(e)
     if (!f) return
     if (placeRing(e, f.component_id)) return
@@ -280,7 +281,7 @@ function BrepMesh() {
 function openBodyMenu(e: ThreeEvent<MouseEvent>, componentId: string) {
   const st = useEditor.getState()
   const c = findComponent(st.ir, componentId)
-  if (!c || c.kind !== 'fuselage' || st.drag || st.addingRing) return
+  if (!c || c.kind !== 'fuselage' || st.drag || st.addingRing || st.tool === 'trace') return
   e.stopPropagation()
   st.select({ componentId })
   st.set('ringMenu', { componentId, stationId: null, x: e.nativeEvent.clientX, y: e.nativeEvent.clientY })
@@ -783,6 +784,7 @@ function Scene() {
       <CalibrationMarks />
       {editing && selected?.kind === 'fuselage' && selected.visible && <FuselageHandles comp={selected} />}
       {editing && selected?.kind === 'lifting_surface' && selected.visible && <WingHandles comp={selected} />}
+      <TraceLayer />
       <MoveGizmo />
     </>
   )

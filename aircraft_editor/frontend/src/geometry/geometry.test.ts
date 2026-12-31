@@ -167,3 +167,61 @@ describe('proxyTessellator', () => {
     expect((performance.now() - t1) / reps).toBeLessThan(8)
   })
 })
+
+import { fuselageFromTraces, liftingFromTrace, pathLength, polygonArea, sliceAt } from './trace'
+import type { TracePath } from '../ir/types'
+
+describe('traced outlines', () => {
+  const trace = (view: TracePath['view'], points: [number, number][]): TracePath => ({ id: 't', name: 't', view, points, closed: true, visible: true })
+  // a 10 m body: pointed nose at x = 2, 2 m wide from x = 5 to 10, blunt 1 m tail at x = 12
+  const top = trace('top', [[2, 0], [5, 1], [10, 1], [12, 0.5], [12, -0.5], [10, -1], [5, -1]])
+  const side = trace('side', [[2, 0.2], [5, 0.9], [12, 0.6], [12, 0], [5, -0.3]])
+
+  it('measures like a ruler', () => {
+    const sq = [[0, 0], [3, 0], [3, 4], [0, 4]] as [number, number][]
+    expect(pathLength(sq, false)).toBeCloseTo(10)
+    expect(pathLength(sq, true)).toBeCloseTo(14)
+    expect(polygonArea(sq)).toBeCloseTo(12)
+    expect(sliceAt(top.points, 0, 7)).toEqual([-1, 1])
+    expect(sliceAt(top.points, 0, 3.5)![1]).toBeCloseTo(0.5)
+    expect(sliceAt(top.points, 0, 20)).toBeNull()
+  })
+
+  it('builds a body whose rings match the top and side outlines', () => {
+    const f = fuselageFromTraces('b', top, side)!
+    expect(f.transform.translation).toEqual([2, 0, 0])
+    expect(f.symmetry_y).toBe(true)
+    const st = f.stations
+    expect(st[0].x).toBe(0)
+    expect(st[st.length - 1].x).toBeCloseTo(10)
+    expect(st[0].scale).toEqual([0, 0]) // pointed nose
+    expect(st[st.length - 1].scale).toEqual([1, 1]) // blunt tail keeps its ring
+    expect(st[st.length - 1].superellipse!.width).toBeCloseTo(1, 3)
+    const at5 = st.find((s) => Math.abs(s.x - 3) < 1e-9)! // x = 5 in the drawing
+    expect(at5.superellipse!.width).toBeCloseTo(2, 3)
+    expect(at5.superellipse!.height).toBeCloseTo(1.2, 3)
+    expect(at5.offset[1]).toBeCloseTo(0.3, 3) // centre between z = -0.3 and 0.9
+    for (let i = 1; i < st.length; i++) expect(st[i].x).toBeGreaterThan(st[i - 1].x)
+    // one outline alone gives a round body
+    const round = fuselageFromTraces('b', top, null)!
+    const r5 = round.stations.find((s) => Math.abs(s.x - 3) < 1e-9)!
+    expect(r5.superellipse!.height).toBeCloseTo(r5.superellipse!.width)
+  })
+
+  it('builds a wing from the starboard half of a planform', () => {
+    // root chord 4 m at y = 0 (x 3..7), kink at y = 2 (x 4.5..7), tip at y = 5 (x 6.5..7.5), mirrored
+    const half: [number, number][] = [[3, 0], [4.5, 2], [6.5, 5], [7.5, 5], [7, 2], [7, 0]]
+    const full = trace('top', [...half, ...half.slice(1, -1).reverse().map(([x, y]) => [x, -y] as [number, number])])
+    const w = liftingFromTrace('w', full)!
+    expect(w.symmetry_y).toBe(true)
+    expect(w.root_transform.translation[0]).toBeCloseTo(3, 6)
+    expect(w.stations.map((s) => +s.span_offset.toFixed(6))).toEqual([0, 2, 5])
+    expect(w.stations.map((s) => +s.chord.toFixed(3))).toEqual([4, 2.5, 1])
+    expect(w.stations[1].sweep_le_deg).toBeCloseTo((Math.atan2(1.5, 2) * 180) / Math.PI, 3)
+    expect(w.stations[2].sweep_le_deg).toBeCloseTo((Math.atan2(2, 3) * 180) / Math.PI, 3)
+    const fin = liftingFromTrace('f', trace('side', [[10, 0.5], [11, 2.5], [12, 2.5], [12, 0.5]]))!
+    expect(fin.body_role).toBe('vertical_tail')
+    expect(fin.root_transform.translation[0]).toBeCloseTo(10, 6)
+    expect(fin.stations[fin.stations.length - 1].span_offset).toBeCloseTo(2)
+  })
+})

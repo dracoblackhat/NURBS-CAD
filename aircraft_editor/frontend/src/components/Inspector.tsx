@@ -5,10 +5,12 @@
 import { useRef, useState } from 'react'
 import { socketNames } from '../geometry/profiles'
 import { AERO_PATCH_TYPES, RCS_MATERIALS, airfoil } from '../ir/types'
-import type { AeroPatchType, AirfoilSpec, AttachmentPartComponent, BlueprintReference, FuselageComponent, KeepInVolume, LiftingSurfaceComponent, RcsMaterial, StationLoop, SurfaceZoneRule, Transform3D, Vec2, RealDimension } from '../ir/types'
+import type { AeroPatchType, AirfoilSpec, AttachmentPartComponent, BlueprintReference, FuselageComponent, KeepInVolume, LiftingSurfaceComponent, RcsMaterial, StationLoop, SurfaceZoneRule, Transform3D, Vec2, RealDimension, Component, TracePath } from '../ir/types'
 import { uid } from '../ir/types'
 import { SECTION_SHAPES, applySectionShape, fuselageSize, stretchFuselage, bakeFreeform, ensureVertices, fuselageOf, insertStation, insertWingStation, liftingOf, resetToAnalytic, setRingResolution } from '../state/edits'
-import { findComponent, postJson, upload, useEditor } from '../state/store'
+import { allIds, findComponent, pickTool, postJson, upload, useEditor } from '../state/store'
+import { bounds, fuselageFromTraces, liftingFromTrace, pathLength, polygonArea } from '../geometry/trace'
+import { finishTrace, fmtLen } from './TraceLayer'
 import { Btn, Chk, Num, Row, Section, Sel, Txt, Vec3Field } from './fields'
 import { AERO_COLORS, RCS_COLORS, calibrateBlueprint, scaleBlueprintFromSize } from './Viewport'
 
@@ -846,6 +848,108 @@ function FaceCard() {
   )
 }
 
+const TRACE_AXES: Record<TracePath['view'], [string, string]> = { top: ['x', 'y'], side: ['x', 'z'], front: ['y', 'z'] }
+
+/** Outline being traced: running numbers and how to finish. */
+function TracingPanel() {
+  const tracing = useEditor((s) => s.tracing)
+  const setEditor = useEditor((s) => s.set)
+  const flat = useEditor((s) => s.viewKind)
+  const n = tracing?.points.length ?? 0
+  return (
+    <Section title="Trace outline">
+      <div className="text-[11px] leading-snug text-slate-300">
+        {flat === 'iso' ? 'Pick the Top, Side or Front view, then click around the outline on the blueprint.' : n === 0 ? `Click the first point of the outline in the ${flat} view.` : `${n} point${n === 1 ? '' : 's'}, ${fmtLen(pathLength(tracing!.points, false))} so far.`}
+      </div>
+      {n >= 2 && (
+        <div className="mt-2 flex flex-wrap gap-2">
+          <Btn active disabled={n < 3} onClick={() => finishTrace(true)}>Close outline</Btn>
+          <Btn onClick={() => finishTrace(false)} title="Keep it as an open line, for measuring only">Keep as open line</Btn>
+          <Btn tone="danger" onClick={() => setEditor('tracing', null)}>Discard</Btn>
+        </div>
+      )}
+      <div className="mt-2 text-[10px] leading-snug text-slate-500">Click the first point again, double-click or press Enter to close. Hold Shift for a segment exactly along an axis. Backspace steps back one point. Scale and align the blueprint first, so the distances are real.</div>
+    </Section>
+  )
+}
+
+function TracePanel({ t }: { t: TracePath }) {
+  const mutate = useEditor((s) => s.mutate)
+  const select = useEditor((s) => s.select)
+  const ir = useEditor((s) => s.ir)!
+  const up = (label: string, fn: (d: TracePath) => void) => mutate(label, (d) => fn(d.traces.find((x) => x.id === t.id)!))
+  const [au, av] = TRACE_AXES[t.view]
+  const b = bounds(t.points)
+  // the outline of the other view that covers the same stretch of the body, if one was traced
+  const partner = t.view === 'front' ? null : ir.traces.find((o) => o.closed && o.view === (t.view === 'top' ? 'side' : 'top') && Math.min(bounds(o.points).u1, b.u1) - Math.max(bounds(o.points).u0, b.u0) > 0.5 * (b.u1 - b.u0)) ?? null
+  const [note, setNote] = useState<string | null>(null)
+  const add = (label: string, make: (id: string) => Component | null) => {
+    let made: string | null = null
+    mutate(label, (d) => {
+      const c = make(uid(label.includes('wing') ? 'wing' : label.includes('fin') ? 'fin' : 'body', allIds(d)))
+      if (!c) return
+      d.components.push(c)
+      made = c.id
+    })
+    if (made) {
+      select({ componentId: made })
+      pickTool('station')
+    } else setNote('This outline is too small or too thin to build from.')
+  }
+  return (
+    <Section title="Traced outline">
+      <Row label="Name">
+        <Txt value={t.name} onChange={(v) => up('Rename outline', (d) => void (d.name = v))} />
+      </Row>
+      <Row label="View">
+        <span className="text-[11px] capitalize text-slate-300">{t.view} · {t.closed ? 'closed outline' : 'open line'} · {t.points.length} points</span>
+      </Row>
+      <Row label={t.closed ? 'Perimeter' : 'Length'}>
+        <span className="text-[11px] tabular-nums text-slate-100">{fmtLen(pathLength(t.points, t.closed))}</span>
+      </Row>
+      {t.closed && (
+        <Row label="Area">
+          <span className="text-[11px] tabular-nums text-slate-100">{polygonArea(t.points).toFixed(3)} m²</span>
+        </Row>
+      )}
+      <Row label="Extent" title="Overall size of the outline along the two axes of its view">
+        <span className="text-[11px] tabular-nums text-slate-100">{au} {fmtLen(b.u1 - b.u0)} · {av} {fmtLen(b.v1 - b.v0)}</span>
+      </Row>
+      {t.closed && t.view !== 'front' && (
+        <div className="mt-2 rounded bg-sky-500/10 p-2 ring-1 ring-sky-500/40">
+          <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-sky-200">Build from this outline</div>
+          <div className="flex flex-wrap gap-2">
+            <Btn active onClick={() => add('Body from outline', (id) => fuselageFromTraces(id, t.view === 'top' ? t : partner, t.view === 'side' ? t : partner))}>Make body</Btn>
+            <Btn onClick={() => add(t.view === 'top' ? 'Make wing from outline' : 'Make fin from outline', (id) => liftingFromTrace(id, t))}>{t.view === 'top' ? 'Make wing' : 'Make fin'}</Btn>
+          </div>
+          <div className="mt-1 text-[10px] leading-snug text-slate-400">
+            {t.view === 'top' ? 'Body: this outline sets each ring\'s width and centre line. ' : 'Body: this outline sets each ring\'s height and vertical position. '}
+            {partner ? `"${partner.name}" from the ${partner.view} view sets the ${t.view === 'top' ? 'heights' : 'widths'}.` : `No ${t.view === 'top' ? 'side' : 'top'} outline covers it yet, so the body is round; trace that view too for the real ${t.view === 'top' ? 'heights' : 'widths'}.`}
+            {t.view === 'top' ? ' Wing: the starboard half (y above 0) becomes a mirrored wing with a station at every kink.' : ' Fin: an upright surface with a station at every kink.'}
+          </div>
+          {note && <div className="mt-1 text-[11px] text-amber-200">{note}</div>}
+        </div>
+      )}
+      {t.view === 'front' && <div className="mt-2 text-[10px] leading-snug text-slate-500">Front outlines are for measuring and checking widths and heights. Bodies are built from the top and side outlines.</div>}
+      <div className="mt-2 flex gap-2">
+        {!t.closed && t.points.length >= 3 && <Btn onClick={() => up('Close outline', (d) => void (d.closed = true))}>Close</Btn>}
+        <Btn tone="danger" onClick={() => { mutate('Delete outline', (d) => void (d.traces = d.traces.filter((x) => x.id !== t.id))); select({}) }}>Delete</Btn>
+      </div>
+      <div className="mt-2 text-[10px] font-semibold uppercase tracking-wider text-slate-500">Points ({au}, {av}) in metres</div>
+      <div className="mt-1 max-h-56 overflow-y-auto">
+        {t.points.map((p, i) => (
+          <div key={i} className="mb-0.5 flex items-center gap-1">
+            <span className="w-5 text-right text-[10px] text-slate-500">{i + 1}</span>
+            <Num value={p[0]} step={0.01} digits={4} onChange={(v) => up('Edit outline point', (d) => void (d.points[i] = [v, d.points[i][1]]))} />
+            <Num value={p[1]} step={0.01} digits={4} onChange={(v) => up('Edit outline point', (d) => void (d.points[i] = [d.points[i][0], v]))} />
+          </div>
+        ))}
+      </div>
+      <div className="mt-1 text-[10px] leading-snug text-slate-500">Drag the yellow dots to adjust. Alt-click a dot removes it.</div>
+    </Section>
+  )
+}
+
 export function Inspector() {
   const ir = useEditor((s) => s.ir)
   const sel = useEditor((s) => s.selection)
@@ -858,11 +962,13 @@ export function Inspector() {
   const keep = ir.keep_ins.find((k) => k.id === sel.keepInId)
   const rule = ir.zone_rules.find((r) => r.rule_id === sel.ruleId)
   const bp = ir.blueprints.find((b) => b.id === sel.blueprintId)
+  const trace = (ir.traces ?? []).find((t) => t.id === sel.traceId)
+  const tool = useEditor((s) => s.tool)
   return (
     <div className={`scroll-thin flex h-full ${uiMode === 'cad' ? 'w-[468px]' : 'w-[348px]'} shrink-0 flex-col overflow-y-auto border-l border-slate-800 bg-[#0f1620]`}>
       <div className="border-b border-slate-800 px-3 py-2">
         <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">{uiMode === 'sculpt' ? 'Freeform sculpt' : 'Parametric CAD'} · inspector</div>
-        <div className="truncate text-[13px] font-semibold text-slate-100">{comp?.name ?? keep?.name ?? (rule ? rule.label || rule.rule_id : bp ? `${bp.view} blueprint` : ir.name)}</div>
+        <div className="truncate text-[13px] font-semibold text-slate-100">{comp?.name ?? keep?.name ?? (rule ? rule.label || rule.rule_id : bp ? `${bp.view} blueprint` : trace ? trace.name : ir.name)}</div>
       </div>
       <FaceCard />
       {comp?.kind === 'fuselage' && <FuselagePanel c={comp} />}
@@ -871,7 +977,9 @@ export function Inspector() {
       {keep && <KeepInPanel k={keep} />}
       {rule && <RulePanel r={rule} />}
       {bp && <BlueprintPanel b={bp} />}
-      {!comp && !keep && !rule && !bp && (
+      {tool === 'trace' && !trace && <TracingPanel />}
+      {trace && <TracePanel key={trace.id} t={trace} />}
+      {!comp && !keep && !rule && !bp && !trace && tool !== 'trace' && (
         <Section title="Design">
           <Row label="Name">
             <Txt value={ir.name} onChange={(v) => mutate('Rename design', (d) => void (d.name = v))} />
