@@ -65,6 +65,8 @@ export interface EditorState {
   paint: PaintState
   /** two clicked points on a blueprint; with noseTail (real length, m) or span (real span, m) the second click aligns at once; datum takes one click */
   calibrating: { blueprintId: string; points: [number, number, number][]; noseTail?: number; span?: number; datum?: boolean } | null
+  /** the Trace dialog: closed (null), its overview of the three views (view null), or one view open */
+  traceDialog: { view: 'top' | 'side' | 'front' | null } | null
   /** outline being traced point by point (Trace tool); it joins the design when finished */
   tracing: { view: 'top' | 'side' | 'front'; points: [number, number][] } | null
   /** cutting one view out of a multi-view sheet: two clicks on opposite corners */
@@ -202,6 +204,7 @@ export const useEditor = create<EditorState>((set, get) => ({
   calibrating: null,
   cropping: null,
   tracing: null,
+  traceDialog: null,
   ringMenu: null,
   addingRing: null,
   viewKind: 'iso',

@@ -10,6 +10,55 @@ import type { FuselageComponent, LiftingSurfaceComponent, TracePath, Vec2, Vec3 
 export const traceToWorld = (view: TracePath['view'], [u, v]: Vec2): Vec3 => (view === 'top' ? [u, v, 0] : view === 'side' ? [u, 0, v] : [0, u, v])
 export const worldToTrace = (view: TracePath['view'], p: Vec3): Vec2 => (view === 'top' ? [p[0], p[1]] : view === 'side' ? [p[0], p[2]] : [p[1], p[2]])
 
+/** Mirror image of an outline point across the view's axis of symmetry. */
+export const mirrorPoint = (view: TracePath['view'], [u, v]: Vec2): Vec2 => (view === 'front' ? [-u, v] : [u, -v])
+
+/**
+ * The whole outline of a trace as a closed polygon. A mirrored trace stores one half; the other
+ * half is added here, leaving out the mirror twins of points that sit on the axis itself.
+ */
+export function fullOutline(t: Pick<TracePath, 'view' | 'points' | 'mirror'>): Vec2[] {
+  if (!t.mirror) return t.points
+  const onAxis = (p: Vec2) => Math.abs(t.view === 'front' ? p[0] : p[1]) < 1e-9
+  const back = t.points.filter((p) => !onAxis(p)).map((p) => mirrorPoint(t.view, p)).reverse()
+  return [...t.points, ...back]
+}
+
+/**
+ * Cross-section shape from a front outline: for each of the n ring vertices (index k at angle
+ * 2 pi k / n from +Z toward +Y) the outline point on that ray from the outline's centre, as a
+ * fraction of the outline's half width and half height. A station then scales it to its own size.
+ */
+export function sectionFromOutline(pts: Vec2[], n: number): Vec2[] | null {
+  if (pts.length < 3) return null
+  const b = bounds(pts)
+  const cu = (b.u0 + b.u1) / 2, cv = (b.v0 + b.v1) / 2, hw = (b.u1 - b.u0) / 2, hh = (b.v1 - b.v0) / 2
+  if (!(hw > 1e-6) || !(hh > 1e-6)) return null
+  const out: Vec2[] = []
+  for (let k = 0; k < n; k++) {
+    const a = (2 * Math.PI * k) / n, du = Math.sin(a), dv = Math.cos(a)
+    let far = 0
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i], q = pts[(i + 1) % pts.length]
+      const ex = q[0] - p[0], ey = q[1] - p[1], den = du * ey - dv * ex
+      if (Math.abs(den) < 1e-12) continue
+      const t = ((p[0] - cu) * ey - (p[1] - cv) * ex) / den, w = ((p[0] - cu) * dv - (p[1] - cv) * du) / den
+      if (t > 0 && w >= -1e-9 && w <= 1 + 1e-9) far = Math.max(far, t)
+    }
+    out.push([(far * du) / hw, (far * dv) / hh])
+  }
+  return out
+}
+
+/** Give every ring of a body the traced cross-section shape, scaled to that ring's width and height. */
+export function applyTracedSection(comp: FuselageComponent, shape: Vec2[]) {
+  for (const st of comp.stations) {
+    const w = st.superellipse?.width ?? 1, h = st.superellipse?.height ?? 1
+    st.profile_mode = 'freeform'
+    st.vertices = shape.map(([y, z], k) => ({ index: k, y: (y * w) / 2, z: (z * h) / 2, crease: 'smooth' as const, locked: false }))
+  }
+}
+
 export function segmentLengths(pts: Vec2[], closed: boolean): number[] {
   const out: number[] = []
   for (let i = 0; i + 1 < pts.length; i++) out.push(Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]))
@@ -70,7 +119,8 @@ function cutPositions(values: number[], a: number, b: number, maxGap: number, mi
  * A body from a top and/or side outline. One outline alone gives a round body (height = width).
  * The body is placed at the outline's forward end; stations are measured from there.
  */
-export function fuselageFromTraces(id: string, top: TracePath | null, side: TracePath | null): FuselageComponent | null {
+export function fuselageFromTraces(id: string, topTrace: TracePath | null, sideTrace: TracePath | null): FuselageComponent | null {
+  const top = topTrace && { ...topTrace, points: fullOutline(topTrace) }, side = sideTrace && { ...sideTrace, points: fullOutline(sideTrace) }
   const main = top ?? side
   if (!main || main.points.length < 3) return null
   const bt = top ? bounds(top.points) : null, bs = side ? bounds(side.points) : null
@@ -118,7 +168,8 @@ export function fuselageFromTraces(id: string, top: TracePath | null, side: Trac
  * A lifting surface from a planform outline. From a top outline: a wing, mirrored about y = 0,
  * using the outline's starboard side (y >= 0). From a side outline: an upright fin.
  */
-export function liftingFromTrace(id: string, t: TracePath): LiftingSurfaceComponent | null {
+export function liftingFromTrace(id: string, trace: TracePath): LiftingSurfaceComponent | null {
+  const t = { ...trace, points: fullOutline(trace) }
   if (t.view === 'front' || t.points.length < 3) return null
   const b = bounds(t.points)
   const fin = t.view === 'side'

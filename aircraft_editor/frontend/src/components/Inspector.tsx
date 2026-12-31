@@ -9,7 +9,7 @@ import type { AeroPatchType, AirfoilSpec, AttachmentPartComponent, BlueprintRefe
 import { uid } from '../ir/types'
 import { SECTION_SHAPES, applySectionShape, fuselageSize, stretchFuselage, bakeFreeform, ensureVertices, fuselageOf, insertStation, insertWingStation, liftingOf, resetToAnalytic, setRingResolution } from '../state/edits'
 import { allIds, findComponent, pickTool, postJson, upload, useEditor } from '../state/store'
-import { bounds, fuselageFromTraces, liftingFromTrace, pathLength, polygonArea } from '../geometry/trace'
+import { bounds, fullOutline, fuselageFromTraces, liftingFromTrace, pathLength, polygonArea } from '../geometry/trace'
 import { finishTrace, fmtLen } from './TraceLayer'
 import { Btn, Chk, Num, Row, Section, Sel, Txt, Vec3Field } from './fields'
 import { AERO_COLORS, RCS_COLORS, calibrateBlueprint, scaleBlueprintFromSize } from './Viewport'
@@ -879,9 +879,10 @@ function TracePanel({ t }: { t: TracePath }) {
   const ir = useEditor((s) => s.ir)!
   const up = (label: string, fn: (d: TracePath) => void) => mutate(label, (d) => fn(d.traces.find((x) => x.id === t.id)!))
   const [au, av] = TRACE_AXES[t.view]
-  const b = bounds(t.points)
+  const full = fullOutline(t)
+  const b = bounds(full)
   // the outline of the other view that covers the same stretch of the body, if one was traced
-  const partner = t.view === 'front' ? null : ir.traces.find((o) => o.closed && o.view === (t.view === 'top' ? 'side' : 'top') && Math.min(bounds(o.points).u1, b.u1) - Math.max(bounds(o.points).u0, b.u0) > 0.5 * (b.u1 - b.u0)) ?? null
+  const partner = t.view === 'front' ? null : ir.traces.find((o) => o.closed && o.view === (t.view === 'top' ? 'side' : 'top') && Math.min(bounds(fullOutline(o)).u1, b.u1) - Math.max(bounds(fullOutline(o)).u0, b.u0) > 0.5 * (b.u1 - b.u0)) ?? null
   const [note, setNote] = useState<string | null>(null)
   const add = (label: string, make: (id: string) => Component | null) => {
     let made: string | null = null
@@ -902,14 +903,14 @@ function TracePanel({ t }: { t: TracePath }) {
         <Txt value={t.name} onChange={(v) => up('Rename outline', (d) => void (d.name = v))} />
       </Row>
       <Row label="View">
-        <span className="text-[11px] capitalize text-slate-300">{t.view} · {t.closed ? 'closed outline' : 'open line'} · {t.points.length} points</span>
+        <span className="text-[11px] capitalize text-slate-300">{t.view} · {t.closed ? 'closed outline' : 'open line'} · {t.points.length} points{t.mirror ? ' · mirrored' : ''}</span>
       </Row>
       <Row label={t.closed ? 'Perimeter' : 'Length'}>
-        <span className="text-[11px] tabular-nums text-slate-100">{fmtLen(pathLength(t.points, t.closed))}</span>
+        <span className="text-[11px] tabular-nums text-slate-100">{fmtLen(pathLength(full, t.closed))}</span>
       </Row>
       {t.closed && (
         <Row label="Area">
-          <span className="text-[11px] tabular-nums text-slate-100">{polygonArea(t.points).toFixed(3)} m²</span>
+          <span className="text-[11px] tabular-nums text-slate-100">{polygonArea(full).toFixed(3)} m²</span>
         </Row>
       )}
       <Row label="Extent" title="Overall size of the outline along the two axes of its view">

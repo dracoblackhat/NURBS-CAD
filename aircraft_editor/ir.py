@@ -368,6 +368,10 @@ class TracePath(_Base):
     view: Literal["top", "side", "front"]
     points: List[Vec2] = Field(default_factory=list)
     closed: bool = False
+    # the points are one half; the other half is their mirror image across the view's axis of
+    # symmetry (top and side: the body axis, v = 0; front: the vertical axis, u = 0)
+    mirror: bool = False
+    role: Optional[Literal["body", "wing", "fin", "section"]] = None  # what the outline describes
     visible: bool = True
 
 

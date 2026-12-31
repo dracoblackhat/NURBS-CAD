@@ -7,7 +7,7 @@ import { useFrame, useThree, type ThreeEvent } from '@react-three/fiber'
 import * as THREE from 'three'
 import { uid } from '../ir/types'
 import type { TracePath, Vec2, Vec3 } from '../ir/types'
-import { segmentLengths, traceToWorld, worldToTrace } from '../geometry/trace'
+import { fullOutline, segmentLengths, traceToWorld, worldToTrace } from '../geometry/trace'
 import { allIds, useEditor } from '../state/store'
 import { handleClock } from './Viewport'
 
@@ -25,7 +25,7 @@ export function finishTrace(closed: boolean) {
   const id = uid(`${d.view}_outline`, allIds(st.ir))
   const isClosed = closed && d.points.length >= 3
   st.mutate(isClosed ? 'Trace outline' : 'Trace line', (ir) => {
-    ir.traces = [...(ir.traces ?? []), { id, name: `${d.view[0].toUpperCase()}${d.view.slice(1)} outline ${(ir.traces ?? []).filter((t) => t.view === d.view).length + 1}`, view: d.view, points: d.points, closed: isClosed, visible: true }]
+    ir.traces = [...(ir.traces ?? []), { id, name: `${d.view[0].toUpperCase()}${d.view.slice(1)} outline ${(ir.traces ?? []).filter((t) => t.view === d.view).length + 1}`, view: d.view, points: d.points, closed: isClosed, mirror: false, role: null, visible: true }]
   })
   useEditor.getState().select({ traceId: id })
 }
@@ -108,14 +108,15 @@ const mid = (a: Vec3, b: Vec3): Vec3 => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (
 function Outline({ t, selected, editable }: { t: TracePath; selected: boolean; editable: boolean }) {
   // dots can be dragged where the outline is seen face-on (its own flat view, or the 3D view)
   const faceOn = useEditor((s) => s.viewKind === t.view || s.viewKind === 'iso')
-  const pts = useMemo(() => t.points.map((p) => traceToWorld(t.view, p)), [t.points, t.view])
-  const lens = useMemo(() => segmentLengths(t.points, t.closed), [t.points, t.closed])
+  const full = useMemo(() => fullOutline(t), [t.points, t.view, t.mirror])
+  const pts = useMemo(() => full.map((p) => traceToWorld(t.view, p)), [full, t.view])
+  const lens = useMemo(() => segmentLengths(full, t.closed), [full, t.closed])
   if (!t.visible || pts.length < 2) return null
   return (
     <>
       <Line pts={pts} color={selected ? '#ffd23f' : '#22d3ee'} closed={t.closed} />
       {selected && faceOn && lens.map((l, i) => <Label key={i} at={mid(pts[i], pts[(i + 1) % pts.length])} text={fmtLen(l)} />)}
-      {selected && editable && faceOn && pts.map((p, i) => <Dot key={i} at={p} color="#ffd23f" onDown={(e) => dragPoint(e, t, i)} />)}
+      {selected && editable && faceOn && pts.slice(0, t.points.length).map((p, i) => <Dot key={i} at={p} color="#ffd23f" onDown={(e) => dragPoint(e, t, i)} />)}
     </>
   )
 }

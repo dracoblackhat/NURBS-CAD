@@ -4,6 +4,7 @@ import { Inspector } from './components/Inspector'
 import { LeftPanel } from './components/LeftPanel'
 import { TopBar } from './components/TopBar'
 import { finishTrace } from './components/TraceLayer'
+import { TraceDialog } from './components/TraceDialog'
 import { AERO_COLORS, RCS_COLORS, Viewport, useHoveredFace, view } from './components/Viewport'
 import { addConePoint, fuselageOf, isPointRing, joinRing, removeEntity, ringEnd, separateRing } from './state/edits'
 import { scheduleRingMenu } from './components/Handles'
@@ -102,8 +103,12 @@ function useShortcuts() {
         e.preventDefault()
         st.redo()
       } else if (mod) return
-      else if (TOOL_KEYS[k]) {
-        pickTool(TOOL_KEYS[k])
+      else if (st.traceDialog) {
+        // the Trace dialog has its own keys; Escape on its overview closes it
+        if (k === 'escape' && !st.traceDialog.view) st.set('traceDialog', null)
+      } else if (TOOL_KEYS[k]) {
+        if (TOOL_KEYS[k] === 'trace') st.set('traceDialog', { view: null })
+        else pickTool(TOOL_KEYS[k])
       } else if (k === 'tab') {
         e.preventDefault()
         st.set('uiMode', st.uiMode === 'sculpt' ? 'cad' : 'sculpt')
@@ -281,7 +286,8 @@ export function App() {
       </div>
     )
   return (
-    <div className="flex h-full flex-col">
+    <div className="relative flex h-full flex-col">
+      <TraceDialog />
       <TopBar />
       <div className="flex min-h-0 flex-1">
         <LeftPanel />

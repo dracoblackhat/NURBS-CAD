@@ -78,6 +78,19 @@ centre line. The red box on the image shows what was measured. A sheet with seve
 split with *Cut out top / side / front*: two clicks box a view and it becomes its own layer. Top, Side and Front are
 orthographic views, so a calibrated drawing and the model agree across the whole picture.
 
+### Trace dialog
+
+Trace Outline (key 6) opens a dialog with the Top, Side and Front views. Opening a view shows its
+image on a Cartesian plane, placed automatically: the drawing's ink extent is measured, a nose-up
+drawing is laid along X, the scale comes from the real length (span for the front view), the nose
+goes to the origin and the centre line onto the axis. *Cut out this view* crops one view from a
+multi-view sheet; *Flip nose/tail*, *Turn 90°*, *Click nose, then tail* and *Set origin* correct a
+wrong guess. The outline is clicked on one side of the axis and mirrored to the other (`mirror` on
+the trace; switch it off for an unsymmetric side profile). *Build 3D model* combines the views:
+widths from the top outline, heights from the side outline, and a section shape that is round,
+diamond, rounded box, chined lens, flat bottom, or the traced front outline. The same placement
+is stored on the blueprint, so the 3D views show the drawings aligned with the body.
+
 ### Tracing outlines
 
 The Trace Outline tool (key 6) works in the flat Top, Side and Front views: click point by point

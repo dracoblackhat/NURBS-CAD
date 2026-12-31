@@ -172,7 +172,7 @@ import { fuselageFromTraces, liftingFromTrace, pathLength, polygonArea, sliceAt 
 import type { TracePath } from '../ir/types'
 
 describe('traced outlines', () => {
-  const trace = (view: TracePath['view'], points: [number, number][]): TracePath => ({ id: 't', name: 't', view, points, closed: true, visible: true })
+  const trace = (view: TracePath['view'], points: [number, number][]): TracePath => ({ id: 't', name: 't', view, points, closed: true, mirror: false, role: null, visible: true })
   // a 10 m body: pointed nose at x = 2, 2 m wide from x = 5 to 10, blunt 1 m tail at x = 12
   const top = trace('top', [[2, 0], [5, 1], [10, 1], [12, 0.5], [12, -0.5], [10, -1], [5, -1]])
   const side = trace('side', [[2, 0.2], [5, 0.9], [12, 0.6], [12, 0], [5, -0.3]])
@@ -223,5 +223,32 @@ describe('traced outlines', () => {
     expect(fin.body_role).toBe('vertical_tail')
     expect(fin.root_transform.translation[0]).toBeCloseTo(10, 6)
     expect(fin.stations[fin.stations.length - 1].span_offset).toBeCloseTo(2)
+  })
+})
+
+import { fullOutline, sectionFromOutline } from './trace'
+
+describe('mirrored outlines', () => {
+  it('adds the mirrored half without doubling the points on the axis', () => {
+    const top = fullOutline({ view: 'top', mirror: true, points: [[0, 0], [3, 0.9], [9, 0.9], [14, 0]] })
+    expect(top).toEqual([[0, 0], [3, 0.9], [9, 0.9], [14, 0], [9, -0.9], [3, -0.9]])
+    const front = fullOutline({ view: 'front', mirror: true, points: [[0, 0.6], [0.9, 0], [0, -0.6]] })
+    expect(front).toEqual([[0, 0.6], [0.9, 0], [0, -0.6], [-0.9, 0]])
+    expect(fullOutline({ view: 'side', mirror: false, points: [[0, 0], [1, 1], [2, 0]] })).toHaveLength(3)
+  })
+
+  it('turns a front outline into a ring shape and a body with that section', () => {
+    const diamond = fullOutline({ view: 'front', mirror: true, points: [[0, 0.6], [0.9, 0], [0, -0.6]] })
+    const sec = sectionFromOutline(diamond, 32)!
+    expect(sec).toHaveLength(32)
+    expect(sec[0][0]).toBeCloseTo(0); expect(sec[0][1]).toBeCloseTo(1) // top
+    expect(sec[8][0]).toBeCloseTo(1); expect(sec[8][1]).toBeCloseTo(0) // starboard
+    expect(sec[16][1]).toBeCloseTo(-1) // bottom
+    // half way between top and side a diamond sits on its straight facet: |y| + |z| = 1
+    expect(Math.abs(sec[4][0]) + Math.abs(sec[4][1])).toBeCloseTo(1, 6)
+    const body = fuselageFromTraces('b', { id: 't', name: 't', view: 'top', points: [[0, 0], [3, 0.9], [9, 0.9], [14, 0]], closed: true, mirror: true, role: 'body', visible: true }, null)!
+    expect(body.symmetry_y).toBe(true)
+    expect(Math.max(...body.stations.map((s) => s.superellipse!.width))).toBeCloseTo(1.8, 6)
+    expect(body.stations[body.stations.length - 1].x).toBeCloseTo(14, 6)
   })
 })

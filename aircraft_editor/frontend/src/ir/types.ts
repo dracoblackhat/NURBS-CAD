@@ -230,6 +230,9 @@ export interface TracePath {
   view: 'top' | 'side' | 'front'
   points: Vec2[]
   closed: boolean
+  /** the points are one half; the other half is their mirror image (top, side: across v = 0; front: across u = 0) */
+  mirror: boolean
+  role: 'body' | 'wing' | 'fin' | 'section' | null
   visible: boolean
 }
 
