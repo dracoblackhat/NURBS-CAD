@@ -289,6 +289,24 @@ async def measure_blueprint(req: MeasureRequest):
         raise HTTPException(422, str(exc))
 
 
+def _close(a, b) -> bool:
+    """Equal, with floats compared to 1e-6 relative: a STEP round trip moves the last digits."""
+    if isinstance(a, float) or isinstance(b, float):
+        try:
+            return abs(a - b) <= 1e-6 * max(1.0, abs(a), abs(b))
+        except TypeError:
+            return False
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(_close(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_close(a[k], b[k]) for k in a)
+    return a == b
+
+
+def _same_faces(a, b) -> bool:
+    return _close(a, b)
+
+
 class CropRequest(BaseModel):
     image_url: str
     box: Tuple[int, int, int, int]  # x0, y0, x1, y1 in image pixels, inclusive
@@ -400,7 +418,7 @@ class _Session:
                         shape = canonicalize(b.compiled.shape, b.step_path)
                         b2 = se.Build(ir, b.compiled, shape, b.step_path, resolve(shape, b.compiled))
                         s2 = se.summary(b2)
-                        same = s2["faces"] == summ["faces"]
+                        same = _same_faces(s2["faces"], summ["faces"])
                         return s2, (b"" if same else se.glb_bytes(b2))
 
                 s2, glb2 = await asyncio.to_thread(stage2)

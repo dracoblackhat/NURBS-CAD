@@ -373,6 +373,43 @@ def _strip_name(k0: int, k1: int, n: int) -> str:
     return f"strip:{k0}-{k1 if k1 > k0 else k1 + n}"
 
 
+_FAIR_STEPS = 3  # shape-preserving rings added inside every span between two stations
+
+
+def _fair_sections(comp: FuselageComponent, sections: list, loops: list, splits: Sequence[int]) -> list:
+    """Add rings between the stations so that a sculpted ring only changes the skin next to it.
+
+    A smooth loft through a handful of rings is a global spline: pulling one ring out makes the
+    skin dip or bulge the other way spans away, tail and nose included. Each ring vertex is
+    therefore carried along the body by a monotone cubic (PCHIP), which never overshoots its
+    stations and only reacts to the neighbouring ones; the loft then runs through the stations
+    and these in-between rings. The stations themselves are met exactly.
+    """
+    from scipy.interpolate import PchipInterpolator
+
+    xs = np.array([st.x for st in comp.stations], dtype=float)
+    if np.any(np.diff(xs) <= 1e-9):
+        return sections
+    n = comp.n_vertices_per_ring
+    track = PchipInterpolator(xs, np.stack(loops), axis=0)
+    flags = [pf.station_loop(st, n, comp.symmetry_y)[1] for st in comp.stations]
+    point = [isinstance(sec, tuple) for sec in sections]
+    out = []
+    for i, sec in enumerate(sections):
+        out.append(sec)
+        if i == len(sections) - 1:
+            break
+        # a chine runs on where both ends of the span have it (or the other end is a tip)
+        sharp = flags[i + 1] if point[i] else flags[i] if point[i + 1] else flags[i] & flags[i + 1]
+        for t in np.arange(1, _FAIR_STEPS + 1) / (_FAIR_STEPS + 1):
+            x = xs[i] + t * (xs[i + 1] - xs[i])
+            pts = track(x)
+            if pf.is_degenerate(pts):
+                continue
+            out.append(station_wire(np.column_stack([np.full(n, x), pts]), sharp, splits)[0])
+    return out
+
+
 def _build_fuselage(comp: FuselageComponent, rules: Sequence[SurfaceZoneRule]) -> List[Body]:
     n = comp.n_vertices_per_ring
     splits = pf.fuselage_split_indices(comp)
@@ -392,6 +429,8 @@ def _build_fuselage(comp: FuselageComponent, rules: Sequence[SurfaceZoneRule]) -
             first_edges = edges
     if sum(1 for s in sections if not isinstance(s, tuple)) < 1 or len(sections) < 2:
         raise CompileError("a fuselage needs at least one non-degenerate station")
+    if comp.loft_continuity != "C0" and len(sections) >= 3:
+        sections = _fair_sections(comp, sections, loops, splits)
     ts = _thru_sections(sections, ruled=comp.loft_continuity == "C0", continuity=comp.loft_continuity)
     solid = _as_solid(ts.Shape(), comp.id)
     base = FaceOrigin(component_id=comp.id, body_role=comp.body_role, body_id=comp.id)

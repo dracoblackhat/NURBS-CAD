@@ -582,3 +582,32 @@ def test_blueprint_scale_from_real_dimension(client):
     b = load_ir({**json.loads(default_ir().model_dump_json()), "blueprints": [dict(
         id="bp", view="top", rotation_deg=90, measured_box=box, real_dimension="length", real_length_m=15.03)]}).blueprints[0]
     assert b.rotation_deg == 90 and b.real_length_m == 15.03
+
+
+def test_ring_pull_stays_local():
+    """Pulling one ring out must not move the skin spans away (no loft ripple at nose or tail)."""
+    from aircraft_editor import ocp_compiler as oc
+    from aircraft_editor import profiles as pf
+    from aircraft_editor.glb import tessellate
+
+    def build(pull):
+        f = default_ir().components[0]
+        d = json.loads(f.model_dump_json())
+        n = f.n_vertices_per_ring
+        pts, _ = pf.station_loop(f.stations[3], n, f.symmetry_y)
+        k = 2
+        u = pts[k] / np.linalg.norm(pts[k])
+        offs = {k - 1: 0.5, k: 1.0, k + 1: 0.5}
+        d["stations"][3]["profile_mode"] = "hybrid"
+        d["stations"][3]["vertices"] = [dict(index=j, y=float(u[0] * pull * offs.get(j, 0)), z=float(u[1] * pull * offs.get(j, 0)))
+                                        for j in range(n)]
+        comp = type(f).model_validate(d)
+        v = np.vstack([m[0] for m in tessellate(oc._build_fuselage(comp, [])[0].shape, linear=0.003)])
+        xs = [0.5, 1.0, 2.5, 11.0, 12.5, 13.5]  # all more than one span away from the pulled ring at x = 6.2
+        return np.array([(v[np.abs(v[:, 0] - x) < 0.08][:, 1:] @ u).max() for x in xs]), \
+            (v[np.abs(v[:, 0] - 6.2) < 0.08][:, 1:] @ u).max()
+
+    far0, at0 = build(0.0)
+    far1, at1 = build(0.4)
+    assert at1 - at0 > 0.3  # the pull itself is there
+    assert np.abs(far1 - far0).max() < 0.02  # and the rest of the body did not ripple
