@@ -611,3 +611,19 @@ def test_ring_pull_stays_local():
     far1, at1 = build(0.4)
     assert at1 - at0 > 0.3  # the pull itself is there
     assert np.abs(far1 - far0).max() < 0.02  # and the rest of the body did not ripple
+
+
+def test_pointed_nose_loft_falls_back_to_a_micro_ring():
+    """A smooth traced section that differs slightly top to bottom made the loft to the nose point fail."""
+    import json
+    from pathlib import Path
+
+    from aircraft_editor.ir import AircraftDesignIR
+    from aircraft_editor.ocp_compiler import compile_ir, is_closed_solid
+
+    comp = json.loads((Path(__file__).parent / "data" / "traced_body_lopsided_section.json").read_text())
+    d = AircraftDesignIR().model_dump()
+    d["components"] = [comp]
+    c = compile_ir(AircraftDesignIR.model_validate(d), check_keep_in=False)
+    assert not c.errors
+    assert is_closed_solid(c.shape)

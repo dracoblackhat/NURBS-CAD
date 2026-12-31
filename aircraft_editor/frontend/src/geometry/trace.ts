@@ -50,12 +50,41 @@ export function sectionFromOutline(pts: Vec2[], n: number): Vec2[] | null {
   return out
 }
 
+/**
+ * Ring shape of a traced outline plus its hard corners. Where the outline turns by more than
+ * 30 degrees the nearest ring vertex is moved onto that corner and marked sharp, so a traced
+ * diamond keeps four hard chines; a ring spline run smoothly through such corners would round
+ * them off (and can make the exact loft fail).
+ */
+export function tracedSection(pts: Vec2[], n: number): { shape: Vec2[]; sharp: boolean[] } | null {
+  const shape = sectionFromOutline(pts, n)
+  if (!shape) return null
+  const b = bounds(pts)
+  const cu = (b.u0 + b.u1) / 2, cv = (b.v0 + b.v1) / 2, hw = (b.u1 - b.u0) / 2, hh = (b.v1 - b.v0) / 2
+  const sharp = shape.map(() => false)
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[(i + pts.length - 1) % pts.length], p = pts[i], c = pts[(i + 1) % pts.length]
+    const ux = p[0] - a[0], uy = p[1] - a[1], vx = c[0] - p[0], vy = c[1] - p[1]
+    const lu = Math.hypot(ux, uy), lv = Math.hypot(vx, vy)
+    if (lu < 1e-9 || lv < 1e-9) continue
+    const turn = Math.acos(Math.max(-1, Math.min(1, (ux * vx + uy * vy) / (lu * lv))))
+    if (turn < Math.PI / 6) continue
+    let ang = Math.atan2(p[0] - cu, p[1] - cv)
+    if (ang < 0) ang += 2 * Math.PI
+    const k = Math.round((ang / (2 * Math.PI)) * n) % n
+    if (sharp[k]) continue
+    shape[k] = [(p[0] - cu) / hw, (p[1] - cv) / hh]
+    sharp[k] = true
+  }
+  return { shape, sharp }
+}
+
 /** Give every ring of a body the traced cross-section shape, scaled to that ring's width and height. */
-export function applyTracedSection(comp: FuselageComponent, shape: Vec2[]) {
+export function applyTracedSection(comp: FuselageComponent, shape: Vec2[], sharp?: boolean[]) {
   for (const st of comp.stations) {
     const w = st.superellipse?.width ?? 1, h = st.superellipse?.height ?? 1
     st.profile_mode = 'freeform'
-    st.vertices = shape.map(([y, z], k) => ({ index: k, y: (y * w) / 2, z: (z * h) / 2, crease: 'smooth' as const, locked: false }))
+    st.vertices = shape.map(([y, z], k) => ({ index: k, y: (y * w) / 2, z: (z * h) / 2, crease: sharp?.[k] ? ('sharp' as const) : ('smooth' as const), locked: false }))
   }
 }
 

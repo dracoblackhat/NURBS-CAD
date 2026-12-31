@@ -433,7 +433,25 @@ def _build_fuselage(comp: FuselageComponent, rules: Sequence[SurfaceZoneRule]) -
         raise CompileError("a fuselage needs at least one non-degenerate station")
     if comp.loft_continuity != "C0" and len(sections) >= 3:
         sections = _fair_sections(comp, sections, loops, splits)
-    ts = _thru_sections(sections, ruled=comp.loft_continuity == "C0", continuity=comp.loft_continuity)
+    ruled = comp.loft_continuity == "C0"
+    try:
+        ts = _thru_sections(sections, ruled=ruled, continuity=comp.loft_continuity)
+    except CompileError:
+        # The smooth loft to a tip point can fail outright for some ring shapes (seen with a
+        # section that differs slightly top to bottom). A ring a thousandth the size of its
+        # neighbour, centred on the tip, stands in for the point; its flat is far below a millimetre.
+        if ruled or not any(isinstance(sec, tuple) for sec in sections):
+            raise
+        last = len(comp.stations) - 1
+        for i, j in ((0, 1), (last, last - 1)):
+            if not pf.is_degenerate(loops[i]) or pf.is_degenerate(loops[j]):
+                continue
+            c = loops[i].mean(axis=0)
+            pts = c + 1e-3 * (loops[j] - loops[j].mean(axis=0))
+            sharp = pf.station_loop(comp.stations[j], n, comp.symmetry_y)[1]
+            w = station_wire(np.column_stack([np.full(n, comp.stations[i].x), pts]), sharp, splits)[0]
+            sections[0 if i == 0 else -1] = w
+        ts = _thru_sections(sections, ruled=ruled, continuity=comp.loft_continuity)
     solid = _as_solid(ts.Shape(), comp.id)
     base = FaceOrigin(component_id=comp.id, body_role=comp.body_role, body_id=comp.id)
     x0, x1 = comp.stations[0].x, comp.stations[-1].x

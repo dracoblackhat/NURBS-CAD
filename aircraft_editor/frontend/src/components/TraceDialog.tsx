@@ -7,7 +7,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { newBlueprint, uid } from '../ir/types'
 import type { AircraftDesignIR, BlueprintReference, Component, TracePath, Vec2, Vec3 } from '../ir/types'
-import { applyTracedSection, bounds, fullOutline, fuselageFromTraces, liftingFromTrace, mirrorPoint, sectionFromOutline, segmentLengths, traceToWorld, worldToTrace } from '../geometry/trace'
+import { applyTracedSection, bounds, fullOutline, fuselageFromTraces, liftingFromTrace, mirrorPoint, tracedSection, segmentLengths, traceToWorld, worldToTrace } from '../geometry/trace'
 import { SECTION_SHAPES, applySectionShape, type SectionShape } from '../state/edits'
 import { allIds, pickTool, postJson, upload, useEditor } from '../state/store'
 import { Btn, Chk, Num, Sel } from './fields'
@@ -403,8 +403,8 @@ function buildFromTraces(shape: Shape): string {
       const body = put('Traced body', (id) => {
         const f = fuselageFromTraces(id, ok(top) ? top : null, ok(side) ? side : null)
         if (!f) return null
-        const sec = shape === 'traced' && ok(front) ? sectionFromOutline(fullOutline(front!), f.n_vertices_per_ring) : null
-        if (sec) applyTracedSection(f, sec)
+        const sec = shape === 'traced' && ok(front) ? tracedSection(fullOutline(front!), f.n_vertices_per_ring) : null
+        if (sec) applyTracedSection(f, sec.shape, sec.sharp)
         else applySectionShape(f, null, shape === 'traced' ? 'circle' : shape)
         return f
       })

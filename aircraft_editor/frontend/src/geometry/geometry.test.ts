@@ -226,7 +226,7 @@ describe('traced outlines', () => {
   })
 })
 
-import { fullOutline, sectionFromOutline } from './trace'
+import { fullOutline, sectionFromOutline, tracedSection } from './trace'
 
 describe('mirrored outlines', () => {
   it('adds the mirrored half without doubling the points on the axis', () => {
@@ -246,6 +246,13 @@ describe('mirrored outlines', () => {
     expect(sec[16][1]).toBeCloseTo(-1) // bottom
     // half way between top and side a diamond sits on its straight facet: |y| + |z| = 1
     expect(Math.abs(sec[4][0]) + Math.abs(sec[4][1])).toBeCloseTo(1, 6)
+    // a slightly lopsided diamond still gets its four corners as hard chines
+    const lop = tracedSection(fullOutline({ view: 'front', mirror: true, points: [[0, 0.601], [0.9, 0], [0, -0.597]] }), 32)!
+    expect(lop.sharp.map((f, k) => (f ? k : -1)).filter((k) => k >= 0)).toEqual([0, 8, 16, 24])
+    expect(lop.shape[8][0]).toBeCloseTo(1)
+    // a finely traced round outline stays smooth
+    const round = Array.from({ length: 24 }, (_, i) => [Math.sin((i * Math.PI) / 12), Math.cos((i * Math.PI) / 12)] as [number, number])
+    expect(tracedSection(round, 32)!.sharp.some(Boolean)).toBe(false)
     const body = fuselageFromTraces('b', { id: 't', name: 't', view: 'top', points: [[0, 0], [3, 0.9], [9, 0.9], [14, 0]], closed: true, mirror: true, role: 'body', visible: true }, null)!
     expect(body.symmetry_y).toBe(true)
     expect(Math.max(...body.stations.map((s) => s.superellipse!.width))).toBeCloseTo(1.8, 6)
