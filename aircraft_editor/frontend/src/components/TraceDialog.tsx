@@ -184,6 +184,8 @@ function ViewCanvas({ view, back }: { view: View; back: () => void }) {
     if (shift && last) q = Math.abs(q[0] - last[0]) >= Math.abs(q[1] - last[1]) ? [q[0], last[1]] : [last[0], q[1]]
     // near the mirror axis a point lands exactly on it, so the two halves join cleanly
     if (usesMirror && mirror && Math.abs(axisDist(q)) * cam.s < 7) q = view === 'front' ? [0, q[1]] : [q[0], 0]
+    // a cross-section's widest point sits on the horizontal axis
+    else if (view === 'front' && Math.abs(q[1]) * cam.s < 7) q = [q[0], 0]
     return q
   }
   const addPoint = (p: Vec2) => {
@@ -420,12 +422,14 @@ export function TraceDialog() {
   const open = useEditor((s) => s.traceDialog)
   const ir = useEditor((s) => s.ir)
   const setEditor = useEditor((s) => s.set)
-  const [shape, setShape] = useState<Shape>('circle')
+  const [picked, setShape] = useState<Shape | null>(null)
   const [note, setNote] = useState<string | null>(null)
   if (!open || !ir) return null
   const close = () => setEditor('traceDialog', null)
   const has = (v: View, r: Role) => { const t = traceOf(ir, v, r); return !!t && fullOutline(t).length >= 3 }
   const canBuild = has('top', 'body') || has('side', 'body')
+  // a traced front outline is used unless another shape is picked
+  const shape: Shape = picked ?? (has('front', 'section') ? 'traced' : 'circle')
   const shapes: Shape[] = [...SECTION_SHAPES.map((s) => s.id), 'traced']
   const labels = { ...Object.fromEntries(SECTION_SHAPES.map((s) => [s.id, s.label])), traced: 'Traced front outline' } as Record<Shape, string>
   return (
