@@ -7,7 +7,7 @@ import { useMemo, useRef, type ReactNode } from 'react'
 import * as THREE from 'three'
 import { stationLoop, transformMatrix, wingLayout, type Loop } from '../geometry/profiles'
 import type { FuselageComponent, LiftingSurfaceComponent, Vec3 } from '../ir/types'
-import { fuselageOf, liftingOf, moveStationX, movePlanformLE, movePlanformTE, moveVertex, setCrease, setStationEdge, stretchFuselage } from '../state/edits'
+import { fuselageOf, liftingOf, moveStationX, movePlanformLE, movePlanformTE, moveVertex, moveVertexGroup, setCrease, setStationEdge, stretchFuselage } from '../state/edits'
 import { useEditor } from '../state/store'
 import { Polyline, toMatrix4, handleClock } from './Viewport'
 
@@ -193,7 +193,7 @@ export function FuselageHandles({ comp }: { comp: FuselageComponent }) {
         const sharp = l.sharp[k] === 1
         const picked = isSel && sel.vertices.includes(k)
         const mirrorSide = comp.symmetry_y && k > n / 2
-        const color = stored?.locked ? '#7c8794' : picked ? '#ffffff' : sharp ? '#ff5d3c' : mirrorSide ? '#5b8fb0' : '#9be7ff'
+        const color = stored?.locked ? '#7c8794' : picked ? '#ffe14d' : sharp ? '#ff5d3c' : mirrorSide ? '#5b8fb0' : '#9be7ff'
         out.push(
           <Handle
             key={`v${st.station_id}_${k}`}
@@ -209,8 +209,12 @@ export function FuselageHandles({ comp }: { comp: FuselageComponent }) {
               move: (p) => {
                 if (tool !== 'vertex' || stored?.locked) return
                 const s = useEditor.getState()
-                if (s.selection.stationId !== st.station_id) s.select({ componentId: comp.id, stationId: st.station_id, vertices: [k] })
-                edit((d) => moveVertex(d, st.station_id, k, p.y, p.z, s.uiMode === 'sculpt' ? s.softRadius : 0))
+                // points picked with Shift+Control move together as one rigid group when one of them is
+                // dragged; any other point moves alone (unless Soft selection is turned up)
+                const group = s.selection.stationId === st.station_id && s.selection.vertices.includes(k) ? s.selection.vertices : null
+                if (!group) s.select({ componentId: comp.id, stationId: st.station_id, vertices: [k] })
+                if (group && group.length > 1) edit((d) => moveVertexGroup(d, st.station_id, k, p.y, p.z, group))
+                else edit((d) => moveVertex(d, st.station_id, k, p.y, p.z, s.uiMode === 'sculpt' ? s.softRadius : 0))
               },
               click: (e) => {
                 const s = useEditor.getState()
@@ -221,8 +225,10 @@ export function FuselageHandles({ comp }: { comp: FuselageComponent }) {
                   })
                   return
                 }
-                const cur = s.selection.vertices
-                s.select({ componentId: comp.id, stationId: st.station_id, vertices: e.shiftKey ? (cur.includes(k) ? cur.filter((v) => v !== k) : [...cur, k]) : [k] })
+                // Shift+Control (or Shift, Control or Cmd alone) adds or removes a point of this ring
+                const add = e.shiftKey || e.ctrlKey || e.metaKey
+                const cur = s.selection.stationId === st.station_id ? s.selection.vertices : []
+                s.select({ componentId: comp.id, stationId: st.station_id, vertices: add ? (cur.includes(k) ? cur.filter((v) => v !== k) : [...cur, k]) : [k] })
               },
             }}
           />,

@@ -193,7 +193,7 @@ export const useEditor = create<EditorState>((set, get) => ({
   uiMode: 'sculpt',
   viewMode: 'auto',
   colorMode: 'component',
-  softRadius: 2,
+  softRadius: 0,
   chineWholeLine: true,
   paint: { rcs: 'RAM', aero: null, color: '#3f6fd8', lasso: false, mirror: true },
   calibrating: null,

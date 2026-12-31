@@ -39,6 +39,35 @@ export function ensureVertices(st: StationLoop, n: number) {
  * `softRadius` ring steps follow with a cosine falloff. A superellipse station becomes
  * `hybrid`: its analytic parameters stay editable and the sculpt is stored as offsets.
  */
+/**
+ * Move a set of ring vertices as one rigid group: every selected point gets the same shift as the
+ * dragged one (`index`), and no other point moves. With symmetry on, a point picked on the port
+ * side moves its starboard twin mirrored, and centre-line points stay on the centre line.
+ */
+export function moveVertexGroup(comp: FuselageComponent, stationId: string, index: number, y: number, z: number, group: number[]) {
+  const st = comp.stations.find((s) => s.station_id === stationId)
+  if (!st) return
+  const n = comp.n_vertices_per_ring
+  const h = n / 2
+  ensureVertices(st, n)
+  if (st.profile_mode === 'superellipse') st.profile_mode = 'hybrid'
+  const loop = stationLoop(st, n, comp.symmetry_y)
+  const a = toVertexFrame(st, loop.y[index], loop.z[index])
+  const b = toVertexFrame(st, y, z)
+  const dy = b[0] - a[0], dz = b[1] - a[1]
+  const done = new Set<number>()
+  for (const i of group.includes(index) ? group : [index]) {
+    const port = comp.symmetry_y && i > h
+    const k = port ? n - i : i
+    if (done.has(k)) continue // a point and its mirror twin are one stored vertex
+    done.add(k)
+    const v = st.vertices[k]
+    if (!v || v.locked) continue
+    if (!(comp.symmetry_y && (k === 0 || k === h))) v.y += port ? -dy : dy
+    v.z += dz
+  }
+}
+
 export function moveVertex(comp: FuselageComponent, stationId: string, index: number, y: number, z: number, softRadius: number) {
   const st = comp.stations.find((s) => s.station_id === stationId)
   if (!st) return

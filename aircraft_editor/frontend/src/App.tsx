@@ -234,7 +234,7 @@ function Hint() {
     : {
         object: 'Object: press on a body and drag to move it, or drag the arrows for one axis. A blueprint selected in the left panel drags the same way. Right-drag pans. Delete removes.',
         station: kind === 'lifting_surface' ? 'Station Loop: drag the round nodes for sweep and span, the square nodes for chord.' : flat !== 'iso' ? `Tracing in the flat ${flat} view: drag the orange dots onto the drawing's outline (top and bottom move separately), blue boxes slide rings. Double-click the body to add rings.` : 'Station Loop: blue boxes slide rings along the body, orange dots set each ring\'s top, bottom and width, the green diamond stretches the whole body. Double-click the body for more options.',
-        vertex: kind === 'fuselage' ? 'Vertex: drag any dot; its neighbours follow (Soft selection, right panel). Double-click the body or a dot to join the nose, add a cone point or add a ring of vertices.' : 'Vertex sculpting works on fuselage bodies. Click a fuselage, canopy or pod.',
+        vertex: kind === 'fuselage' ? 'Vertex: drag a dot and only that point moves. Shift+Control-click dots of one ring to select several (yellow); drag any of them and they move together as one rigid group. Double-click for more options.' : 'Vertex sculpting works on fuselage bodies. Click a fuselage, canopy or pod.',
         crease: kind === 'fuselage' ? 'Crease: click a dot to switch it between a sharp chine (red diamond) and smooth.' : 'Creases belong to fuselage bodies. Click a fuselage, canopy or pod.',
         paint: 'Face Zone Paint: pick a material or patch type below, then click or lasso faces of the exact B-Rep.',
       }[tool]

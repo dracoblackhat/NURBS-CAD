@@ -93,7 +93,7 @@ function FuselagePanel({ c }: { c: FuselageComponent }) {
 
       {uiMode === 'sculpt' ? (
         <Section title="Sculpt">
-          <Row label="Soft selection" title="Ring vertices on each side that follow a dragged vertex">
+          <Row label="Soft selection" title="0: only the dragged point moves. Higher: that many neighbours on each side follow with a falloff. Points picked with Shift+Control always move rigidly together instead">
             <input type="range" min={0} max={Math.floor(n / 4)} step={1} value={softRadius} className="w-full accent-sky-400" onChange={(e) => setEditor('softRadius', Number(e.target.value))} />
             <span className="w-6 text-right text-[11px] tabular-nums text-slate-300">{softRadius}</span>
           </Row>
